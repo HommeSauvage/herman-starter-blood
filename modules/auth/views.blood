@@ -136,7 +136,7 @@ priv fn dashboard_page(account: app.identity.User, session_count: i64, now_ms: i
                 v.attr("class", "card")
                 v.el("h2") { v => v.attr("class", "card-title"); v.text("Account summary") }
                 v.el("div") { v =>
-                    v.attr("class", "table-wrap")
+                    v.attr("class", "table-wrap table-fit")
                     v.el("table") { v =>
                         v.attr("class", "table")
                         v.el("tbody") { v =>
@@ -209,7 +209,7 @@ priv fn profile_page(req: http.Request, account: app.identity.User, name: str, e
                     v.attr("class", "card card-quiet")
                     v.el("h2") { v => v.attr("class", "card-title"); v.text("Account on file") }
                     v.el("div") { v =>
-                        v.attr("class", "table-wrap")
+                        v.attr("class", "table-wrap table-fit")
                         v.el("table") { v =>
                             v.attr("class", "table")
                             v.el("tbody") { v =>

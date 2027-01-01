@@ -874,6 +874,9 @@ a.card:active, .card-link:active { background: var(--paper-well); }
   line-height: 1.45;
 }
 .table-wrap > .table { min-width: 32rem; }
+.table-wrap.table-fit > .table { min-width: 0; }
+.table-fit th { white-space: nowrap; }
+.table-fit td { overflow-wrap: anywhere; }
 .table caption {
   caption-side: top;
   padding: 0.85rem 1.15rem;
@@ -1077,15 +1080,10 @@ a.card:active, .card-link:active { background: var(--paper-well); }
   .site-nav {
     order: 3;
     flex: 1 0 100%;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    margin-inline: calc(var(--gutter) * -1);
-    padding-inline: var(--gutter);
+    flex-wrap: wrap;
+    overflow-x: visible;
     padding-bottom: 0.15rem;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
   }
-  .site-nav::-webkit-scrollbar { display: none; }
   .nav-link { flex: none; min-height: 2.5rem; }
   .user-email { display: none; }
   .user-name { max-width: 9rem; }
