@@ -342,6 +342,24 @@ priv fn forgot_page(email: str, error: str, info: str, dev_link: str, status: u1
     resp
 }
 
+/// Production deployments have no email transport yet: say so instead of pretending a reset
+/// link was sent. Dev mode keeps the reset-link flow in forgot_page().
+priv fn forgot_unavailable_page() -> http.Response {
+    app.ui.page("Reset password", .None, "", { v =>
+        v.el("section") { v =>
+            v.attr("class", "card narrow")
+            v.el("p") { v => v.attr("class", "eyebrow"); v.text("ACCOUNTS") }
+            v.el("h1") { v => v.attr("class", "page-title"); v.text("Password reset is not configured") }
+            v.el("p") { v => v.attr("class", "page-lede"); v.text("This deployment does not have an email transport yet, so a password reset link cannot be delivered.") }
+            app.ui.alert(mut v, "info", "Ask the site administrator to reset your password.")
+            v.el("p") { v =>
+                v.attr("class", "muted")
+                v.el("a") { v => v.attr("href", "/login"); v.text("Back to sign in") }
+            }
+        }
+    })
+}
+
 priv fn reset_page(token: str, error: str, status: u16) -> http.Response {
     let action = "/reset-password/${token}"
     let resp = app.ui.page("Reset password", .None, "", { v =>

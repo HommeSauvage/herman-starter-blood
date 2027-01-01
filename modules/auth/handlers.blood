@@ -304,10 +304,12 @@ priv fn handle_sign_out_all_post(req: http.Request) -> http.Response needs { sql
 
 priv fn handle_forgot_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
     if app.identity.signed_in(req) { return web.http.see_other("/dashboard") }
+    if !app.config.AppConfig.dev_mode() { return forgot_unavailable_page() }
     forgot_page("", "", "", "", 200u16)
 }
 
 priv fn issue_reset_link(email: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    if !app.config.AppConfig.dev_mode() { return "" }
     let .Some(account) = app.identity.find_user_by_email(email) else { return "" }
     let entropy = app.identity.random_bytes(32u64) catch { _ => return "" }
     let minted = web.auth.mint_token(entropy, .{ prefix: "reset_" }) catch { _ => return "" }
@@ -315,7 +317,6 @@ priv fn issue_reset_link(email: str) -> str needs { sql.Db, std.sys.Random, std.
     let now = app.identity.now_ms()
     if !create_password_reset(reset_id, account.id, minted.hash_hex, now) { return "" }
     let path = "/reset-password/${minted.raw}"
-    if !app.config.AppConfig.dev_mode() { return "" }
     let base = app.config.AppConfig.app_url().trim().clone()
     let link = if base.is_empty() { path } else { "${base}${path}" }
     std.sys.Stdio.eprintln("auth: password reset link for ${account.email}: ${link}")
@@ -324,6 +325,7 @@ priv fn issue_reset_link(email: str) -> str needs { sql.Db, std.sys.Random, std.
 
 priv fn handle_forgot_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
     if !web.http.check_csrf(req, "", app.config.AppConfig.trust_forwarded_host()) { return forbidden_response() }
+    if !app.config.AppConfig.dev_mode() { return forgot_unavailable_page() }
     let pairs = form_pairs(req)
     let email_raw = field(pairs, "email")
     let email = app.identity.normalize_email(email_raw)

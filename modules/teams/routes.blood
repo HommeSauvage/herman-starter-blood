@@ -21,7 +21,7 @@ priv const R_INVITATION_DECLINE: u32 = 211u32
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     let items: Vec<app.ui.NavItem> = []
     if signed_in {
-        items.push(app.ui.NavItem { title: "Teams", path: "/teams", icon: "users" })
+        items.push(app.ui.NavItem { title: "Teams", path: "/teams", icon: "◈" })
     }
     items
 }
