@@ -12,6 +12,8 @@ pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     for i in 0..m.len() { items.push(m[i].clone()) }
     let m = app.modules.notes.nav(signed_in)
     for i in 0..m.len() { items.push(m[i].clone()) }
+    let m = app.modules.posts.nav(signed_in)
+    for i in 0..m.len() { items.push(m[i].clone()) }
     items
 }
 
@@ -19,6 +21,7 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     app.modules.auth.routes(mut b)?
     app.modules.teams.routes(mut b)?
     app.modules.notes.routes(mut b)?
+    app.modules.posts.routes(mut b)?
 }
 
 pub fn migrations() -> Vec<sql.Migration> {
@@ -29,6 +32,8 @@ pub fn migrations() -> Vec<sql.Migration> {
     for i in 0..m.len() { all.push(m[i].clone()) }
     let m = app.modules.notes.migrations()
     for i in 0..m.len() { all.push(m[i].clone()) }
+    let m = app.modules.posts.migrations()
+    for i in 0..m.len() { all.push(m[i].clone()) }
     all
 }
 
@@ -37,6 +42,7 @@ pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Rando
     n += app.modules.auth.seed()
     n += app.modules.teams.seed()
     n += app.modules.notes.seed()
+    n += app.modules.posts.seed()
     n
 }
 
@@ -45,5 +51,6 @@ pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.S
     if rid >= 100u32 && rid < 200u32 { return app.modules.auth.handle(mut req) }
     if rid >= 200u32 && rid < 300u32 { return app.modules.teams.handle(mut req) }
     if rid >= 300u32 && rid < 400u32 { return app.modules.notes.handle(mut req) }
+    if rid >= 400u32 && rid < 500u32 { return app.modules.posts.handle(mut req) }
     app.ui.error_page(404u16, "Not found", "The page does not exist.")
 }
