@@ -239,17 +239,19 @@ priv fn handle_team_member_remove(req: http.Request) -> http.Response needs { sq
     }
     let team_id = req.param(0u64) ?? ""
     let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
-    if !can_manage(team) {
-        return forbidden("Only the team owner or an admin can remove members.")
-    }
     let target_id = req.param(1u64) ?? ""
     if target_id.is_empty() { return member_not_found() }
     let .Some(target_role) = find_member_role(team_id, target_id) else { return member_not_found() }
     if target_role == "owner" || target_id == team.owner_id {
         return bad_request("Owner protected", "The team owner cannot be removed. Transferring ownership is not supported.")
     }
+    // Any non-owner member may leave the team. Removing somebody else still needs owner/admin.
+    let leaving_self = target_id == user.id
+    if !leaving_self && !can_manage(team) {
+        return forbidden("Only the team owner or an admin can remove members.")
+    }
     let actor_is_owner = is_owner(team, user.id)
-    if !actor_is_owner && target_role == "admin" && target_id != user.id {
+    if !actor_is_owner && target_role == "admin" && !leaving_self {
         return forbidden("Admins can only remove members, not other admins.")
     }
     let removed: i64 = sql"DELETE FROM team_members WHERE team_id = ${team_id} AND user_id = ${target_id} AND role != 'owner'".exec() catch { _ => -1i64 }

@@ -172,8 +172,10 @@ priv fn render_team_page(move user: app.identity.User, team: TeamMembershipRow, 
                                 let m = members[i]
                                 let target_is_owner = m.role == "owner" || m.user_id == owner_id
                                 let show_role_form = viewer_is_owner && !target_is_owner
-                                let show_remove = !target_is_owner && (viewer_is_owner || (viewer_role == "admin" && (m.role == "member" || m.user_id == user_id)))
-                                let remove_label = if m.user_id == user_id { "Leave team".clone() } else { "Remove".clone() }
+                                let is_self = m.user_id == user_id
+                                let show_remove = !target_is_owner && (is_self || viewer_is_owner || (viewer_role == "admin" && m.role == "member"))
+                                let remove_label = if is_self { "Leave team".clone() } else { "Remove".clone() }
+                                let remove_class = if is_self { "btn btn-secondary btn-sm" } else { "btn btn-danger btn-sm" }
                                 v.el("tr") { v =>
                                     v.el("td") { v =>
                                         v.el("strong") { v => v.text(m.name.clone()) }
@@ -210,7 +212,7 @@ priv fn render_team_page(move user: app.identity.User, team: TeamMembershipRow, 
                                                     v.attr("method", "post")
                                                     v.el("button") { v =>
                                                         v.attr("type", "submit")
-                                                        v.attr("class", "btn btn-danger btn-sm")
+                                                        v.attr("class", remove_class.clone())
                                                         v.text(remove_label.clone())
                                                     }
                                                 }

@@ -392,3 +392,44 @@ test "mutations require an authenticated session and CSRF protection" {
         assert bob_role == "member"
     }
 }
+test "a plain member can leave a team but cannot remove other members" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Member", "bob@example.com")
+        make_user("u_carol", "Carol Member", "carol@example.com")
+        let alice = sign_in("u_alice")?
+        let bob = sign_in("u_bob")?
+        let carol = sign_in("u_carol")?
+        let team_path = create_team(alice, "Acme")?
+        let team_id = team_id_of(team_path)
+        add_member(team_path, alice, bob, "bob@example.com", "member")?
+        add_member(team_path, alice, carol, "carol@example.com", "member")?
+
+        let carol_html = (get_as("http://app.test${team_path}", carol)?).text()?
+        assert carol_html.contains("Leave team")
+
+        let remove_bob = post_as("http://app.test${team_path}/members/u_bob/remove", carol, "http://app.test", "")?
+        assert remove_bob.status == 403u16
+        let bob_after_denied: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_bob'".scalar<i64>()?
+        assert bob_after_denied == 1i64
+
+        let leave = post_as("http://app.test${team_path}/members/u_carol/remove", carol, "http://app.test", "")?
+        assert leave.status == 303u16
+        assert (leave.header("Location") ?? "") == "/teams?notice=left"
+        let carol_memberships: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_carol'".scalar<i64>()?
+        assert carol_memberships == 0i64
+        let bob_still_member: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_bob'".scalar<i64>()?
+        assert bob_still_member == 1i64
+        let gone = get_as("http://app.test${team_path}", carol)?
+        assert gone.status == 404u16
+    }
+}

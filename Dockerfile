@@ -23,6 +23,9 @@
 #   - PORT is injected from herman.yaml runtime.port (8080) and the proxy
 #     checks /health. APP_ENV is not injected by the platform, so the image
 #     sets APP_ENV=production; HOST=0.0.0.0 listens on all interfaces.
+#     CSRF compares Origin with Host; keep the proxy forwarding the public
+#     Host. Only set TRUST_FORWARDED_HOST=1 when the platform overwrites
+#     X-Forwarded-Host and the app is not reachable directly.
 #   - No Node, Bun, or package manager is present at runtime: target/app is a
 #     self-contained native binary and public/ is the only asset tree it reads
 #     (APP_ROOT=/app -> /app/public).
@@ -102,8 +105,7 @@ ENV APP_ENV=production \
     HOST=0.0.0.0 \
     PORT=8080 \
     DATABASE_PATH=/data/app.db \
-    APP_ROOT=/app \
-    TRUST_FORWARDED_HOST=1
+    APP_ROOT=/app
 
 # ca-certificates keeps future outbound HTTPS integrations working; the libc
 # runtime is in the base image. No toolchain, git, or JS runtime is installed.

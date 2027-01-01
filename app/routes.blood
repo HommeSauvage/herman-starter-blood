@@ -14,7 +14,10 @@ pub layer Site: http.App needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(r) { return r }
+        if http.unmatched_response(req) is .Some(r) {
+            if r.status == 404u16 { return app.ui.error_page(404u16, "Not found", "The page does not exist.") }
+            return r
+        }
         let rid = req.route_id()
         if rid >= app.modules.ROUTE_BASE {
             return app.modules.handle(mut req)
