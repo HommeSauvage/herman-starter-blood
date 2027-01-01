@@ -1,0 +1,89 @@
+/// Teams module public surface: nav entry, route table, migrations, seed, and route dispatch.
+namespace app.modules.teams
+
+pub const ROUTE_BASE: u32 = 200u32
+pub const ROUTE_LIMIT: u32 = 100u32
+
+priv const R_TEAMS_INDEX: u32 = 200u32
+priv const R_TEAMS_CREATE: u32 = 201u32
+priv const R_TEAM_SHOW: u32 = 202u32
+priv const R_TEAM_RENAME: u32 = 203u32
+priv const R_TEAM_DELETE: u32 = 204u32
+priv const R_TEAM_INVITE: u32 = 205u32
+priv const R_TEAM_INVITE_REVOKE: u32 = 206u32
+priv const R_TEAM_MEMBER_ROLE: u32 = 207u32
+priv const R_TEAM_MEMBER_REMOVE: u32 = 208u32
+priv const R_INVITATION_SHOW: u32 = 209u32
+priv const R_INVITATION_ACCEPT: u32 = 210u32
+priv const R_INVITATION_DECLINE: u32 = 211u32
+
+/// Adds the Teams link for signed-in users only.
+pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
+    let items: Vec<app.ui.NavItem> = []
+    if signed_in {
+        items.push(app.ui.NavItem { title: "Teams", path: "/teams", icon: "users" })
+    }
+    items
+}
+
+/// Team, membership, and invitation routes (ids 200..299).
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/teams", R_TEAMS_INDEX)?
+    b.add(.Post, "/teams", R_TEAMS_CREATE)?
+    b.add(.Get, "/teams/{id}", R_TEAM_SHOW)?
+    b.add(.Post, "/teams/{id}/rename", R_TEAM_RENAME)?
+    b.add(.Post, "/teams/{id}/delete", R_TEAM_DELETE)?
+    b.add(.Post, "/teams/{id}/invite", R_TEAM_INVITE)?
+    b.add(.Post, "/teams/{id}/invitations/{inv_id}/revoke", R_TEAM_INVITE_REVOKE)?
+    b.add(.Post, "/teams/{id}/members/{user_id}/role", R_TEAM_MEMBER_ROLE)?
+    b.add(.Post, "/teams/{id}/members/{user_id}/remove", R_TEAM_MEMBER_REMOVE)?
+    b.add(.Get, "/invitations/{token}", R_INVITATION_SHOW)?
+    b.add(.Post, "/invitations/{token}/accept", R_INVITATION_ACCEPT)?
+    b.add(.Post, "/invitations/{token}/decline", R_INVITATION_DECLINE)?
+}
+
+/// Forward-only schema for teams, memberships, and invitations (versions 2001..2003).
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 2001,
+            name: "teams_create_teams",
+            up: "CREATE TABLE IF NOT EXISTS teams (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS idx_teams_owner_id ON teams (owner_id)",
+        },
+        sql.Migration {
+            version: 2002,
+            name: "teams_create_team_members",
+            up: "CREATE TABLE IF NOT EXISTS team_members (team_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL, created_at_ms BIGINT NOT NULL, PRIMARY KEY (team_id, user_id)); CREATE INDEX IF NOT EXISTS idx_team_members_user_id ON team_members (user_id)",
+        },
+        sql.Migration {
+            version: 2003,
+            name: "teams_create_team_invitations",
+            up: "CREATE TABLE IF NOT EXISTS team_invitations (id TEXT PRIMARY KEY, team_id TEXT NOT NULL, email TEXT NOT NULL, role TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, invited_by TEXT NOT NULL, expires_at_ms BIGINT NOT NULL, accepted_at_ms BIGINT NOT NULL DEFAULT 0, created_at_ms BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS idx_team_invitations_team_id ON team_invitations (team_id); CREATE INDEX IF NOT EXISTS idx_team_invitations_email ON team_invitations (team_id, email)",
+        },
+    ]
+}
+
+/// Idempotently seeds the demo team for the demo user; returns 1 when it creates a team, else 0.
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    seed_demo() catch { _ => 0u64 }
+}
+
+/// Dispatches the module's route ids; anything else inside 200..299 is a 404.
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let rid = req.route_id()
+    match rid {
+        R_TEAMS_INDEX => handle_teams_index(req),
+        R_TEAMS_CREATE => handle_teams_create(req),
+        R_TEAM_SHOW => handle_team_show(req),
+        R_TEAM_RENAME => handle_team_rename(req),
+        R_TEAM_DELETE => handle_team_delete(req),
+        R_TEAM_INVITE => handle_team_invite(req),
+        R_TEAM_INVITE_REVOKE => handle_team_invite_revoke(req),
+        R_TEAM_MEMBER_ROLE => handle_team_member_role(req),
+        R_TEAM_MEMBER_REMOVE => handle_team_member_remove(req),
+        R_INVITATION_SHOW => handle_invitation_show(req),
+        R_INVITATION_ACCEPT => handle_invitation_accept(req),
+        R_INVITATION_DECLINE => handle_invitation_decline(req),
+        _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
+    }
+}

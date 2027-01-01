@@ -1,0 +1,267 @@
+/// Teams module core tests: shared harness, nav, migrations, seed, creation, CSRF, and guest routes.
+namespace tests.modules.teams
+
+priv fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Test Starter",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+priv fn make_user(id: str, name: str, email: str) needs { sql.Db } {
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, 'x', 0, 1)".exec() catch { _ => 0i64 }
+}
+
+priv fn sign_in(user_id: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let raw = "sess_${user_id}_token"
+    let now = app.identity.now_ms()
+    let session = web.auth.Session {
+        id: "sid_${user_id}",
+        user_id: user_id.clone(),
+        token_hash: web.auth.hash_token(raw),
+        roles: [],
+        scopes: [],
+        actor_kind: .Human,
+        created_at_ms: now,
+        expires_at_ms: now + 86_400_000i64,
+        max_expires_at_ms: 0i64,
+    }
+    web.auth.sql.put_session(session)?
+    raw
+}
+
+priv fn get_as(url: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.get(url)
+    let req2 = if cookie.is_empty() { req } else { req.with_header("Cookie", "bw_session=${cookie}")? }
+    http.Call.execute(req2)?
+}
+
+priv fn post_as(url: str, cookie: str, origin: str, form: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.post(url).with_header("Content-Type", "application/x-www-form-urlencoded")?
+    let req2 = if cookie.is_empty() { req } else { req.with_header("Cookie", "bw_session=${cookie}")? }
+    let req3 = if origin.is_empty() { req2 } else { req2.with_header("Origin", origin)? }
+    http.Call.execute(req3.with_text_body(form))?
+}
+
+priv fn strip_query(loc: str) -> str {
+    let q = loc.find("?") ?? loc.len()
+    let path: view str = loc[0u64..q]
+    path.to_owned()
+}
+
+priv fn team_id_of(team_path: str) -> str {
+    let id: view str = team_path[7u64..team_path.len()]
+    id.to_owned()
+}
+
+priv fn create_team(cookie: str, name_form: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let resp = post_as("http://app.test/teams", cookie, "http://app.test", "name=${name_form}")?
+    assert resp.status == 303u16
+    strip_query(resp.header("Location") ?? "")
+}
+
+priv fn invited_token(resp: http.ClientResponse) -> str {
+    let loc = resp.header("Location") ?? ""
+    let at = loc.find("invited=") ?? loc.len()
+    if at >= loc.len() { return "".clone() }
+    let tail: view str = loc[(at + 8u64)..loc.len()]
+    tail.to_owned()
+}
+
+priv fn invite_email(team_path: str, cookie: str, email: str, role: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    post_as("http://app.test${team_path}/invite", cookie, "http://app.test", "email=${email}&role=${role}")?
+}
+
+priv fn add_member(team_path: str, owner_cookie: str, invitee_cookie: str, email: str, role: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let resp = invite_email(team_path, owner_cookie, email, role)?
+    assert resp.status == 303u16
+    let token = invited_token(resp)
+    let accepted = post_as("http://app.test/invitations/${token}/accept", invitee_cookie, "http://app.test", "")?
+    assert accepted.status == 303u16
+}
+
+priv fn extract_between(s: str, prefix: str, suffix: str) -> str {
+    let at = s.find(prefix) ?? s.len()
+    if at >= s.len() { return "".clone() }
+    let start = at + prefix.len()
+    if start >= s.len() { return "".clone() }
+    let rest: view str = s[start..s.len()]
+    let end = rest.find(suffix) ?? rest.len()
+    if end >= rest.len() { return "".clone() }
+    rest[0u64..end].clone()
+}
+
+priv fn revoke_id_from_page(body: str, team_id: str) -> str {
+    extract_between(body, "/teams/${team_id}/invitations/", "/revoke")
+}
+
+test "teams nav only appears for signed-in visitors" {
+    assert app.modules.teams.nav(false).len() == 0u64
+    let items = app.modules.teams.nav(true)
+    assert items.len() == 1u64
+    assert items[0u64].title == "Teams"
+    assert items[0u64].path == "/teams"
+    assert app.modules.teams.ROUTE_BASE == 200u32
+    assert app.modules.teams.ROUTE_LIMIT == 100u32
+}
+
+test "team migrations are ordered, namespaced, and idempotent" {
+    let migs = app.modules.teams.migrations()
+    assert migs.len() == 3u64
+    assert migs[0u64].version == 2001i64
+    assert migs[1u64].version == 2002i64
+    assert migs[2u64].version == 2003i64
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        app.db.migrate()?
+        let tables: i64 = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('teams', 'team_members', 'team_invitations')".scalar<i64>()?
+        assert tables == 3i64
+        let versions: i64 = sql"SELECT COUNT(*) FROM schema_migrations WHERE version IN (2001, 2002, 2003)".scalar<i64>()?
+        assert versions == 3i64
+        let user_index: i64 = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_team_members_user_id'".scalar<i64>()?
+        assert user_index == 1i64
+        let invite_indexes: i64 = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'team_invitations'".scalar<i64>()?
+        assert invite_indexes >= 3i64
+    }
+}
+
+test "seed creates the demo team once and repairs a missing owner membership" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        assert app.modules.teams.seed() == 0u64
+        make_user("u_demo", "Demo User", "demo@example.com")
+        assert app.modules.teams.seed() == 1u64
+        assert app.modules.teams.seed() == 0u64
+        let teams: i64 = sql"SELECT COUNT(*) FROM teams WHERE name = 'Demo Team' AND owner_id = 'u_demo'".scalar<i64>()?
+        assert teams == 1i64
+        let owners: i64 = sql"SELECT COUNT(*) FROM team_members WHERE user_id = 'u_demo' AND role = 'owner'".scalar<i64>()?
+        assert owners == 1i64
+        let _ = sql"DELETE FROM team_members".exec()?
+        assert app.modules.teams.seed() == 0u64
+        let repaired: i64 = sql"SELECT COUNT(*) FROM team_members WHERE user_id = 'u_demo' AND role = 'owner'".scalar<i64>()?
+        assert repaired == 1i64
+    }
+}
+
+test "team creation validates names, stores ownership, enforces CSRF, and escapes markup" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        let alice = sign_in("u_alice")?
+        let forged = post_as("http://app.test/teams", alice, "", "name=Forged")?
+        assert forged.status == 403u16
+        let none: i64 = sql"SELECT COUNT(*) FROM teams".scalar<i64>()?
+        assert none == 0i64
+        let blank = post_as("http://app.test/teams", alice, "http://app.test", "name=%20%20")?
+        assert blank.status == 422u16
+        let blank_html = blank.text()?
+        assert blank_html.contains("Enter a team name (1-80 characters).")
+        let created = post_as("http://app.test/teams", alice, "http://app.test", "name=Acme+Team")?
+        assert created.status == 303u16
+        let loc = created.header("Location") ?? ""
+        assert loc.contains("?notice=created")
+        let team_path = strip_query(loc)
+        let team_id = team_id_of(team_path)
+        let name: str = sql"SELECT name FROM teams WHERE id = ${team_id}".scalar<str>()?
+        assert name == "Acme Team"
+        let owner: str = sql"SELECT owner_id FROM teams WHERE id = ${team_id}".scalar<str>()?
+        assert owner == "u_alice"
+        let role: str = sql"SELECT role FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_alice'".scalar<str>()?
+        assert role == "owner"
+        let page = get_as("http://app.test${team_path}?notice=created", alice)?
+        assert page.status == 200u16
+        let html = page.text()?
+        assert html.contains("Team created.")
+        assert html.contains("Acme Team")
+        assert html.contains("Members (1)")
+        assert html.contains("Delete team")
+        assert html.contains("Invite someone")
+        let xss_path = create_team(alice, "%3Cscript%3Ealert(1)%3C%2Fscript%3E")?
+        let xss_page = get_as("http://app.test${xss_path}", alice)?
+        let xss_html = xss_page.text()?
+        assert !xss_html.contains("<script>alert(1)</script>")
+        assert xss_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+        let index_page = get_as("http://app.test/teams", alice)?
+        let index_html = index_page.text()?
+        assert index_html.contains("Acme Team")
+        assert index_html.contains("Owner")
+        assert index_html.contains("<td class=\"num\">1</td>")
+    }
+}
+
+test "guest access redirects to login and the invitation page links to login and register" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        let alice = sign_in("u_alice")?
+        let team_path = create_team(alice, "Acme")?
+        let invite_resp = invite_email(team_path, alice, "guest@example.com", "member")?
+        assert invite_resp.status == 303u16
+        let token = invited_token(invite_resp)
+        assert token.starts_with("inv_")
+        let guest_teams = get_as("http://app.test/teams", "")?
+        assert guest_teams.status == 303u16
+        assert (guest_teams.header("Location") ?? "") == "/login"
+        let guest_inv = get_as("http://app.test/invitations/${token}", "")?
+        assert guest_inv.status == 200u16
+        let inv_html = guest_inv.text()?
+        assert inv_html.contains("Join Acme")
+        assert inv_html.contains("guest@example.com")
+        assert inv_html.contains("Sign in")
+        assert inv_html.contains("Create account")
+        assert !inv_html.contains("Accept invitation")
+        let accept = post_as("http://app.test/invitations/${token}/accept", "", "http://app.test", "")?
+        assert accept.status == 303u16
+        assert (accept.header("Location") ?? "") == "/login"
+        let csrf_accept = post_as("http://app.test/invitations/${token}/accept", "", "", "")?
+        assert csrf_accept.status == 403u16
+        let missing = get_as("http://app.test/invitations/inv_doesnotexist", "")?
+        assert missing.status == 404u16
+        let missing_html = missing.text()?
+        assert missing_html.contains("Invitation not found")
+        let anon_home = get_as("http://app.test/", "")?
+        let anon_html = anon_home.text()?
+        assert !anon_html.contains("href=\"/teams\"")
+        let alice_home = get_as("http://app.test/", alice)?
+        let alice_html = alice_home.text()?
+        assert alice_html.contains("href=\"/teams\"")
+    }
+}

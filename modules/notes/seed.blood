@@ -1,0 +1,95 @@
+/// Idempotent demo data for the notes module.
+namespace app.modules.notes
+
+/// Defaults (overridable through DEMO_EMAIL / DEMO_PASSWORD) used to locate or create the
+/// demo account. Notes seed creates the core user only when no module has seeded it yet.
+priv const DEMO_EMAIL_FALLBACK: str = "demo@example.com"
+priv const DEMO_PASSWORD_FALLBACK: str = "password123"
+
+priv const DEMO_TITLE_ONE: str = "Welcome to Notes"
+priv const DEMO_BODY_ONE: str = "This is your first note.\n\nNotes are private to your account: you only ever see notes you created.\n\nUse Edit to change this note, or Delete to remove it."
+priv const DEMO_TITLE_TWO: str = "Weekend errands"
+priv const DEMO_BODY_TWO: str = "Pick up coffee beans\nReturn the library books\nCall the plumber to fix the sink"
+
+/// Why demo seeding stopped early. `seed()` logs the reason and returns 0 instead of failing.
+@derive(Copy)
+priv enum SeedFailure {
+    Db
+    Auth
+}
+
+/// Idempotent seed: creates two demo notes for the demo user and returns how many notes this
+/// call created (0 when already seeded). All failures are caught and reported on stderr.
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    let outcome: Result<u64, SeedFailure> = try { seed_demo_notes()? }
+    match outcome {
+        .Ok(created) => created,
+        .Err(failure) => {
+            let reason = match failure {
+                .Db => "database error",
+                .Auth => "random or password hashing unavailable",
+            }
+            std.sys.Stdio.eprintln("notes: seed skipped (${reason})")
+            0u64
+        },
+    }
+}
+
+priv fn seed_demo_notes() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Env } fails { SeedFailure } {
+    let email = app.identity.normalize_email(demo_email())
+    let password = demo_password()
+    let user_id = ensure_demo_user(email, password)?
+    let now_ms = app.identity.now_ms()
+    let created: u64 = 0u64
+    let first = seed_one(user_id, DEMO_TITLE_ONE, DEMO_BODY_ONE, now_ms)?
+    if first { created += 1u64 }
+    let second = seed_one(user_id, DEMO_TITLE_TWO, DEMO_BODY_TWO, now_ms)?
+    if second { created += 1u64 }
+    created
+}
+
+/// Returns the demo user's id. Existing accounts are never modified; when notes is installed
+/// without an auth module, this creates the core `users` row with the demo password hash.
+priv fn ensure_demo_user(email: str, password: str) -> str needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random } fails { SeedFailure } {
+    match app.identity.find_user_by_email(email) {
+        .Some(user) => return user.id.clone(),
+        .None => {},
+    }
+    let id = app.identity.new_id() catch { _ => fail .Auth }
+    let salt = app.identity.random_bytes(16u64) catch { _ => fail .Auth }
+    let hash = web.auth.hash_password(password, salt) catch { _ => fail .Auth }
+    let now_ms = app.identity.now_ms()
+    let name = "Demo User"
+    let verified = now_ms
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${verified}, ${now_ms})".exec() catch { _ => fail .Db }
+    id
+}
+
+/// Inserts one demo note unless a note with the same title already exists for `user_id`.
+priv fn seed_one(user_id: str, title: str, body: str, now_ms: i64) -> bool needs { sql.Db, std.sys.Random } fails { SeedFailure } {
+    let exists = exists_for_user_title(user_id, title) catch { _ => fail .Db }
+    if exists { return false }
+    let id = app.identity.new_id() catch { _ => fail .Auth }
+    let note = ValidatedNote { title: title.clone(), body: body.clone() }
+    let _ = insert_note(user_id, id, note, now_ms) catch { _ => fail .Db }
+    true
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) if !value.trim().is_empty() => value.trim(),
+        _ => fallback.clone(),
+    }
+}
+
+/// Demo account email: `DEMO_EMAIL` override, normalized; default `demo@example.com`.
+priv fn demo_email() -> str needs { std.sys.Env } {
+    let raw = env_or("DEMO_EMAIL", DEMO_EMAIL_FALLBACK)
+    app.identity.normalize_email(raw)
+}
+
+/// Demo account password used only when this module creates the demo user: `DEMO_PASSWORD`
+/// override; default `password123`.
+priv fn demo_password() -> str needs { std.sys.Env } {
+    env_or("DEMO_PASSWORD", DEMO_PASSWORD_FALLBACK)
+}

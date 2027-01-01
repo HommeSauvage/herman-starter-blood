@@ -1,0 +1,103 @@
+/// Core identity: users table rows, session lookup, and HTML guards.
+namespace app.identity
+
+@derive(sql.Row)
+pub struct User {
+    pub id: str
+    pub name: str
+    pub email: str
+    pub password_hash: str
+    pub email_verified_at: i64
+    pub created_at_ms: i64
+}
+
+pub const SESSION_TTL_MS: i64 = 604_800_000i64
+pub const SESSION_MAX_TTL_MS: i64 = 2_592_000_000i64
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { web.auth.Error } {
+    std.sys.Random.bytes(n) catch { _ => fail .StoreFailed("random unavailable") }
+}
+
+pub fn new_id() -> str needs { std.sys.Random } fails { web.auth.Error } {
+    web.auth.base64url_encode(random_bytes(16u64)?)
+}
+
+pub fn normalize_email(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out: Vec<u8> = []
+    for i in 0..trimmed.len() {
+        out.push_byte(web.to_lower_ascii(trimmed.byte(i)))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn find_user_by_id(id: str) -> Option<User> needs { sql.Db } {
+    sql"SELECT id, name, email, password_hash, email_verified_at, created_at_ms FROM users WHERE id = ${id}".query_opt<User>() catch { _ => .None }
+}
+
+pub fn find_user_by_email(email: str) -> Option<User> needs { sql.Db } {
+    let normalized = normalize_email(email)
+    sql"SELECT id, name, email, password_hash, email_verified_at, created_at_ms FROM users WHERE email = ${normalized}".query_opt<User>() catch { _ => .None }
+}
+
+pub fn current_principal(req: http.Request) -> Option<web.auth.Principal> needs { web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let cred = web.http.extract_credential(req, app.config.AppConfig.cookie_options().name)
+    match cred {
+        .None => .None,
+        _ => {
+            let checked: Result<web.auth.Principal, web.auth.Error> = try { web.auth.authenticate_credential(cred, now_ms())? }
+            match checked {
+                .Ok(p) => .Some(p),
+                .Err(_) => .None,
+            }
+        },
+    }
+}
+
+pub fn current_user(req: http.Request) -> Option<User> needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match current_principal(req) {
+        .Some(p) => find_user_by_id(p.user_id),
+        .None => .None,
+    }
+}
+
+pub fn require_user(req: http.Request) -> User needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } fails { web.auth.Error } {
+    let principal = web.http.require(req, "", app.config.AppConfig.require_options())?
+    match find_user_by_id(principal.user_id) {
+        .Some(u) => u,
+        .None => fail .Unauthenticated,
+    }
+}
+
+priv fn auth_failure(e: web.auth.Error) -> http.Response {
+    match e {
+        .Unauthenticated | .Expired | .InvalidToken => web.http.see_other("/login"),
+        .CsrfRejected => http.Response.text(403u16, "Forbidden").with_content_type("text/html; charset=utf-8"),
+        .Forbidden | .InteractiveRequired => http.Response.text(403u16, "Forbidden").with_content_type("text/html; charset=utf-8"),
+        _ => http.Response.text(500u16, "Something went wrong").with_content_type("text/html; charset=utf-8"),
+    }
+}
+
+/// Returns the signed-in user, or an HTML response that ends the request (login redirect or error).
+pub fn guard(req: http.Request) -> Result<User, http.Response> needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let checked: Result<User, web.auth.Error> = try { require_user(req)? }
+    match checked {
+        .Ok(u) => .Ok(u),
+        .Err(e) => .Err(auth_failure(e)),
+    }
+}
+
+pub fn page_guard(req: http.Request) -> Result<User, http.Response> needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    guard(req)
+}
+
+pub fn auth_failure_response(e: web.auth.Error) -> http.Response { auth_failure(e) }
+
+/// True when a credential is present and valid; never exposes user rows.
+pub fn signed_in(req: http.Request) -> bool needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    current_user(req) is .Some(_)
+}

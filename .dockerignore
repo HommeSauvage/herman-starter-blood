@@ -1,0 +1,25 @@
+# Keep the Docker build context to what the Dockerfile needs.
+.git
+.github
+.gitignore
+.idea
+.vscode
+.DS_Store
+*.log
+
+# Local env files; never send secrets into the build context.
+.env
+.env.*
+!.env.example
+
+# Generated output and local state.
+target
+data
+*.db
+*.db-*
+node_modules
+bun.lock
+
+# Local-only tooling and contract notes.
+scripts
+CONTRACT.txt

@@ -1,0 +1,84 @@
+/// SQL helpers for the auth module tables (login attempts, password resets) and the core
+/// users / auth_sessions tables. Every read helper degrades to a safe default on SQL failure.
+namespace app.modules.auth
+
+@derive(sql.Row)
+priv struct ResetRow {
+    pub id: str,
+    pub user_id: str,
+    pub token_hash: str,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub used_at_ms: i64,
+}
+
+priv const LOGIN_WINDOW_MS: i64 = 600_000i64
+priv const LOGIN_MAX_FAILURES: i64 = 10i64
+priv const RESET_TTL_MS: i64 = 1_800_000i64
+
+// --- login throttling ----------------------------------------------------------------
+
+priv fn login_failure_count(email: str, now_ms: i64) -> i64 needs { sql.Db } {
+    let cutoff = now_ms - LOGIN_WINDOW_MS
+    sql"SELECT COUNT(*) AS n FROM auth_login_attempts WHERE email = ${email} AND attempted_at_ms > ${cutoff}".scalar<i64>() catch { _ => 0i64 }
+}
+
+priv fn login_throttled(email: str, now_ms: i64) -> bool needs { sql.Db } {
+    login_failure_count(email, now_ms) >= LOGIN_MAX_FAILURES
+}
+
+priv fn record_login_failure(email: str, now_ms: i64) needs { sql.Db } {
+    let _ = sql"INSERT INTO auth_login_attempts (email, attempted_at_ms) VALUES (${email}, ${now_ms})".exec() catch { _ => 0i64 }
+    let cutoff = now_ms - LOGIN_WINDOW_MS
+    let _ = sql"DELETE FROM auth_login_attempts WHERE attempted_at_ms <= ${cutoff}".exec() catch { _ => 0i64 }
+}
+
+priv fn clear_login_failures(email: str) needs { sql.Db } {
+    let _ = sql"DELETE FROM auth_login_attempts WHERE email = ${email}".exec() catch { _ => 0i64 }
+}
+
+// --- users ---------------------------------------------------------------------------
+
+priv fn insert_user(id: str, name: str, email: str, password_hash: str, email_verified_at: i64, created_at_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${password_hash}, ${email_verified_at}, ${created_at_ms})".exec()?
+}
+
+priv fn update_user_profile(user_id: str, name: str, email: str, email_verified_at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE users SET name = ${name}, email = ${email}, email_verified_at = ${email_verified_at} WHERE id = ${user_id}".exec()?
+}
+
+priv fn update_user_password(user_id: str, password_hash: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE users SET password_hash = ${password_hash} WHERE id = ${user_id}".exec()?
+}
+
+/// Counts unexpired sessions for `user_id`; used only for the account summary.
+priv fn count_active_sessions(user_id: str, now_ms: i64) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) AS n FROM auth_sessions WHERE user_id = ${user_id} AND expires_at_ms > ${now_ms} AND (max_expires_at_ms = 0 OR max_expires_at_ms > ${now_ms})".scalar<i64>() catch { _ => 0i64 }
+}
+
+// --- password resets ----------------------------------------------------------------
+
+/// Replaces any outstanding reset tokens for the user with one fresh hashed token.
+priv fn create_password_reset(reset_id: str, user_id: str, token_hash: str, now_ms: i64) -> bool needs { sql.Db } {
+    let _ = sql"DELETE FROM auth_password_resets WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+    let expires_at_ms = now_ms + RESET_TTL_MS
+    let inserted = sql"INSERT INTO auth_password_resets (id, user_id, token_hash, created_at_ms, expires_at_ms, used_at_ms) VALUES (${reset_id}, ${user_id}, ${token_hash}, ${now_ms}, ${expires_at_ms}, ${0i64})".exec() catch { _ => return false }
+    inserted > 0i64
+}
+
+priv fn find_password_reset(token_hash: str, now_ms: i64) -> Option<ResetRow> needs { sql.Db } {
+    let found: Option<ResetRow> = sql"SELECT id, user_id, token_hash, created_at_ms, expires_at_ms, used_at_ms FROM auth_password_resets WHERE token_hash = ${token_hash}".query_opt<ResetRow>() catch { _ => return .None }
+    let .Some(row) = found else { return .None }
+    if !web.auth.ct_eq_str(row.token_hash, token_hash) { return .None }
+    if row.used_at_ms != 0i64 || now_ms >= row.expires_at_ms { return .None }
+    .Some(row)
+}
+
+priv fn consume_password_reset(reset_id: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE auth_password_resets SET used_at_ms = ${now_ms} WHERE id = ${reset_id} AND used_at_ms = 0".exec()?
+}
+
+priv fn purge_password_resets(user_id: str) needs { sql.Db } {
+    let _ = sql"DELETE FROM auth_password_resets WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+}
+

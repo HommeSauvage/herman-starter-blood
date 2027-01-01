@@ -1,0 +1,78 @@
+/// Application configuration service. All values come from process env, with local defaults.
+namespace app.config
+
+pub struct Config {
+    pub app_name: str
+    pub env: str
+    pub port: u16
+    pub host: str
+    pub db_path: str
+    pub app_url: str
+    pub root_dir: str
+    pub trust_forwarded: bool
+}
+
+pub shareable service AppConfig {
+    fn app_name() -> str
+    fn env() -> str
+    fn dev_mode() -> bool
+    fn port() -> u16
+    fn host() -> str
+    fn db_path() -> str
+    fn app_url() -> str
+    fn root_dir() -> str
+    fn trust_forwarded_host() -> bool
+    fn cookie_options() -> web.http.SessionCookieOptions
+    fn require_options() -> web.http.RequireOptions
+}
+
+priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v.trim().clone(),
+        .None => fallback.clone(),
+    }
+}
+
+pub fn config_from_env() -> Config needs { std.sys.Env } {
+    let env_name = env_str("APP_ENV", "local")
+    let dev = env_name != "production"
+    let trust = env_name == "production" || env_str("TRUST_FORWARDED_HOST", "") == "1"
+    let port = std.num.parse_u64(env_str("PORT", "8080")) ?? 8080u64
+    let host = env_str("HOST", if dev { "127.0.0.1" } else { "0.0.0.0" })
+    Config {
+        app_name: env_str("APP_NAME", "Herman Blood Starter"),
+        env: env_name,
+        port: port.to_u16(),
+        host,
+        db_path: env_str("DATABASE_PATH", "data/app.db"),
+        app_url: env_str("APP_URL", ""),
+        root_dir: env_str("APP_ROOT", "."),
+        trust_forwarded: trust,
+    }
+}
+
+pub layer Live(config: Config): AppConfig {
+    fn app_name() -> str { config.app_name.clone() }
+    fn env() -> str { config.env.clone() }
+    fn dev_mode() -> bool { config.env != "production" }
+    fn port() -> u16 { config.port }
+    fn host() -> str { config.host.clone() }
+    fn db_path() -> str { config.db_path.clone() }
+    fn app_url() -> str { config.app_url.clone() }
+    fn root_dir() -> str { config.root_dir.clone() }
+    fn trust_forwarded_host() -> bool { config.trust_forwarded }
+    fn cookie_options() -> web.http.SessionCookieOptions {
+        let dev = config.env != "production"
+        web.http.SessionCookieOptions {
+            name: if dev { "bw_session" } else { "__Host-bw_session" },
+            secure: !dev,
+        }
+    }
+    fn require_options() -> web.http.RequireOptions {
+        let cookie_name = if config.env == "production" { "__Host-bw_session" } else { "bw_session" }
+        web.http.RequireOptions {
+            cookie_name,
+            csrf: web.http.CsrfOptions { trust_forwarded_host: config.trust_forwarded },
+        }
+    }
+}

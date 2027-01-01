@@ -1,0 +1,143 @@
+/// Notes module tests: validation boundaries, draft re-render, and safe body rendering.
+namespace tests.modules.notes
+
+test "note validation enforces title and body limits and re-renders drafts" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_val", "Val", "val@example.com")?
+        let token = sign_in("u_val", 21u8)?
+
+        // Required title/body, including whitespace-only values.
+        let empty_title = http.Call.execute(req_post_form("/notes", token, form_body("", "Some body")))?
+        assert empty_title.status == 422u16
+        let et_html = empty_title.text()?
+        assert et_html.contains("Title is required.")
+        assert et_html.contains("action=\"/notes\"")
+        assert count_notes()? == 0i64
+
+        let blank_title = http.Call.execute(req_post_form("/notes", token, form_body("   ", "Some body")))?
+        assert blank_title.status == 422u16
+        assert (blank_title.text()?).contains("Title is required.")
+
+        let empty_body = http.Call.execute(req_post_form("/notes", token, form_body("Has title", "")))?
+        assert empty_body.status == 422u16
+        assert (empty_body.text()?).contains("Body is required.")
+
+        let blank_body = http.Call.execute(req_post_form("/notes", token, form_body("Has title", "  \n\t ")))?
+        assert blank_body.status == 422u16
+        assert (blank_body.text()?).contains("Body is required.")
+        assert count_notes()? == 0i64
+
+        // Title boundary: 120 characters accepted, 121 rejected; the draft is preserved.
+        let title_120 = std.text.repeat("a", 120u64)
+        let title_121 = std.text.repeat("a", 121u64)
+        let long_title = http.Call.execute(req_post_form("/notes", token, form_body(title_121, "Body")))?
+        assert long_title.status == 422u16
+        let lt_html = long_title.text()?
+        assert lt_html.contains("Title must be 120 characters or fewer.")
+        assert lt_html.contains(title_121)
+        assert count_notes()? == 0i64
+
+        let ok_title = http.Call.execute(req_post_form("/notes", token, form_body(title_120, "Body")))?
+        assert ok_title.status == 303u16
+        let ok_title_id = created_id(location_of(ok_title))
+        assert stored_title(ok_title_id)? == title_120
+
+        // Body boundary: 10000 characters accepted, 10001 rejected.
+        let body_10000 = std.text.repeat("b", 10_000u64)
+        let body_10001 = std.text.repeat("b", 10_001u64)
+        let long_body = http.Call.execute(req_post_form("/notes", token, form_body("Long body", body_10001)))?
+        assert long_body.status == 422u16
+        assert (long_body.text()?).contains("Body must be 10000 characters or fewer.")
+        assert count_notes()? == 1i64
+
+        let ok_body = http.Call.execute(req_post_form("/notes", token, form_body("Max body", body_10000)))?
+        assert ok_body.status == 303u16
+        let ok_body_id = created_id(location_of(ok_body))
+        assert stored_body(ok_body_id)? == body_10000
+        assert count_notes()? == 2i64
+
+        // Limits count characters, not UTF-8 bytes: 120 x "é" (240 bytes) is valid.
+        let unicode_120 = std.text.repeat("é", 120u64)
+        let unicode_121 = std.text.repeat("é", 121u64)
+        let unicode_ok = http.Call.execute(req_post_form("/notes", token, form_body(unicode_120, "Unicode body")))?
+        assert unicode_ok.status == 303u16
+        let unicode_bad = http.Call.execute(req_post_form("/notes", token, form_body(unicode_121, "Unicode body")))?
+        assert unicode_bad.status == 422u16
+        assert count_notes()? == 3i64
+
+        // Stored values are trimmed and browser CRLF newlines become LF.
+        let crlf = http.Call.execute(req_post_form("/notes", token, form_body("  Padded title  ", "  First\r\nSecond\r\n\r\nThird  ")))?
+        assert crlf.status == 303u16
+        let crlf_id = created_id(location_of(crlf))
+        assert stored_title(crlf_id)? == "Padded title"
+        assert stored_body(crlf_id)? == "First\nSecond\n\nThird"
+
+        // An invalid update re-renders the edit form and leaves the stored note unchanged.
+        let bad_update = http.Call.execute(req_post_form("/notes/${ok_title_id}", token, form_body("", "Changed body")))?
+        assert bad_update.status == 422u16
+        let bu_html = bad_update.text()?
+        assert bu_html.contains("Title is required.")
+        assert bu_html.contains("action=\"/notes/${ok_title_id}\"")
+        assert bu_html.contains("Changed body")
+        assert stored_title(ok_title_id)? == title_120
+        assert stored_body(ok_title_id)? == "Body"
+    }
+}
+
+test "note content is HTML-escaped and line breaks render as paragraphs" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_xss", "Xss", "xss@example.com")?
+        let token = sign_in("u_xss", 31u8)?
+        let payload_title = "<script>alert(\"title\")</script>"
+        let payload_body = "Hello <img src=x onerror=alert(1)> & \"quoted\"\nsecond line\n\nthird paragraph <b>bold</b>"
+        let created = http.Call.execute(req_post_form("/notes", token, form_body(payload_title, payload_body)))?
+        assert created.status == 303u16
+        let id = created_id(location_of(created))
+
+        let detail = http.Call.execute(req_get("/notes/${id}", token))?
+        assert detail.status == 200u16
+        let html = detail.text()?
+        // Raw markup from note content is never emitted; escaped text is.
+        assert !html.contains("<script>alert")
+        assert !html.contains("<img src=x")
+        assert !html.contains("<b>bold</b>")
+        assert html.contains("&lt;script&gt;alert(&quot;title&quot;)&lt;/script&gt;")
+        assert html.contains("&lt;img src=x onerror=alert(1)&gt;")
+        assert html.contains("&amp;")
+        // Blank lines separate paragraphs and single newlines become <br>.
+        assert html.contains("<p>")
+        assert html.contains("<br>")
+        assert html.contains("second line")
+        assert html.contains("third paragraph &lt;b&gt;bold&lt;/b&gt;")
+
+        // List and edit pages escape the same content.
+        let list = http.Call.execute(req_get("/notes", token))?
+        let list_html = list.text()?
+        assert !list_html.contains("<script>alert")
+        assert list_html.contains("&lt;script&gt;alert")
+        let edit = http.Call.execute(req_get("/notes/${id}/edit", token))?
+        let edit_html = edit.text()?
+        assert !edit_html.contains("<script>alert")
+        assert !edit_html.contains("<img src=x")
+        assert edit_html.contains("&lt;script&gt;alert")
+    }
+}
+

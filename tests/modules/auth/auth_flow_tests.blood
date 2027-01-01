@@ -1,0 +1,226 @@
+/// Native tests for auth seed, registration, login/logout, rate limiting, and guest guards.
+namespace app.tests.auth_flow
+
+test "auth seed creates the demo account idempotently and demo can sign in" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.identity.find_user_by_email("demo@example.com") is .None
+        assert app.modules.auth.seed() == 1u64
+        assert app.modules.auth.seed() == 0u64
+        let found = app.identity.find_user_by_email("DEMO@Example.com")
+        match found {
+            .Some(account) => {
+                assert account.name == "Demo User"
+                assert account.email == "demo@example.com"
+                assert account.email_verified_at > 0i64
+                assert account.password_hash.starts_with("$$argon2id$$v=19$$")
+                assert account.password_hash != "password123"
+                assert web.auth.verify_password("password123", account.password_hash)?
+                assert !web.auth.verify_password("wrong-password", account.password_hash)?
+            },
+            .None => assert false,
+        }
+        let login = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert login.status == 303u16
+        assert app.tests.auth_support.location_of(login) == "/dashboard"
+        let cookie = app.tests.auth_support.cookie_of(login)
+        assert cookie.starts_with("bw_session=sess_")
+        let set = login.header("Set-Cookie") ?? ""
+        assert set.contains("; HttpOnly")
+        assert set.contains("; SameSite=Lax")
+        assert set.contains("; Path=/")
+        let sessions: i64 = sql"SELECT COUNT(*) AS n FROM auth_sessions".scalar<i64>()?
+        assert sessions == 1i64
+        let dash = app.tests.auth_support.get("/dashboard", cookie)?
+        assert dash.status == 200u16
+        let html = app.tests.auth_support.body_text(dash)
+        assert html.contains("Welcome back, Demo User")
+        assert html.contains("demo@example.com")
+        assert html.contains("Verified")
+        assert html.contains("Account summary")
+        assert html.contains("Shortcuts")
+        assert html.contains("/settings/profile")
+        assert html.contains("/settings/security")
+    }
+}
+
+test "auth registration validates input, hashes passwords, and auto-signs-in" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let page = app.tests.auth_support.get("/register", "")?
+        assert page.status == 200u16
+        assert app.tests.auth_support.body_text(page).contains("Create account")
+        let short = app.tests.auth_support.register("Ada Lovelace", "Ada@Example.com", "short")?
+        assert short.status == 200u16
+        assert app.tests.auth_support.body_text(short).contains("at least 8 characters")
+        let bad_email = app.tests.auth_support.register("Ada Lovelace", "not-an-email", "longenough1")?
+        assert bad_email.status == 200u16
+        assert app.tests.auth_support.body_text(bad_email).contains("valid email")
+        let no_name = app.tests.auth_support.register("   ", "ada@example.com", "longenough1")?
+        assert no_name.status == 200u16
+        assert app.tests.auth_support.body_text(no_name).contains("Enter your name")
+        let users_before: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
+        assert users_before == 0i64
+        let made = app.tests.auth_support.register("Ada Lovelace", "Ada@Example.com", "correcthorse")?
+        assert made.status == 303u16
+        assert app.tests.auth_support.location_of(made) == "/dashboard"
+        let cookie = app.tests.auth_support.cookie_of(made)
+        assert cookie.starts_with("bw_session=sess_")
+        match app.identity.find_user_by_email("ada@example.com") {
+            .Some(account) => {
+                assert account.name == "Ada Lovelace"
+                assert account.email == "ada@example.com"
+                assert account.email_verified_at == 0i64
+                assert account.password_hash.starts_with("$$argon2id$$v=19$$")
+                assert account.password_hash != "correcthorse"
+                assert web.auth.verify_password("correcthorse", account.password_hash)?
+            },
+            .None => assert false,
+        }
+        let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
+        assert users == 1i64
+        let dash = app.tests.auth_support.get("/dashboard", cookie)?
+        assert dash.status == 200u16
+        let html = app.tests.auth_support.body_text(dash)
+        assert html.contains("Welcome back, Ada Lovelace")
+        assert html.contains("ada@example.com")
+        assert html.contains("Unverified")
+        let dup = app.tests.auth_support.register("Ada Again", "ADA@example.com", "anotherpass1")?
+        assert dup.status == 200u16
+        assert app.tests.auth_support.body_text(dup).contains("already exists")
+        let users_after: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
+        assert users_after == 1i64
+        let again = app.tests.auth_support.get("/register", cookie)?
+        assert again.status == 303u16
+        assert app.tests.auth_support.location_of(again) == "/dashboard"
+        let signed_in_login = app.tests.auth_support.get("/login", cookie)?
+        assert signed_in_login.status == 303u16
+        assert app.tests.auth_support.location_of(signed_in_login) == "/dashboard"
+    }
+}
+
+test "auth login rejects bad credentials, sets an HttpOnly cookie, and logout clears it" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        let wrong = app.tests.auth_support.login("demo@example.com", "nope-nope")?
+        assert wrong.status == 200u16
+        assert app.tests.auth_support.body_text(wrong).contains("Invalid email or password")
+        assert app.tests.auth_support.cookie_of(wrong).is_empty()
+        let unknown = app.tests.auth_support.login("ghost@example.com", "password123")?
+        assert unknown.status == 200u16
+        assert app.tests.auth_support.body_text(unknown).contains("Invalid email or password")
+        assert app.tests.auth_support.cookie_of(unknown).is_empty()
+        let attempts: i64 = sql"SELECT COUNT(*) AS n FROM auth_login_attempts".scalar<i64>()?
+        assert attempts == 2i64
+        let sessions_before: i64 = sql"SELECT COUNT(*) AS n FROM auth_sessions".scalar<i64>()?
+        assert sessions_before == 0i64
+        let ok = app.tests.auth_support.login("DEMO@EXAMPLE.COM", "password123")?
+        assert ok.status == 303u16
+        assert app.tests.auth_support.location_of(ok) == "/dashboard"
+        let cookie = app.tests.auth_support.cookie_of(ok)
+        assert cookie.starts_with("bw_session=sess_")
+        let set = ok.header("Set-Cookie") ?? ""
+        assert set.contains("; HttpOnly")
+        assert set.contains("; SameSite=Lax")
+        assert !set.contains("Secure")
+        let remaining: i64 = sql"SELECT COUNT(*) AS n FROM auth_login_attempts WHERE email = ${"demo@example.com"}".scalar<i64>()?
+        assert remaining == 0i64
+        assert (app.tests.auth_support.get("/dashboard", cookie)?).status == 200u16
+        let csrf = app.tests.auth_support.post_no_origin("/logout", "", cookie)?
+        assert csrf.status == 403u16
+        assert (app.tests.auth_support.get("/dashboard", cookie)?).status == 200u16
+        let out = app.tests.auth_support.post("/logout", "", cookie)?
+        assert out.status == 303u16
+        assert app.tests.auth_support.location_of(out) == "/login"
+        let clear = out.header("Set-Cookie") ?? ""
+        assert clear.starts_with("bw_session=;")
+        assert clear.contains("Max-Age=0")
+        assert clear.contains("HttpOnly")
+        let after = app.tests.auth_support.get("/dashboard", cookie)?
+        assert after.status == 303u16
+        assert app.tests.auth_support.location_of(after) == "/login"
+        let sessions_after: i64 = sql"SELECT COUNT(*) AS n FROM auth_sessions".scalar<i64>()?
+        assert sessions_after == 0i64
+        let guest = app.tests.auth_support.post("/logout", "", "bw_session=sess_stale")?
+        assert guest.status == 303u16
+        assert app.tests.auth_support.location_of(guest) == "/login"
+        let guest_clear = guest.header("Set-Cookie") ?? ""
+        assert guest_clear.starts_with("bw_session=;")
+        assert guest_clear.contains("Max-Age=0")
+    }
+}
+
+test "auth login rate limits after ten failures per email without blocking other emails" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        let other = app.tests.auth_support.register("Other User", "other@example.com", "otherpass99")?
+        assert other.status == 303u16
+        for i in 0..10u64 {
+            let failed = app.tests.auth_support.login("demo@example.com", "wrong-password-${i}")?
+            assert failed.status == 200u16
+        }
+        let blocked = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert blocked.status == 429u16
+        let html = app.tests.auth_support.body_text(blocked)
+        assert html.contains("Too many failed sign-in attempts")
+        assert app.tests.auth_support.cookie_of(blocked).is_empty()
+        let demo_attempts: i64 = sql"SELECT COUNT(*) AS n FROM auth_login_attempts WHERE email = ${"demo@example.com"}".scalar<i64>()?
+        assert demo_attempts == 10i64
+        let other_ok = app.tests.auth_support.login("other@example.com", "otherpass99")?
+        assert other_ok.status == 303u16
+        let other_attempts: i64 = sql"SELECT COUNT(*) AS n FROM auth_login_attempts WHERE email = ${"other@example.com"}".scalar<i64>()?
+        assert other_attempts == 0i64
+        let old_ms = app.identity.now_ms() - 601_000i64
+        let _ = sql"UPDATE auth_login_attempts SET attempted_at_ms = ${old_ms} WHERE email = ${"demo@example.com"}".exec()?
+        let recovered = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert recovered.status == 303u16
+        let cleared: i64 = sql"SELECT COUNT(*) AS n FROM auth_login_attempts WHERE email = ${"demo@example.com"}".scalar<i64>()?
+        assert cleared == 0i64
+    }
+}
+
+test "auth guarded pages redirect guests and cross-site POSTs fail CSRF" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        for path in ["/dashboard", "/settings/profile", "/settings/security"] {
+            let resp = app.tests.auth_support.get(path, "")?
+            assert resp.status == 303u16
+            assert app.tests.auth_support.location_of(resp) == "/login"
+        }
+        let login = app.tests.auth_support.post_no_origin("/login", app.tests.auth_support.form_of_login("x@example.com", "password123"), "")?
+        assert login.status == 403u16
+        let reg = app.tests.auth_support.post_no_origin("/register", app.tests.auth_support.form_of_register("X", "x@example.com", "password123"), "")?
+        assert reg.status == 403u16
+        let forgot = app.tests.auth_support.post_no_origin("/forgot-password", app.tests.auth_support.form_of_email("x@example.com"), "")?
+        assert forgot.status == 403u16
+        let logout = app.tests.auth_support.post_no_origin("/logout", "", "")?
+        assert logout.status == 403u16
+        let evil = app.tests.auth_support.post_from("/register", app.tests.auth_support.form_of_register("X", "x@example.com", "password123"), "", "http://evil.test")?
+        assert evil.status == 403u16
+        let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
+        assert users == 0i64
+        let guarded = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Guest", "guest@example.com"), "")?
+        assert guarded.status == 303u16
+        assert app.tests.auth_support.location_of(guarded) == "/login"
+        assert app.modules.auth.seed() == 1u64
+        let cookie = app.tests.auth_support.login_cookie("demo@example.com", "password123")?
+        let mutate = app.tests.auth_support.post_no_origin("/settings/profile", app.tests.auth_support.form_of_profile("Changed", "demo@example.com"), cookie)?
+        assert mutate.status == 403u16
+        match app.identity.find_user_by_email("demo@example.com") {
+            .Some(account) => assert account.name == "Demo User",
+            .None => assert false,
+        }
+        let signout_all = app.tests.auth_support.post_no_origin("/settings/sessions/sign-out-all", "", cookie)?
+        assert signout_all.status == 403u16
+        assert (app.tests.auth_support.get("/dashboard", cookie)?).status == 200u16
+        let signed_in_login = app.tests.auth_support.get("/login", cookie)?
+        assert signed_in_login.status == 303u16
+        assert app.tests.auth_support.location_of(signed_in_login) == "/dashboard"
+        let signed_in_forgot = app.tests.auth_support.get("/forgot-password", cookie)?
+        assert signed_in_forgot.status == 303u16
+        assert app.tests.auth_support.location_of(signed_in_forgot) == "/dashboard"
+    }
+}
+

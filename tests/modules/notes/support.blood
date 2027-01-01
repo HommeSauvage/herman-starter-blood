@@ -1,0 +1,136 @@
+/// Shared helpers for the notes module tests (same namespace as the test files).
+namespace tests.modules.notes
+
+/// One row from `PRAGMA table_info(notes)`.
+@derive(sql.Row)
+priv struct NotesColumn {
+    pub name: str
+    pub pk: i64
+}
+
+
+priv fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Notes Test Starter",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+priv fn token_entropy(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        out.push(seed.wrapping_add(i.to_u8()))
+    }
+    out
+}
+
+priv fn insert_user(id: str, name: str, email: str) -> () needs { sql.Db } fails { sql.Error } {
+    let now: i64 = 1_700_000_000_000i64
+    let zero: i64 = 0i64
+    let hash = "test-only-password-hash"
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${zero}, ${now})".exec()?
+}
+
+/// Mints a real session token for `user_id` in the session store; returns the raw cookie value.
+priv fn sign_in(user_id: str, seed: u8) -> str needs { web.auth.Store } fails { web.auth.Error } {
+    let minted = web.auth.mint_token(token_entropy(seed))?
+    let created: i64 = 1_700_000_000_000i64
+    let expires: i64 = 4_000_000_000_000i64
+    let session_id = "sess_${user_id}"
+    web.auth.Store.put_session(web.auth.Session {
+        id: session_id,
+        user_id: user_id.clone(),
+        token_hash: minted.hash_hex.clone(),
+        created_at_ms: created,
+        expires_at_ms: expires,
+    })?
+    minted.raw
+}
+
+priv fn cookie_of(token: str) -> str {
+    "bw_session=${token}"
+}
+
+priv fn form_body(title: str, body: str) -> str {
+    let out: str = ""
+    std.url.encode_form(mut out, "title")
+    out.push("=")
+    std.url.encode_form(mut out, title)
+    out.push("&")
+    std.url.encode_form(mut out, "body")
+    out.push("=")
+    std.url.encode_form(mut out, body)
+    out
+}
+
+priv fn req_get_anon(path: str) -> http.ClientRequest {
+    http.ClientRequest.get("http://app.test${path}")
+}
+
+priv fn req_get(path: str, token: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.get("http://app.test${path}")
+    base.with_header("Cookie", cookie_of(token))?
+}
+
+priv fn req_post_form(path: str, token: str, form: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}")
+    let with_cookie = base.with_header("Cookie", cookie_of(token))?
+    let with_origin = with_cookie.with_header("Origin", "http://app.test")?
+    let with_type = with_origin.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    with_type.with_text_body(form)
+}
+
+priv fn req_post_anon(path: str, form: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}")
+    let with_origin = base.with_header("Origin", "http://app.test")?
+    let with_type = with_origin.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    with_type.with_text_body(form)
+}
+
+priv fn req_post_no_origin(path: str, token: str, form: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}")
+    let with_cookie = base.with_header("Cookie", cookie_of(token))?
+    let with_type = with_cookie.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    with_type.with_text_body(form)
+}
+
+priv fn req_post_foreign_origin(path: str, token: str, form: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}")
+    let with_cookie = base.with_header("Cookie", cookie_of(token))?
+    let with_origin = with_cookie.with_header("Origin", "http://evil.test")?
+    let with_type = with_origin.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    with_type.with_text_body(form)
+}
+
+priv fn location_of(resp: http.ClientResponse) -> str {
+    resp.header("location") ?? ""
+}
+
+/// "/notes/<id>?notice=created" -> "<id>"
+priv fn created_id(location: str) -> str {
+    let rest = location.strip_prefix("/notes/") ?? location
+    let cut = rest.find("?") ?? rest.len()
+    rest[0u64..cut].clone()
+}
+
+priv fn count_notes() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM notes".scalar<i64>()?
+}
+
+priv fn count_by_title(title: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM notes WHERE title = ${title}".scalar<i64>()?
+}
+
+priv fn stored_title(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT title FROM notes WHERE id = ${id}".scalar<str>()?
+}
+
+priv fn stored_body(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT body FROM notes WHERE id = ${id}".scalar<str>()?
+}

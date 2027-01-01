@@ -1,0 +1,233 @@
+/// Teams data access, row types, validation, and role helpers.
+namespace app.modules.teams
+
+/// Invitation links stay valid for seven days.
+priv const INVITE_TTL_MS: i64 = 604_800_000i64
+
+@derive(sql.Row)
+priv struct TeamMembershipRow {
+    pub id: str
+    pub name: str
+    pub owner_id: str
+    pub created_at_ms: i64
+    pub role: str
+}
+
+@derive(sql.Row)
+priv struct TeamListItem {
+    pub id: str
+    pub name: str
+    pub owner_id: str
+    pub created_at_ms: i64
+    pub role: str
+    pub member_count: i64
+}
+
+@derive(sql.Row)
+priv struct MemberRow {
+    pub user_id: str
+    pub role: str
+    pub created_at_ms: i64
+    pub name: str
+    pub email: str
+}
+
+@derive(sql.Row)
+priv struct InvitationRow {
+    pub id: str
+    pub team_id: str
+    pub email: str
+    pub role: str
+    pub invited_by: str
+    pub expires_at_ms: i64
+    pub accepted_at_ms: i64
+    pub created_at_ms: i64
+    pub inviter_name: str
+}
+
+@derive(sql.Row)
+priv struct InvitationDetailRow {
+    pub id: str
+    pub team_id: str
+    pub email: str
+    pub role: str
+    pub invited_by: str
+    pub token_hash: str
+    pub expires_at_ms: i64
+    pub accepted_at_ms: i64
+    pub created_at_ms: i64
+    pub team_name: str
+    pub inviter_name: str
+}
+
+@derive(sql.Row)
+priv struct RoleRow {
+    pub role: str
+}
+
+priv struct InviteToken {
+    pub raw: str
+    pub hash_hex: str
+}
+
+@derive(sql.Row)
+priv struct DemoTeamRow {
+    pub id: str
+}
+
+/// True when the viewer is the team's recorded owner and holds the owner membership role.
+priv fn is_owner(team: TeamMembershipRow, user_id: str) -> bool {
+    team.role == "owner" && team.owner_id == user_id
+}
+
+/// True when the viewer may rename the team, invite people, and revoke invitations.
+priv fn can_manage(team: TeamMembershipRow) -> bool {
+    team.role == "owner" || team.role == "admin"
+}
+
+/// Loads a team only when `user_id` is a member of it; non-members and missing teams both get None.
+priv fn find_team_for(team_id: str, user_id: str) -> Option<TeamMembershipRow> needs { sql.Db } {
+    if team_id.is_empty() { return .None }
+    sql"SELECT t.id AS id, t.name AS name, t.owner_id AS owner_id, t.created_at_ms AS created_at_ms, m.role AS role FROM teams t JOIN team_members m ON m.team_id = t.id AND m.user_id = ${user_id} WHERE t.id = ${team_id}".query_opt<TeamMembershipRow>() catch { _ => .None }
+}
+
+/// Returns the membership role for `user_id` in `team_id`, or None when the user is not a member.
+priv fn find_member_role(team_id: str, user_id: str) -> Option<str> needs { sql.Db } {
+    let found: Option<RoleRow> = sql"SELECT role FROM team_members WHERE team_id = ${team_id} AND user_id = ${user_id}".query_opt<RoleRow>() catch { _ => .None }
+    match found {
+        .Some(row) => .Some(row.role),
+        .None => .None,
+    }
+}
+
+/// Teams the user belongs to, newest first, with the user's role and the member count.
+priv fn list_teams_for_user(user_id: str) -> Vec<TeamListItem> needs { sql.Db } {
+    let rows: Vec<TeamListItem> = sql"SELECT t.id AS id, t.name AS name, t.owner_id AS owner_id, t.created_at_ms AS created_at_ms, m.role AS role, (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS member_count FROM teams t JOIN team_members m ON m.team_id = t.id AND m.user_id = ${user_id} ORDER BY t.created_at_ms DESC, t.id ASC".query_as<TeamListItem>() catch { _ => [] }
+    rows
+}
+
+/// Team members ordered owner first, then admins, then members by email.
+priv fn list_members(team_id: str) -> Vec<MemberRow> needs { sql.Db } {
+    let rows: Vec<MemberRow> = sql"SELECT m.user_id AS user_id, m.role AS role, m.created_at_ms AS created_at_ms, u.name AS name, u.email AS email FROM team_members m JOIN users u ON u.id = m.user_id WHERE m.team_id = ${team_id} ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, u.email ASC".query_as<MemberRow>() catch { _ => [] }
+    rows
+}
+
+/// Unaccepted invitations for a team (pending and expired), newest first.
+priv fn list_open_invitations(team_id: str) -> Vec<InvitationRow> needs { sql.Db } {
+    let rows: Vec<InvitationRow> = sql"SELECT i.id AS id, i.team_id AS team_id, i.email AS email, i.role AS role, i.invited_by AS invited_by, i.expires_at_ms AS expires_at_ms, i.accepted_at_ms AS accepted_at_ms, i.created_at_ms AS created_at_ms, COALESCE(u.name, 'A team member') AS inviter_name FROM team_invitations i LEFT JOIN users u ON u.id = i.invited_by WHERE i.team_id = ${team_id} AND i.accepted_at_ms = 0 ORDER BY i.created_at_ms DESC".query_as<InvitationRow>() catch { _ => [] }
+    rows
+}
+
+/// Looks up an invitation by the raw token from the URL; only the hash is stored and compared.
+priv fn find_invitation_by_token(raw_token: str) -> Option<InvitationDetailRow> needs { sql.Db } {
+    if raw_token.is_empty() || raw_token.len() > 200u64 { return .None }
+    let token_hash = web.auth.hash_token(raw_token)
+    let found: Option<InvitationDetailRow> = sql"SELECT i.id AS id, i.team_id AS team_id, i.email AS email, i.role AS role, i.invited_by AS invited_by, i.token_hash AS token_hash, i.expires_at_ms AS expires_at_ms, i.accepted_at_ms AS accepted_at_ms, i.created_at_ms AS created_at_ms, t.name AS team_name, COALESCE(u.name, 'A team member') AS inviter_name FROM team_invitations i JOIN teams t ON t.id = i.team_id LEFT JOIN users u ON u.id = i.invited_by WHERE i.token_hash = ${token_hash}".query_opt<InvitationDetailRow>() catch { _ => .None }
+    match found {
+        .Some(row) => {
+            if web.auth.ct_eq_str(row.token_hash, token_hash) { .Some(row) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+/// True when a registered user with this normalized email already belongs to the team.
+priv fn team_has_member_email(team_id: str, email: str) -> bool needs { sql.Db } {
+    let count: i64 = sql"SELECT COUNT(*) FROM team_members m JOIN users u ON u.id = m.user_id WHERE m.team_id = ${team_id} AND LOWER(u.email) = ${email}".scalar<i64>() catch { _ => 0i64 }
+    count > 0i64
+}
+
+/// True when an unexpired, unaccepted invitation for this email already exists on the team.
+priv fn team_has_pending_invite_email(team_id: str, email: str, now_ms: i64) -> bool needs { sql.Db } {
+    let count: i64 = sql"SELECT COUNT(*) FROM team_invitations WHERE team_id = ${team_id} AND email = ${email} AND accepted_at_ms = 0 AND expires_at_ms > ${now_ms}".scalar<i64>() catch { _ => 0i64 }
+    count > 0i64
+}
+
+/// Trims and validates a team name: required, at most 80 UTF-8 bytes, no control characters.
+priv fn clean_team_name(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 80u64 { return .None }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 { return .None }
+    }
+    .Some(trimmed.clone())
+}
+
+/// Normalizes and validates an invitation email: one @, non-empty local and dotted domain, no whitespace.
+priv fn valid_email(raw: str) -> Option<str> {
+    let email = app.identity.normalize_email(raw)
+    if email.len() < 3u64 || email.len() > 254u64 { return .None }
+    let at = email.find("@") ?? 0u64
+    if at == 0u64 || at > 64u64 || at + 1u64 >= email.len() { return .None }
+    for i in 0..email.len() {
+        let b = email.byte(i)
+        if b <= 32u8 || b == 127u8 { return .None }
+        if b == '@' && i != at { return .None }
+    }
+    let domain = email[(at + 1u64)..email.len()]
+    if domain.is_empty() || domain.len() > 253u64 || !domain.contains(".") { return .None }
+    if domain.starts_with(".") || domain.ends_with(".") || domain.contains("..") { return .None }
+    .Some(email)
+}
+
+/// Only member and admin can be granted through invitations or role changes; owner is fixed at creation.
+priv fn valid_invite_role(role: str) -> bool {
+    role == "member" || role == "admin"
+}
+
+/// Shape check for the one-time invite token echoed back on the team page after creation.
+priv fn is_invite_token_shape(token: str) -> bool {
+    if !token.starts_with("inv_") { return false }
+    if token.len() < 32u64 || token.len() > 80u64 { return false }
+    for i in 4u64..token.len() {
+        let b = token.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Mints a fresh opaque invitation token (32 random bytes, base64url) and its SHA-256 hex digest.
+priv fn issue_invite_token() -> Option<InviteToken> needs { std.sys.Random } {
+    let entropy: Vec<u8> = app.identity.random_bytes(32u64) catch { _ => [] }
+    if entropy.len() < 32u64 { return .None }
+    let raw = "inv_${web.auth.base64url_encode(entropy)}"
+    let hash_hex = web.auth.hash_token(raw)
+    .Some(InviteToken { raw: raw, hash_hex: hash_hex })
+}
+
+/// Reads DEMO_EMAIL when present, otherwise demo@example.com, normalized for lookup.
+priv fn demo_email() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("DEMO_EMAIL") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { "demo@example.com".clone() } else { app.identity.normalize_email(trimmed) }
+        },
+        .None => "demo@example.com".clone(),
+    }
+}
+
+/// Finds the demo user; returns None when auth has not seeded it (teams never creates users).
+priv fn find_demo_user() -> Option<app.identity.User> needs { sql.Db, std.sys.Env } {
+    app.identity.find_user_by_email(demo_email())
+}
+
+/// Ensures the demo team exists for the demo user; returns 1 only when it creates the team.
+priv fn seed_demo() -> u64 needs { sql.Db, std.sys.Random, std.sys.Env, std.sys.Clock } fails { sql.Error, web.auth.Error } {
+    let .Some(user) = find_demo_user() else { return 0u64 }
+    let demo_name = "Demo Team"
+    let owner_role = "owner"
+    let existing: Option<DemoTeamRow> = sql"SELECT id FROM teams WHERE name = ${demo_name} AND owner_id = ${user.id}".query_opt<DemoTeamRow>()?
+    let now = app.identity.now_ms()
+    if existing is .Some(row) {
+        let _ = sql"INSERT INTO team_members (team_id, user_id, role, created_at_ms) VALUES (${row.id}, ${user.id}, ${owner_role}, ${now}) ON CONFLICT (team_id, user_id) DO NOTHING".exec()?
+        return 0u64
+    }
+    let team_id = app.identity.new_id()?
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO teams (id, name, owner_id, created_at_ms) VALUES (${team_id}, ${demo_name}, ${user.id}, ${now})")?
+        let _ = tx.exec(sql"INSERT INTO team_members (team_id, user_id, role, created_at_ms) VALUES (${team_id}, ${user.id}, ${owner_role}, ${now})")?
+        1u64
+    }?
+}

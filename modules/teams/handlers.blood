@@ -1,0 +1,348 @@
+/// Teams route handlers: guards, CSRF-protected mutations, server-side authorization, and redirects.
+namespace app.modules.teams
+
+priv fn form_pairs(req: http.Request) -> Vec<(str, str)> {
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    http.Form.parse(body)
+}
+
+priv fn query_pairs(req: http.Request) -> Vec<(str, str)> {
+    let query = std.text.from_utf8_lossy(req.query())
+    http.Form.parse(query)
+}
+
+priv fn team_invitation_gone(title: str, message: str, status: u16) -> http.Response {
+    app.ui.error_page(status, title, message)
+}
+
+priv fn render_rename_error(move user: app.identity.User, team: TeamMembershipRow, value: str, message: str) -> http.Response needs { sql.Db, std.sys.Clock, app.config.AppConfig } {
+    let opts = TeamPageOptions { error: message.clone(), rename_value: value.clone(), rename_error: message.clone() }
+    let resp = render_team_page(move user, team, opts)
+    resp.status = 422u16
+    resp
+}
+
+priv fn render_invite_error(move user: app.identity.User, team: TeamMembershipRow, email: str, role: str, message: str) -> http.Response needs { sql.Db, std.sys.Clock, app.config.AppConfig } {
+    let opts = TeamPageOptions { error: message.clone(), invite_email: email.clone(), invite_role: role.clone(), invite_error: message.clone() }
+    let resp = render_team_page(move user, team, opts)
+    resp.status = 422u16
+    resp
+}
+
+priv fn handle_teams_index(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let pairs = query_pairs(req)
+    let notice = http.Form.get_cloned(pairs, "notice") ?? ""
+    let opts = TeamsIndexOptions { notice: notice }
+    render_teams_index(move user, opts)
+}
+
+priv fn handle_teams_create(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let pairs = form_pairs(req)
+    let raw_name = http.Form.get_cloned(pairs, "name") ?? ""
+    let .Some(name) = clean_team_name(raw_name) else {
+        let opts = TeamsIndexOptions { error: "Enter a team name (1-80 characters).", name_value: raw_name }
+        let resp = render_teams_index(move user, opts)
+        resp.status = 422u16
+        return resp
+    }
+    let team_id = app.identity.new_id() catch { _ => "" }
+    if team_id.is_empty() {
+        return server_error("We could not create the team. Please try again.")
+    }
+    let now = app.identity.now_ms()
+    let owner_role = "owner"
+    let created: Result<i64, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let _ = tx.exec(sql"INSERT INTO teams (id, name, owner_id, created_at_ms) VALUES (${team_id}, ${name}, ${user.id}, ${now})")?
+            let _ = tx.exec(sql"INSERT INTO team_members (team_id, user_id, role, created_at_ms) VALUES (${team_id}, ${user.id}, ${owner_role}, ${now})")?
+            1i64
+        }?
+    }
+    match created {
+        .Ok(_) => web.http.see_other("/teams/${team_id}?notice=created"),
+        .Err(_) => server_error("We could not create the team. Please try again."),
+    }
+}
+
+priv fn handle_team_show(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    let pairs = query_pairs(req)
+    let notice = http.Form.get_cloned(pairs, "notice") ?? ""
+    let invited = http.Form.get_cloned(pairs, "invited") ?? ""
+    let opts = TeamPageOptions { notice: notice, invite_token: invited }
+    render_team_page(move user, team, opts)
+}
+
+priv fn handle_team_rename(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    if !can_manage(team) {
+        return forbidden("Only the team owner or an admin can rename the team.")
+    }
+    let pairs = form_pairs(req)
+    let raw_name = http.Form.get_cloned(pairs, "name") ?? ""
+    let .Some(name) = clean_team_name(raw_name) else {
+        return render_rename_error(move user, team, raw_name, "Enter a team name (1-80 characters).")
+    }
+    let updated: i64 = sql"UPDATE teams SET name = ${name} WHERE id = ${team_id}".exec() catch { _ => -1i64 }
+    if updated < 0i64 {
+        return server_error("We could not rename the team. Please try again.")
+    }
+    web.http.see_other("/teams/${team_id}?notice=renamed")
+}
+
+priv fn handle_team_delete(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    if !is_owner(team, user.id) {
+        return forbidden("Only the team owner can delete the team.")
+    }
+    let deleted: Result<bool, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let _ = tx.exec(sql"DELETE FROM team_invitations WHERE team_id = ${team_id}")?
+            let _ = tx.exec(sql"DELETE FROM team_members WHERE team_id = ${team_id}")?
+            let n = tx.exec(sql"DELETE FROM teams WHERE id = ${team_id}")?
+            n > 0i64
+        }?
+    }
+    match deleted {
+        .Ok(true) => web.http.see_other("/teams?notice=deleted"),
+        .Ok(false) => team_not_found(),
+        .Err(_) => server_error("We could not delete the team. Please try again."),
+    }
+}
+
+priv fn handle_team_invite(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    if !can_manage(team) {
+        return forbidden("Only the team owner or an admin can invite people.")
+    }
+    let pairs = form_pairs(req)
+    let raw_email = http.Form.get_cloned(pairs, "email") ?? ""
+    let role_input = http.Form.get_cloned(pairs, "role") ?? ""
+    let role = if role_input.is_empty() { "member".clone() } else { role_input.trim().clone() }
+    let email_input = raw_email.trim().clone()
+    if !valid_invite_role(role) {
+        return render_invite_error(move user, team, email_input, "member", "Choose a valid role: member or admin.")
+    }
+    let .Some(email) = valid_email(email_input) else {
+        return render_invite_error(move user, team, email_input, role, "Enter a valid email address.")
+    }
+    let now = app.identity.now_ms()
+    if team_has_member_email(team_id, email) {
+        return render_invite_error(move user, team, email, role, "That person is already a member of this team.")
+    }
+    if team_has_pending_invite_email(team_id, email, now) {
+        return render_invite_error(move user, team, email, role, "An invitation for that email is already pending.")
+    }
+    let .Some(token) = issue_invite_token() else {
+        return server_error("We could not create the invitation. Please try again.")
+    }
+    let invite_id = app.identity.new_id() catch { _ => "" }
+    if invite_id.is_empty() {
+        return server_error("We could not create the invitation. Please try again.")
+    }
+    let expires_at = now + INVITE_TTL_MS
+    let saved: Result<i64, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let _ = tx.exec(sql"DELETE FROM team_invitations WHERE team_id = ${team_id} AND email = ${email} AND accepted_at_ms = 0 AND expires_at_ms <= ${now}")?
+            let _ = tx.exec(sql"INSERT INTO team_invitations (id, team_id, email, role, token_hash, invited_by, expires_at_ms, accepted_at_ms, created_at_ms) VALUES (${invite_id}, ${team_id}, ${email}, ${role}, ${token.hash_hex}, ${user.id}, ${expires_at}, ${0i64}, ${now})")?
+            1i64
+        }?
+    }
+    match saved {
+        .Ok(_) => web.http.see_other("/teams/${team_id}?invited=${token.raw}"),
+        .Err(_) => server_error("We could not create the invitation. Please try again."),
+    }
+}
+
+priv fn handle_team_invite_revoke(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    if !can_manage(team) {
+        return forbidden("Only the team owner or an admin can revoke invitations.")
+    }
+    let inv_id = req.param(1u64) ?? ""
+    if inv_id.is_empty() { return invitation_not_found() }
+    let removed: i64 = sql"DELETE FROM team_invitations WHERE id = ${inv_id} AND team_id = ${team_id} AND accepted_at_ms = 0".exec() catch { _ => -1i64 }
+    if removed < 0i64 {
+        return server_error("We could not revoke the invitation. Please try again.")
+    }
+    if removed == 0i64 { return invitation_not_found() }
+    web.http.see_other("/teams/${team_id}?notice=revoked")
+}
+
+priv fn handle_team_member_role(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    if !is_owner(team, user.id) {
+        return forbidden("Only the team owner can change member roles.")
+    }
+    let target_id = req.param(1u64) ?? ""
+    if target_id.is_empty() { return member_not_found() }
+    let pairs = form_pairs(req)
+    let role_input = http.Form.get_cloned(pairs, "role") ?? ""
+    let new_role = role_input.trim().clone()
+    if !valid_invite_role(new_role) {
+        return bad_request("Invalid role", "Choose either member or admin.")
+    }
+    let .Some(target_role) = find_member_role(team_id, target_id) else { return member_not_found() }
+    if target_role == "owner" || target_id == team.owner_id || target_id == user.id {
+        return bad_request("Owner protected", "The team owner's role cannot be changed. Transferring ownership is not supported.")
+    }
+    let updated: i64 = sql"UPDATE team_members SET role = ${new_role} WHERE team_id = ${team_id} AND user_id = ${target_id}".exec() catch { _ => -1i64 }
+    if updated < 0i64 {
+        return server_error("We could not update the member role. Please try again.")
+    }
+    if updated == 0i64 { return member_not_found() }
+    web.http.see_other("/teams/${team_id}?notice=role")
+}
+
+priv fn handle_team_member_remove(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    if !can_manage(team) {
+        return forbidden("Only the team owner or an admin can remove members.")
+    }
+    let target_id = req.param(1u64) ?? ""
+    if target_id.is_empty() { return member_not_found() }
+    let .Some(target_role) = find_member_role(team_id, target_id) else { return member_not_found() }
+    if target_role == "owner" || target_id == team.owner_id {
+        return bad_request("Owner protected", "The team owner cannot be removed. Transferring ownership is not supported.")
+    }
+    let actor_is_owner = is_owner(team, user.id)
+    if !actor_is_owner && target_role == "admin" && target_id != user.id {
+        return forbidden("Admins can only remove members, not other admins.")
+    }
+    let removed: i64 = sql"DELETE FROM team_members WHERE team_id = ${team_id} AND user_id = ${target_id} AND role != 'owner'".exec() catch { _ => -1i64 }
+    if removed < 0i64 {
+        return server_error("We could not remove the member. Please try again.")
+    }
+    if removed == 0i64 { return member_not_found() }
+    if target_id == user.id {
+        web.http.see_other("/teams?notice=left")
+    } else {
+        web.http.see_other("/teams/${team_id}?notice=removed")
+    }
+}
+
+priv fn handle_invitation_show(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user_opt = app.identity.current_user(req)
+    let token = req.param(0u64) ?? ""
+    let .Some(inv) = find_invitation_by_token(token) else {
+        return render_invitation_notice(move user_opt, "Invitation not found", "This invitation link is invalid or has been revoked.", 404u16)
+    }
+    let now = app.identity.now_ms()
+    if inv.accepted_at_ms != 0i64 {
+        return render_invitation_notice(move user_opt, "Invitation already accepted", "This invitation has already been used.", 410u16)
+    }
+    if now >= inv.expires_at_ms {
+        return render_invitation_notice(move user_opt, "Invitation expired", "This invitation has expired. Ask a team owner or admin for a new one.", 410u16)
+    }
+    render_invitation_page(move user_opt, inv, token, now)
+}
+
+priv fn handle_invitation_accept(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let token = req.param(0u64) ?? ""
+    let .Some(inv) = find_invitation_by_token(token) else {
+        return team_invitation_gone("Invitation not found", "This invitation link is invalid or has been revoked.", 404u16)
+    }
+    let now = app.identity.now_ms()
+    if inv.accepted_at_ms != 0i64 {
+        return team_invitation_gone("Invitation already accepted", "This invitation has already been used.", 410u16)
+    }
+    if now >= inv.expires_at_ms {
+        return team_invitation_gone("Invitation expired", "This invitation has expired. Ask a team owner or admin for a new one.", 410u16)
+    }
+    let viewer_norm = app.identity.normalize_email(user.email.clone())
+    let invite_norm = app.identity.normalize_email(inv.email.clone())
+    if viewer_norm != invite_norm {
+        return forbidden("This invitation was sent to a different email address. Sign in with the invited email to accept it.")
+    }
+    let accepted: Result<bool, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let n = tx.exec(sql"UPDATE team_invitations SET accepted_at_ms = ${now} WHERE id = ${inv.id} AND team_id = ${inv.team_id} AND accepted_at_ms = 0")?
+            if n == 0i64 { return false }
+            let _ = tx.exec(sql"INSERT INTO team_members (team_id, user_id, role, created_at_ms) VALUES (${inv.team_id}, ${user.id}, ${inv.role}, ${now}) ON CONFLICT (team_id, user_id) DO NOTHING")?
+            true
+        }?
+    }
+    match accepted {
+        .Ok(true) => web.http.see_other("/teams/${inv.team_id}?notice=accepted"),
+        .Ok(false) => team_invitation_gone("Invitation already accepted", "This invitation has already been used.", 410u16),
+        .Err(_) => server_error("We could not accept the invitation. Please try again."),
+    }
+}
+
+priv fn handle_invitation_decline(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let token = req.param(0u64) ?? ""
+    let .Some(inv) = find_invitation_by_token(token) else {
+        return team_invitation_gone("Invitation not found", "This invitation link is invalid or has been revoked.", 404u16)
+    }
+    let now = app.identity.now_ms()
+    if inv.accepted_at_ms != 0i64 {
+        return team_invitation_gone("Invitation already accepted", "This invitation has already been used.", 410u16)
+    }
+    if now >= inv.expires_at_ms {
+        return team_invitation_gone("Invitation expired", "This invitation has expired. Ask a team owner or admin for a new one.", 410u16)
+    }
+    let viewer_norm = app.identity.normalize_email(user.email.clone())
+    let invite_norm = app.identity.normalize_email(inv.email.clone())
+    if viewer_norm != invite_norm {
+        return forbidden("This invitation was sent to a different email address. Sign in with the invited email to decline it.")
+    }
+    let removed: i64 = sql"DELETE FROM team_invitations WHERE id = ${inv.id} AND team_id = ${inv.team_id} AND accepted_at_ms = 0".exec() catch { _ => -1i64 }
+    if removed < 0i64 {
+        return server_error("We could not decline the invitation. Please try again.")
+    }
+    if removed == 0i64 {
+        return team_invitation_gone("Invitation already accepted", "This invitation has already been used.", 410u16)
+    }
+    web.http.see_other("/teams?notice=declined")
+}

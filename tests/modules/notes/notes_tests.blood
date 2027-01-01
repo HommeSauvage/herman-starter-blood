@@ -1,0 +1,286 @@
+/// Notes module tests: unauthenticated redirects, CSRF, CRUD, and idempotent seeding.
+namespace tests.modules.notes
+
+test "notes require sign-in and reject cross-site POSTs" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        let alice = sign_in("u_alice", 1u8)?
+
+        // Anonymous GETs redirect to /login and never render notes.
+        let list_anon = http.Call.execute(req_get_anon("/notes"))?
+        assert list_anon.status == 303u16
+        assert location_of(list_anon) == "/login"
+        let new_anon = http.Call.execute(req_get_anon("/notes/new"))?
+        assert new_anon.status == 303u16
+        assert location_of(new_anon) == "/login"
+        let show_anon = http.Call.execute(req_get_anon("/notes/anything"))?
+        assert show_anon.status == 303u16
+        assert location_of(show_anon) == "/login"
+
+        // POST with a valid Origin but no session redirects to /login.
+        let post_anon = http.Call.execute(req_post_anon("/notes", form_body("Sneaky", "Body")))?
+        assert post_anon.status == 303u16
+        assert location_of(post_anon) == "/login"
+        assert count_notes()? == 0i64
+
+        // Cookie POSTs without Origin or with a foreign Origin fail CSRF with 403.
+        let no_origin = http.Call.execute(req_post_no_origin("/notes", alice, form_body("No origin", "Body")))?
+        assert no_origin.status == 403u16
+        let foreign = http.Call.execute(req_post_foreign_origin("/notes", alice, form_body("Evil", "Body")))?
+        assert foreign.status == 403u16
+        assert count_notes()? == 0i64
+
+        // A stale cookie is treated as anonymous.
+        let stale = http.Call.execute(req_get("/notes", "not-a-real-token"))?
+        assert stale.status == 303u16
+        assert location_of(stale) == "/login"
+
+        // The Notes nav item appears only for a signed-in user.
+        let home_anon = http.Call.execute(req_get_anon("/"))?
+        assert !(home_anon.text()?).contains("href=\"/notes\"")
+        let list_ok = http.Call.execute(req_get("/notes", alice))?
+        assert list_ok.status == 200u16
+        assert (list_ok.text()?).contains("href=\"/notes\"")
+    }
+}
+
+test "notes CRUD lifecycle is owner-scoped, newest first, with flash states" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        insert_user("u_bob", "Bob", "bob@example.com")?
+        let alice = sign_in("u_alice", 11u8)?
+        let bob = sign_in("u_bob", 12u8)?
+
+        // Empty state with CTA.
+        let empty = http.Call.execute(req_get("/notes", alice))?
+        assert empty.status == 200u16
+        let empty_html = empty.text()?
+        assert empty_html.contains("No notes yet")
+        assert empty_html.contains("Create your first note")
+        assert empty_html.contains("href=\"/notes/new\"")
+
+        // Create: 303 to the detail page with a created flash.
+        let created = http.Call.execute(req_post_form("/notes", alice, form_body("First note", "Line one\nLine two\n\nSecond paragraph")))?
+        assert created.status == 303u16
+        let loc = location_of(created)
+        assert loc.starts_with("/notes/")
+        assert loc.ends_with("?notice=created")
+        let id = created_id(loc)
+        assert !id.is_empty()
+        assert !id.contains("/")
+
+        // Following the redirect target shows title, body, created flash, and actions.
+        let detail = http.Call.execute(req_get(loc, alice))?
+        assert detail.status == 200u16
+        let detail_html = detail.text()?
+        assert detail_html.contains("First note")
+        assert detail_html.contains("Note created.")
+        assert detail_html.contains("Line one")
+        assert detail_html.contains("Line two")
+        assert detail_html.contains("Second paragraph")
+        assert detail_html.contains("href=\"/notes/${id}/edit\"")
+        assert detail_html.contains("action=\"/notes/${id}/delete\"")
+        assert detail_html.contains("btn btn-danger")
+
+        // List shows notes newest first and drops the empty state.
+        let second = http.Call.execute(req_post_form("/notes", alice, form_body("Second note", "Later body")))?
+        assert second.status == 303u16
+        let second_id = created_id(location_of(second))
+        let listed = http.Call.execute(req_get("/notes", alice))?
+        assert listed.status == 200u16
+        let listed_html = listed.text()?
+        assert listed_html.contains("First note")
+        assert listed_html.contains("Second note")
+        assert !listed_html.contains("No notes yet")
+        let second_at = listed_html.find("Second note") ?? 0u64
+        let first_at = listed_html.find("First note") ?? 0u64
+        assert second_at < first_at
+
+        // Edit form is prefilled with the stored note.
+        let edit = http.Call.execute(req_get("/notes/${id}/edit", alice))?
+        assert edit.status == 200u16
+        let edit_html = edit.text()?
+        assert edit_html.contains("value=\"First note\"")
+        assert edit_html.contains("Line one")
+        assert edit_html.contains("action=\"/notes/${id}\"")
+
+        // Update: 303 to detail with updated flash; old title/body are gone.
+        let updated = http.Call.execute(req_post_form("/notes/${id}", alice, form_body("Updated title", "Updated body")))?
+        assert updated.status == 303u16
+        assert location_of(updated) == "/notes/${id}?notice=updated"
+        let updated_detail = http.Call.execute(req_get("/notes/${id}?notice=updated", alice))?
+        assert updated_detail.status == 200u16
+        let updated_html = updated_detail.text()?
+        assert updated_html.contains("Updated title")
+        assert updated_html.contains("Updated body")
+        assert updated_html.contains("Note updated.")
+        assert !updated_html.contains("First note")
+        assert !updated_html.contains("Line one")
+
+        // Bob cannot see, read, edit, update, or delete Alice's note.
+        let bob_list = http.Call.execute(req_get("/notes", bob))?
+        assert bob_list.status == 200u16
+        let bob_list_html = bob_list.text()?
+        assert bob_list_html.contains("No notes yet")
+        assert !bob_list_html.contains("Updated title")
+
+        let bob_show = http.Call.execute(req_get("/notes/${id}", bob))?
+        assert bob_show.status == 404u16
+        let bob_show_html = bob_show.text()?
+        assert !bob_show_html.contains("Updated title")
+        assert !bob_show_html.contains("Updated body")
+
+        let bob_edit = http.Call.execute(req_get("/notes/${id}/edit", bob))?
+        assert bob_edit.status == 404u16
+        let bob_edit_html = bob_edit.text()?
+        assert !bob_edit_html.contains("Updated title")
+        assert !bob_edit_html.contains("Updated body")
+
+        let bob_update = http.Call.execute(req_post_form("/notes/${id}", bob, form_body("Hijacked", "Hijacked body")))?
+        assert bob_update.status == 404u16
+        let bob_delete = http.Call.execute(req_post_form("/notes/${id}/delete", bob, form_body("", "")))?
+        assert bob_delete.status == 404u16
+
+        // Alice's note is untouched after Bob's attempts.
+        let still = http.Call.execute(req_get("/notes/${id}", alice))?
+        assert still.status == 200u16
+        let still_html = still.text()?
+        assert still_html.contains("Updated title")
+        assert still_html.contains("Updated body")
+        assert !still_html.contains("Hijacked")
+
+        // Bob's own note is visible only to Bob.
+        let bob_created = http.Call.execute(req_post_form("/notes", bob, form_body("Bob private", "Bob body")))?
+        assert bob_created.status == 303u16
+        let bob_id = created_id(location_of(bob_created))
+        let alice_list = http.Call.execute(req_get("/notes", alice))?
+        let alice_list_html = alice_list.text()?
+        assert alice_list_html.contains("Updated title")
+        assert !alice_list_html.contains("Bob private")
+        let bob_list_after = http.Call.execute(req_get("/notes", bob))?
+        let bob_list_after_html = bob_list_after.text()?
+        assert bob_list_after_html.contains("Bob private")
+        assert !bob_list_after_html.contains("Updated title")
+        let alice_reads_bob = http.Call.execute(req_get("/notes/${bob_id}", alice))?
+        assert alice_reads_bob.status == 404u16
+
+        // Delete: 303 back to the list with a deleted flash; detail is now 404.
+        let deleted = http.Call.execute(req_post_form("/notes/${bob_id}/delete", bob, form_body("", "")))?
+        assert deleted.status == 303u16
+        assert location_of(deleted) == "/notes?notice=deleted"
+        let bob_after_delete = http.Call.execute(req_get("/notes?notice=deleted", bob))?
+        assert bob_after_delete.status == 200u16
+        let bob_after_delete_html = bob_after_delete.text()?
+        assert bob_after_delete_html.contains("Note deleted.")
+        assert bob_after_delete_html.contains("No notes yet")
+        assert !bob_after_delete_html.contains("Bob private")
+        let gone = http.Call.execute(req_get("/notes/${bob_id}", bob))?
+        assert gone.status == 404u16
+        // Alice's note still exists after Bob's delete attempt and Bob's own delete.
+        assert count_by_title("Updated title")? == 1i64
+        let _ = second_id
+    }
+}
+
+test "migration 3001 creates the notes table and user_id index" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        assert app.modules.notes.ROUTE_BASE == 300u32
+        assert app.modules.notes.ROUTE_LIMIT == 100u32
+        let cols = sql"PRAGMA table_info(notes)".query_as<NotesColumn>()?
+        assert cols.len() == 6u64
+        assert cols[0u64].name == "id" && cols[0u64].pk == 1i64
+        assert cols[1u64].name == "user_id" && cols[1u64].pk == 0i64
+        assert cols[2u64].name == "title"
+        assert cols[3u64].name == "body"
+        assert cols[4u64].name == "created_at_ms"
+        assert cols[5u64].name == "updated_at_ms"
+        let index_count = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'notes' AND name = 'idx_notes_user_id'".scalar<i64>()?
+        assert index_count == 1i64
+        // Migrations are idempotent: a second run applies nothing.
+        app.db.migrate()?
+    }
+}
+
+test "notes seed is idempotent and creates two demo notes" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        assert count_notes()? == 0i64
+        let first = app.modules.notes.seed()
+        assert first == 2u64
+        let second = app.modules.notes.seed()
+        assert second == 0u64
+        assert count_notes()? == 2i64
+        assert count_by_title("Welcome to Notes")? == 1i64
+        assert count_by_title("Weekend errands")? == 1i64
+
+        // Both notes belong to demo@example.com and the demo account is usable.
+        let demo = app.identity.find_user_by_email("demo@example.com")
+        let .Some(user) = demo else { assert false; return }
+        let owned = sql"SELECT COUNT(*) FROM notes WHERE user_id = ${user.id}".scalar<i64>()?
+        assert owned == 2i64
+        assert web.auth.verify_password("password123", user.password_hash)?
+
+        // app.db.seed() runs module seeds in registry order and is also idempotent.
+        let _ = app.db.seed()
+        assert app.db.seed() == 0u64
+        assert count_notes()? == 2i64
+    }
+}
+test "notes seed honors DEMO_EMAIL and DEMO_PASSWORD overrides" {
+    let patch = std.sys.EnvPatch.new().set("DEMO_EMAIL", "Override@Example.com")?.set("DEMO_PASSWORD", "override-password-123")?
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+        std.sys.Env.Overlay(patch),
+    } {
+        app.db.migrate()?
+        assert app.modules.notes.seed() == 2u64
+        let override = app.identity.find_user_by_email("override@example.com")
+        let .Some(user) = override else { assert false; return }
+        // Email is normalized and the default demo email is not created.
+        assert app.identity.find_user_by_email("demo@example.com") is .None
+        assert web.auth.verify_password("override-password-123", user.password_hash)?
+        assert count_notes()? == 2i64
+        assert app.modules.notes.seed() == 0u64
+    }
+}

@@ -1,0 +1,167 @@
+/// Shared helpers for the auth module native tests. Tests provide Host, sqlite Memory,
+/// web.auth.sql.Store, crypto.Unaudited, a literal AppConfig, app.routes.Site, and Loopback.
+namespace app.tests.auth_support
+
+pub fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Herman Blood Starter",
+        env: "local",
+        port: 18080u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+pub fn prod_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Herman Blood Starter",
+        env: "production",
+        port: 18080u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "https://app.example",
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+pub const ORIGIN: str = "http://app.test"
+
+/// Percent-encodes one form field pair (`key=value`).
+pub fn pair(key: str, value: str) -> str {
+    let encoded_key = web.percent_encode(key)
+    let encoded_value = web.percent_encode(value)
+    "${encoded_key}=${encoded_value}"
+}
+
+pub fn join_pairs(parts: Vec<str>) -> str {
+    std.text.join(parts, "&")
+}
+
+pub fn form_of_email(email: str) -> str {
+    join_pairs([pair("email", email.clone())])
+}
+
+pub fn form_of_login(email: str, password: str) -> str {
+    join_pairs([pair("email", email.clone()), pair("password", password.clone())])
+}
+
+pub fn form_of_register(name: str, email: str, password: str) -> str {
+    join_pairs([
+        pair("name", name.clone()),
+        pair("email", email.clone()),
+        pair("password", password.clone()),
+    ])
+}
+
+pub fn form_of_profile(name: str, email: str) -> str {
+    join_pairs([pair("name", name.clone()), pair("email", email.clone())])
+}
+
+pub fn form_of_password(current: str, new_password: str, confirm: str) -> str {
+    join_pairs([
+        pair("current_password", current.clone()),
+        pair("new_password", new_password.clone()),
+        pair("confirm_password", confirm.clone()),
+    ])
+}
+
+pub fn form_of_reset(password: str, confirm: str) -> str {
+    join_pairs([
+        pair("password", password.clone()),
+        pair("confirm_password", confirm.clone()),
+    ])
+}
+
+pub fn request(method: http.Method, path: str, body: str, cookie: str, origin: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.new(method, "http://app.test${path}")
+    let shaped = if body.is_empty() {
+        base
+    } else {
+        base.with_header("Content-Type", "application/x-www-form-urlencoded")?.with_text_body(body)
+    }
+    let with_cookie = if cookie.is_empty() { shaped } else { shaped.with_header("Cookie", cookie.clone())? }
+    if origin.is_empty() { with_cookie } else { with_cookie.with_header("Origin", origin.clone())? }
+}
+
+pub fn send(method: http.Method, path: str, body: str, cookie: str, origin: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = request(method, path, body, cookie, origin)?
+    http.Call.execute(req)?
+}
+
+pub fn get(path: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    send(.Get, path, "", cookie, "")?
+}
+
+/// POST with a same-origin Origin header (the browser form path).
+pub fn post(path: str, body: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    send(.Post, path, body, cookie, ORIGIN)?
+}
+
+/// POST without an Origin header; Simulates a cross-site or forged form post.
+pub fn post_no_origin(path: str, body: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    send(.Post, path, body, cookie, "")?
+}
+
+pub fn post_from(path: str, body: str, cookie: str, origin: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    send(.Post, path, body, cookie, origin)?
+}
+
+pub fn body_text(resp: http.ClientResponse) -> str {
+    resp.text() ?? ""
+}
+
+pub fn location_of(resp: http.ClientResponse) -> str {
+    resp.header("Location") ?? ""
+}
+
+pub fn cookie_of(resp: http.ClientResponse) -> str {
+    let set = resp.header("Set-Cookie") ?? ""
+    if set.is_empty() { return "" }
+    let end = set.find(";") ?? set.len()
+    set[0u64..end].clone()
+}
+
+pub fn register(name: str, email: str, password: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    post("/register", form_of_register(name, email, password), "")?
+}
+
+pub fn login(email: str, password: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    post("/login", form_of_login(email, password), "")?
+}
+
+pub fn login_cookie(email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let resp = login(email, password)?
+    cookie_of(resp)
+}
+
+pub fn register_cookie(name: str, email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let resp = register(name, email, password)?
+    cookie_of(resp)
+}
+
+/// Extracts the first `/reset-password/reset_...` path from rendered HTML (dev-mode link).
+pub fn reset_path(html: str) -> str {
+    let marker = "/reset-password/reset_"
+    let start = html.find(marker) ?? html.len()
+    if start == html.len() { return "" }
+    let i = start
+    while i < html.len() {
+        let b = html.byte(i)
+        let allowed = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '/'
+        if !allowed { break }
+        i += 1u64
+    }
+    html[start..i].clone()
+}
+
+pub fn token_from_path(path: str) -> str {
+    let marker = "/reset-password/"
+    let start = path.find(marker) ?? path.len()
+    if start == path.len() { return "" }
+    path[(start + marker.len())..path.len()].clone()
+}
+

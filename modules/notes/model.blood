@@ -1,0 +1,43 @@
+/// Notes domain model: the persisted row, a submitted draft, and validation result shapes.
+namespace app.modules.notes
+
+/// A persisted note. `user_id` is the owner's core `users.id`; v0.1 notes are private to one user.
+@derive(sql.Row)
+priv struct Note {
+    pub id: str
+    pub user_id: str
+    pub title: str
+    pub body: str
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// Raw title/body text submitted by the new/edit note form, before validation.
+priv struct NoteDraft {
+    pub title: str
+    pub body: str
+}
+
+/// A draft that passed validation: outer whitespace trimmed, newlines normalized to `\n`.
+priv struct ValidatedNote {
+    pub title: str
+    pub body: str
+}
+
+/// Per-field validation messages. An empty message means that field is valid.
+priv struct NoteErrors {
+    pub title: str
+    pub body: str
+}
+
+priv fn errors_valid(errors: NoteErrors) -> bool {
+    errors.title.is_empty() && errors.body.is_empty()
+}
+
+priv fn empty_draft() -> NoteDraft {
+    NoteDraft { title: "", body: "" }
+}
+
+priv fn empty_errors() -> NoteErrors {
+    NoteErrors { title: "", body: "" }
+}

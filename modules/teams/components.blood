@@ -1,0 +1,88 @@
+/// Shared teams render helpers: error responses, notices, role badges, expiry labels.
+namespace app.modules.teams
+
+priv fn team_not_found() -> http.Response {
+    app.ui.error_page(404u16, "Team not found", "This team does not exist or you do not have access to it.")
+}
+
+priv fn member_not_found() -> http.Response {
+    app.ui.error_page(404u16, "Member not found", "That person is not a member of this team.")
+}
+
+priv fn invitation_not_found() -> http.Response {
+    app.ui.error_page(404u16, "Invitation not found", "That invitation does not exist for this team, or it has already been accepted.")
+}
+
+priv fn forbidden(message: str) -> http.Response {
+    app.ui.error_page(403u16, "Permission denied", message)
+}
+
+priv fn bad_request(title: str, message: str) -> http.Response {
+    app.ui.error_page(400u16, title, message)
+}
+
+priv fn server_error(message: str) -> http.Response {
+    app.ui.error_page(500u16, "Something went wrong", message)
+}
+
+priv fn notice_message(code: str) -> str {
+    match code {
+        "created" => "Team created.",
+        "deleted" => "Team deleted.",
+        "declined" => "Invitation declined.",
+        "left" => "You left the team.",
+        "renamed" => "Team renamed.",
+        "invited" => "Invitation created.",
+        "revoked" => "Invitation revoked.",
+        "role" => "Member role updated.",
+        "removed" => "Member removed.",
+        "accepted" => "You joined the team.",
+        _ => "",
+    }
+}
+
+priv fn role_label(role: str) -> str {
+    match role {
+        "owner" => "Owner",
+        "admin" => "Admin",
+        "member" => "Member",
+        _ => "Member",
+    }
+}
+
+priv fn role_tone(role: str) -> str {
+    match role {
+        "owner" => "seal",
+        "admin" => "info",
+        _ => "neutral",
+    }
+}
+
+priv fn role_badge(mut v: web.View<()>, role: str) {
+    app.ui.badge(mut v, role_label(role), role_tone(role))
+}
+
+priv fn role_select_options(mut v: web.View<()>, selected: str) {
+    let member_selected = selected != "admin"
+    let admin_selected = selected == "admin"
+    v.el("option") { v =>
+        v.attr("value", "member")
+        if member_selected { v.attr("selected", "selected") }
+        v.text("Member")
+    }
+    v.el("option") { v =>
+        v.attr("value", "admin")
+        if admin_selected { v.attr("selected", "selected") }
+        v.text("Admin")
+    }
+}
+
+priv fn expiry_label(expires_at_ms: i64, now_ms: i64) -> str {
+    if now_ms >= expires_at_ms { return "Expired" }
+    let day_ms = 86_400_000i64
+    let remaining = expires_at_ms - now_ms
+    let days = (remaining + day_ms - 1i64) / day_ms
+    if days <= 0i64 { return "Expires soon" }
+    if days == 1i64 { return "Expires in 1 day" }
+    "Expires in ${days} days"
+}

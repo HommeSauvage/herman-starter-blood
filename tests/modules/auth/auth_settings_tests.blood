@@ -1,0 +1,258 @@
+/// Native tests for auth profile/security settings, sign-out-all, and session isolation.
+namespace app.tests.auth_settings
+
+test "auth profile settings validate, normalize, enforce uniqueness, and stay owner-scoped" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie_a = app.tests.auth_support.register_cookie("Alice", "alice@example.com", "alicepass1")?
+        let cookie_b = app.tests.auth_support.register_cookie("Bob", "bob@example.com", "bobpass123")?
+        assert cookie_a.starts_with("bw_session=sess_")
+        assert cookie_b.starts_with("bw_session=sess_")
+        let page_a = app.tests.auth_support.get("/settings/profile", cookie_a)?
+        assert page_a.status == 200u16
+        let html_a = app.tests.auth_support.body_text(page_a)
+        assert html_a.contains("Profile settings")
+        assert html_a.contains("alice@example.com")
+        assert !html_a.contains("bob@example.com")
+        let bad_email = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Alice Smith", "bad-email"), cookie_a)?
+        assert bad_email.status == 200u16
+        assert app.tests.auth_support.body_text(bad_email).contains("valid email")
+        let no_name = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("   ", "alice@example.com"), cookie_a)?
+        assert no_name.status == 200u16
+        assert app.tests.auth_support.body_text(no_name).contains("Enter your name")
+        let dup = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Alice", "BOB@example.com"), cookie_a)?
+        assert dup.status == 200u16
+        assert app.tests.auth_support.body_text(dup).contains("already in use")
+        match app.identity.find_user_by_email("alice@example.com") {
+            .Some(account) => assert account.name == "Alice",
+            .None => assert false,
+        }
+        match app.identity.find_user_by_email("bob@example.com") {
+            .Some(account) => assert account.name == "Bob",
+            .None => assert false,
+        }
+        let saved = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Alice Cooper", "ALICE@Example.com"), cookie_a)?
+        assert saved.status == 303u16
+        assert app.tests.auth_support.location_of(saved) == "/settings/profile?saved=1"
+        match app.identity.find_user_by_email("alice@example.com") {
+            .Some(account) => {
+                assert account.name == "Alice Cooper"
+                assert account.email == "alice@example.com"
+                assert account.email_verified_at == 0i64
+            },
+            .None => assert false,
+        }
+        let page_b = app.tests.auth_support.get("/settings/profile", cookie_b)?
+        assert page_b.status == 200u16
+        let html_b = app.tests.auth_support.body_text(page_b)
+        assert html_b.contains("bob@example.com")
+        assert html_b.contains("Bob")
+        assert !html_b.contains("Alice Cooper")
+        match app.identity.find_user_by_email("bob@example.com") {
+            .Some(account) => {
+                assert account.name == "Bob"
+                assert account.email == "bob@example.com"
+            },
+            .None => assert false,
+        }
+        let saved_page = app.tests.auth_support.get("/settings/profile?saved=1", cookie_a)?
+        assert saved_page.status == 200u16
+        let saved_html = app.tests.auth_support.body_text(saved_page)
+        assert saved_html.contains("Profile updated.")
+        assert saved_html.contains("Alice Cooper")
+        let guest = app.tests.auth_support.get("/settings/profile", "")?
+        assert guest.status == 303u16
+        assert app.tests.auth_support.location_of(guest) == "/login"
+        assert app.modules.auth.seed() == 1u64
+        let cookie_demo = app.tests.auth_support.login_cookie("demo@example.com", "password123")?
+        let rename = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Demo Renamed", "demo@example.com"), cookie_demo)?
+        assert rename.status == 303u16
+        match app.identity.find_user_by_email("demo@example.com") {
+            .Some(account) => {
+                assert account.name == "Demo Renamed"
+                assert account.email_verified_at > 0i64
+            },
+            .None => assert false,
+        }
+        let reemail = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Demo Renamed", "Demo-New@Example.com"), cookie_demo)?
+        assert reemail.status == 303u16
+        assert app.identity.find_user_by_email("demo@example.com") is .None
+        match app.identity.find_user_by_email("demo-new@example.com") {
+            .Some(account) => {
+                assert account.name == "Demo Renamed"
+                assert account.email == "demo-new@example.com"
+                assert account.email_verified_at == 0i64
+            },
+            .None => assert false,
+        }
+        let old_login = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert old_login.status == 200u16
+        let new_login = app.tests.auth_support.login("demo-new@example.com", "password123")?
+        assert new_login.status == 303u16
+    }
+}
+
+test "auth security change password checks current password and revokes other sessions" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let c1 = app.tests.auth_support.register_cookie("Alice", "alice@example.com", "alicepass1")?
+        let c2 = app.tests.auth_support.login_cookie("alice@example.com", "alicepass1")?
+        let c3 = app.tests.auth_support.login_cookie("alice@example.com", "alicepass1")?
+        let cookie_b = app.tests.auth_support.register_cookie("Bob", "bob@example.com", "bobpass123")?
+        let page = app.tests.auth_support.get("/settings/security", c1)?
+        assert page.status == 200u16
+        let html = app.tests.auth_support.body_text(page)
+        assert html.contains("Security settings")
+        assert html.contains("Change password")
+        assert html.contains("Sign out of all sessions")
+        assert html.contains("3 active sessions")
+        let wrong = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("not-alice-pass", "newpass1234", "newpass1234"), c1)?
+        assert wrong.status == 200u16
+        assert app.tests.auth_support.body_text(wrong).contains("current password is incorrect")
+        let short = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("alicepass1", "short", "short"), c1)?
+        assert short.status == 200u16
+        assert app.tests.auth_support.body_text(short).contains("at least 8 characters")
+        let mismatch = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("alicepass1", "newpass1234", "different1234"), c1)?
+        assert mismatch.status == 200u16
+        assert app.tests.auth_support.body_text(mismatch).contains("do not match")
+        let c4 = app.tests.auth_support.login_cookie("alice@example.com", "alicepass1")?
+        assert c4.starts_with("bw_session=sess_")
+        let changed = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("alicepass1", "newpass1234", "newpass1234"), c1)?
+        assert changed.status == 303u16
+        assert app.tests.auth_support.location_of(changed) == "/settings/security?password_changed=1"
+        let c_new = app.tests.auth_support.cookie_of(changed)
+        assert c_new.starts_with("bw_session=sess_")
+        assert c_new != c1
+        for old in [c1, c2, c3, c4] {
+            let stale = app.tests.auth_support.get("/dashboard", old)?
+            assert stale.status == 303u16
+            assert app.tests.auth_support.location_of(stale) == "/login"
+        }
+        let fresh = app.tests.auth_support.get("/settings/security?password_changed=1", c_new)?
+        assert fresh.status == 200u16
+        assert app.tests.auth_support.body_text(fresh).contains("Password updated")
+        let old_login = app.tests.auth_support.login("alice@example.com", "alicepass1")?
+        assert old_login.status == 200u16
+        assert app.tests.auth_support.body_text(old_login).contains("Invalid email or password")
+        let new_login = app.tests.auth_support.login("alice@example.com", "newpass1234")?
+        assert new_login.status == 303u16
+        let b_dash = app.tests.auth_support.get("/dashboard", cookie_b)?
+        assert b_dash.status == 200u16
+        assert app.tests.auth_support.body_text(b_dash).contains("bob@example.com")
+        let b_login = app.tests.auth_support.login("bob@example.com", "bobpass123")?
+        assert b_login.status == 303u16
+        let csrf = app.tests.auth_support.post_no_origin("/settings/security", app.tests.auth_support.form_of_password("newpass1234", "anotherpass1", "anotherpass1"), c_new)?
+        assert csrf.status == 403u16
+        assert (app.tests.auth_support.get("/dashboard", c_new)?).status == 200u16
+        let guest = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("x", "anotherpass1", "anotherpass1"), "")?
+        assert guest.status == 303u16
+        assert app.tests.auth_support.location_of(guest) == "/login"
+    }
+}
+
+test "auth sign-out-all deletes every session for its owner only and logout ends one session" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let ca1 = app.tests.auth_support.register_cookie("Alice", "alice@example.com", "alicepass1")?
+        let ca2 = app.tests.auth_support.login_cookie("alice@example.com", "alicepass1")?
+        let cb = app.tests.auth_support.register_cookie("Bob", "bob@example.com", "bobpass123")?
+        let out = app.tests.auth_support.post("/logout", "", ca1)?
+        assert out.status == 303u16
+        assert app.tests.auth_support.location_of(out) == "/login"
+        assert (app.tests.auth_support.get("/dashboard", ca1)?).status == 303u16
+        assert (app.tests.auth_support.get("/dashboard", ca2)?).status == 200u16
+        assert (app.tests.auth_support.get("/dashboard", cb)?).status == 200u16
+        let all = app.tests.auth_support.post("/settings/sessions/sign-out-all", "", ca2)?
+        assert all.status == 303u16
+        assert app.tests.auth_support.location_of(all) == "/login"
+        let cleared = all.header("Set-Cookie") ?? ""
+        assert cleared.starts_with("bw_session=;")
+        assert cleared.contains("Max-Age=0")
+        assert (app.tests.auth_support.get("/dashboard", ca2)?).status == 303u16
+        assert (app.tests.auth_support.get("/dashboard", cb)?).status == 200u16
+        let alice_sessions: i64 = sql"SELECT COUNT(*) AS n FROM auth_sessions s JOIN users u ON u.id = s.user_id WHERE u.email = ${"alice@example.com"}".scalar<i64>()?
+        assert alice_sessions == 0i64
+        let bob_sessions: i64 = sql"SELECT COUNT(*) AS n FROM auth_sessions s JOIN users u ON u.id = s.user_id WHERE u.email = ${"bob@example.com"}".scalar<i64>()?
+        assert bob_sessions == 1i64
+        let b_login = app.tests.auth_support.login("bob@example.com", "bobpass123")?
+        assert b_login.status == 303u16
+        match app.identity.find_user_by_email("bob@example.com") {
+            .Some(account) => {
+                assert account.name == "Bob"
+                assert account.email == "bob@example.com"
+            },
+            .None => assert false,
+        }
+        let csrf = app.tests.auth_support.post_no_origin("/settings/sessions/sign-out-all", "", cb)?
+        assert csrf.status == 403u16
+        assert (app.tests.auth_support.get("/dashboard", cb)?).status == 200u16
+        let guest = app.tests.auth_support.post("/settings/sessions/sign-out-all", "", "")?
+        assert guest.status == 303u16
+        assert app.tests.auth_support.location_of(guest) == "/login"
+        let guest_csrf = app.tests.auth_support.post_no_origin("/settings/sessions/sign-out-all", "", "")?
+        assert guest_csrf.status == 403u16
+    }
+}
+
+test "auth session isolation: tampered cookies fail, expired sessions redirect, mutations stay owner-scoped" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let ca = app.tests.auth_support.register_cookie("Alice", "alice@example.com", "alicepass1")?
+        let cb = app.tests.auth_support.register_cookie("Bob", "bob@example.com", "bobpass123")?
+        let tampered = app.tests.auth_support.get("/dashboard", "bw_session=sess_not-a-real-token")?
+        assert tampered.status == 303u16
+        assert app.tests.auth_support.location_of(tampered) == "/login"
+        let tampered_profile = app.tests.auth_support.get("/settings/profile", "bw_session=sess_not-a-real-token")?
+        assert tampered_profile.status == 303u16
+        let html_a = app.tests.auth_support.body_text(app.tests.auth_support.get("/dashboard", ca)?)
+        assert html_a.contains("alice@example.com")
+        assert !html_a.contains("bob@example.com")
+        let html_b = app.tests.auth_support.body_text(app.tests.auth_support.get("/dashboard", cb)?)
+        assert html_b.contains("bob@example.com")
+        assert !html_b.contains("alice@example.com")
+        let cross = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("bobpass123", "whatever123", "whatever123"), ca)?
+        assert cross.status == 200u16
+        assert app.tests.auth_support.body_text(cross).contains("current password is incorrect")
+        let b_login = app.tests.auth_support.login("bob@example.com", "bobpass123")?
+        assert b_login.status == 303u16
+        let update = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Alice Two", "alice@example.com"), ca)?
+        assert update.status == 303u16
+        match app.identity.find_user_by_email("bob@example.com") {
+            .Some(account) => {
+                assert account.name == "Bob"
+                assert account.email == "bob@example.com"
+            },
+            .None => assert false,
+        }
+        assert (app.tests.auth_support.login("bob@example.com", "bobpass123")?).status == 303u16
+        let html_a2 = app.tests.auth_support.body_text(app.tests.auth_support.get("/dashboard", ca)?)
+        assert html_a2.contains("Alice Two")
+        let alice = app.identity.find_user_by_email("alice@example.com")
+        match alice {
+            .Some(account) => {
+                let token = web.auth.mint_token(app.identity.random_bytes(32u64)?)?
+                let now = app.identity.now_ms()
+                let expired = web.auth.Session {
+                    id: app.identity.new_id()?,
+                    user_id: account.id.clone(),
+                    token_hash: token.hash_hex.clone(),
+                    roles: [],
+                    scopes: [],
+                    actor_kind: .Human,
+                    created_at_ms: now - 10_000i64,
+                    expires_at_ms: now - 1_000i64,
+                    max_expires_at_ms: now + 60_000i64,
+                }
+                web.auth.Store.put_session(expired)?
+                let expired_cookie = "bw_session=${token.raw}"
+                let stale = app.tests.auth_support.get("/dashboard", expired_cookie)?
+                assert stale.status == 303u16
+                assert app.tests.auth_support.location_of(stale) == "/login"
+            },
+            .None => assert false,
+        }
+        assert (app.tests.auth_support.get("/dashboard", ca)?).status == 200u16
+        assert (app.tests.auth_support.get("/dashboard", cb)?).status == 200u16
+    }
+}
+

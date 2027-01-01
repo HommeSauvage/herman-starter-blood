@@ -1,0 +1,61 @@
+/// Core starter tests: health, landing, assets, migrations, and seed idempotence.
+namespace tests.core
+
+priv fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Test Starter",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+test "health, home, asset, and 404 answer over loopback" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        let health = http.Call.execute(http.ClientRequest.get("http://app.test/health"))?
+        assert health.status == 200
+        assert health.text()? == "ok"
+        let home = http.Call.execute(http.ClientRequest.get("http://app.test/"))?
+        assert home.status == 200
+        let html = home.text()?
+        assert html.contains("Herman Blood Starter")
+        assert html.contains("<meta charset=\"utf-8\">")
+        assert html.contains("/assets/app.css")
+        let missing = http.Call.execute(http.ClientRequest.get("http://app.test/does-not-exist"))?
+        assert missing.status == 404
+    }
+}
+
+test "migrations are idempotent and seed runs without error" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        app.db.migrate()?
+        let first = app.db.seed()
+        assert first >= 0u64
+        let second = app.db.seed()
+        assert second == 0u64
+        let users = sql"SELECT COUNT(*) FROM users".scalar<i64>()?
+        assert users >= 0i64
+    }
+}

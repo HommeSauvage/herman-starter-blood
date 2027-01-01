@@ -1,0 +1,18 @@
+/// Ownership policy for notes (v0.1 is user-scoped: one owner per note, no sharing).
+/// Every show/edit/update/delete resolves the note through `find_owned`, so a note owned by
+/// another user is indistinguishable from a missing note: callers answer 404 and never render
+/// or mutate the row. Team-scoped notes are a follow-up; this is the one place to change.
+namespace app.modules.notes
+
+/// True when `user` owns `note`.
+priv fn can_access(user: app.identity.User, note: Note) -> bool {
+    note.user_id == user.id
+}
+
+/// Finds `note_id` only when `user` owns it; `None` for missing and foreign notes alike.
+priv fn find_owned(user: app.identity.User, note_id: str) -> Option<Note> needs { sql.Db } fails { sql.Error } {
+    let found = find_by_id(note_id)?
+    let .Some(note) = found else { return .None }
+    if !can_access(user, note) { return .None }
+    .Some(note)
+}

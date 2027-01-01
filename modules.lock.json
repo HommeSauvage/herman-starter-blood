@@ -1,0 +1,144 @@
+{
+  "schemaVersion": 1,
+  "starter": {
+    "name": "herman-blood-starter",
+    "toolchain": "0.0.30",
+    "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e"
+  },
+  "modules": {
+    "auth": {
+      "id": "auth",
+      "name": "Accounts & Auth",
+      "version": "0.1.0",
+      "routeBase": 100,
+      "routeLimit": 100,
+      "providesAuth": true,
+      "checksum": "sha256:95c3b9af3233fa6798a8b8a8dba3848fbc615f1b790d74e97cf7af5a9f5aad94",
+      "manifestSha256": "sha256:78781d959c0fc7030762c66f7562bade6afb09748fb1af2aadbf1de5afc8c1de",
+      "requires": {
+        "toolchain": "0.0.30",
+        "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
+        "modules": {}
+      },
+      "compatibility": {
+        "starter": {
+          "name": "herman-blood-starter",
+          "testedCommit": ""
+        },
+        "toolchain": {
+          "required": "0.0.30",
+          "actual": "0.0.30"
+        },
+        "bloodWeb": {
+          "required": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
+          "actual": "aaac6b06d773f6c325d56d3e3efe28e17a64129e"
+        }
+      },
+      "source": {
+        "repository": "",
+        "commit": null,
+        "dirty": true
+      },
+      "files": {
+        "modules/auth/auth.blood": "sha256:747f4886a8b3be4bd0c506ae5cc6b34f53371d6c47de3723e40a95069a63b497",
+        "modules/auth/handlers.blood": "sha256:322b0068b85d66462a503cce611f22f581bb9c01c899e7275a63d365ef0262ef",
+        "modules/auth/store.blood": "sha256:c3d1990b3469497a24e71974a85915c43e13866633be343616b1b9aff992e30f",
+        "modules/auth/views.blood": "sha256:dcfb9eb4e45159a93e68ff56f5d207cd82d6bc7c42ae362eaf0d64fd843f8d15",
+        "tests/modules/auth/auth_flow_tests.blood": "sha256:727a4ca8ad992a2ecd758931a6640555b7d2dd6639ce9c12ffd84ac65e75fd30",
+        "tests/modules/auth/auth_reset_tests.blood": "sha256:2570998a4410f665d52725153526d5ebd792af739dea554d829a7fa8a4ac2d46",
+        "tests/modules/auth/auth_settings_tests.blood": "sha256:a5f10e14d6d2a16de279380b7849a570a2edef58ca86b8ea883ecf4a0f60bccc",
+        "tests/modules/auth/support.blood": "sha256:4d4c66bb044469391659d32e743de21c8a8b76d65688d7511022537553156140"
+      }
+    },
+    "notes": {
+      "id": "notes",
+      "name": "Notes",
+      "version": "0.1.0",
+      "routeBase": 300,
+      "routeLimit": 100,
+      "providesAuth": false,
+      "checksum": "sha256:3d9afbb602edb456729b4f1624d5708e2aea33f1b91e36b99c25ff92a1e664ea",
+      "manifestSha256": "sha256:b5f25f47c7d574be777dea6d3173c59e1e6ce622962bfd7d4ce91f79eb42a52a",
+      "requires": {
+        "toolchain": "0.0.30",
+        "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
+        "modules": {}
+      },
+      "compatibility": {
+        "starter": {
+          "name": "herman-blood-starter",
+          "testedCommit": ""
+        },
+        "toolchain": {
+          "required": "0.0.30",
+          "actual": "0.0.30"
+        },
+        "bloodWeb": {
+          "required": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
+          "actual": "aaac6b06d773f6c325d56d3e3efe28e17a64129e"
+        }
+      },
+      "source": {
+        "repository": "",
+        "commit": null,
+        "dirty": true
+      },
+      "files": {
+        "modules/notes/forms.blood": "sha256:0911bd0ce0f6525b6bb117eeb14adf77fdba2d6a1778f6a0c9aaf76a9b419d7e",
+        "modules/notes/model.blood": "sha256:34883d2214e115ade6a3e43ee154dfeefe31b810bcdb59cb14951ca7d1ca38a4",
+        "modules/notes/pages.blood": "sha256:9651324d73a93eb8b22f86c5d89ee8e725f55180fa8f4dcfcc405e52ef10debc",
+        "modules/notes/policy.blood": "sha256:e67c8b4f1d69aa3e47a9679214af568fc0134eb4e20981dc628f185a9128887f",
+        "modules/notes/repo.blood": "sha256:820a7ec359c5d53d9fae92cdff16ecba52a4c2ae6d852d41d815991a0393f446",
+        "modules/notes/routes.blood": "sha256:13a0030266e09130622d13b612cf87b4979c809c0ffd7f5419e7b64f66a248dd",
+        "modules/notes/seed.blood": "sha256:47274e027f751fdbe7d89b37446e5d5a605867d87c5d8c281b45249c95992fb4",
+        "tests/modules/notes/notes_tests.blood": "sha256:2b11a92ac9c8c302cbee489bcae74093dc649afdad91863120b778eee42bf339",
+        "tests/modules/notes/notes_validation_tests.blood": "sha256:b768a89843f046117b04627821513dd5b44bc1e6f2ffa98d17311ad28e0493ca",
+        "tests/modules/notes/support.blood": "sha256:3655eb6b78670c116f1ee861278efe5261ebbc66b96fbbb69514984dd5bdbd59"
+      }
+    },
+    "teams": {
+      "id": "teams",
+      "name": "Teams",
+      "version": "0.1.0",
+      "routeBase": 200,
+      "routeLimit": 100,
+      "providesAuth": false,
+      "checksum": "sha256:bdb86b1764ff8bdfb1d7baf0f05a8a57fb3ffc79a79e717b1cb0abaaf84551ac",
+      "manifestSha256": "sha256:3400dcb2a17bd9e97cd36a0e87462ff962897e41bafc12d5f77bff3b33077484",
+      "requires": {
+        "toolchain": "0.0.30",
+        "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
+        "modules": {}
+      },
+      "compatibility": {
+        "starter": {
+          "name": "herman-blood-starter",
+          "testedCommit": ""
+        },
+        "toolchain": {
+          "required": "0.0.30",
+          "actual": "0.0.30"
+        },
+        "bloodWeb": {
+          "required": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
+          "actual": "aaac6b06d773f6c325d56d3e3efe28e17a64129e"
+        }
+      },
+      "source": {
+        "repository": "",
+        "commit": null,
+        "dirty": true
+      },
+      "files": {
+        "modules/teams/components.blood": "sha256:ce95456a0aa2308a307683d49f93e49a36fd9979b2eda4e9a6d5f77cb723e3d8",
+        "modules/teams/handlers.blood": "sha256:2afcc849389fc1ba5a19457dbe5b4ce9a0cc4d13c5ce034bb58035a60155c466",
+        "modules/teams/pages.blood": "sha256:3a1e455bbf77069da39f9a989acc73c43f7dc2d41dac516c8c272be7a6e4383d",
+        "modules/teams/routes.blood": "sha256:5accfef7e8fcd5d3b4cd3f3cbef9e08e75f5ea86a9c36d409a061c5e4e3a6ae9",
+        "modules/teams/store.blood": "sha256:93d8854dfd5fa9d6571d4f870145c811c0dd6a5bf7cb20589a94ffe4d0be431f",
+        "tests/modules/teams/teams_authz_tests.blood": "sha256:06c5c66d1d1d7ce80a3d6806b6a1e710b748fefee670525fe1c1ef8df1283ac4",
+        "tests/modules/teams/teams_core_tests.blood": "sha256:1aecb2c5b5c76ca998d26846b5ba96105347b05fb4c52f423c8fccf81c83f32c",
+        "tests/modules/teams/teams_flow_tests.blood": "sha256:264d015e5df1dd6083c84fd3747ccf11147df09dc94a83da7471a4d101028ab5"
+      }
+    }
+  }
+}

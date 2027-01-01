@@ -1,0 +1,160 @@
+/// Accounts & Auth module: email/password accounts, SQL-backed sessions, login throttling,
+/// dashboard, profile and security settings, and hashed single-use password reset tokens.
+namespace app.modules.auth
+
+pub const ROUTE_BASE: u32 = 100u32
+pub const ROUTE_LIMIT: u32 = 100u32
+
+// Route ids owned by this module (100..199). Keep in sync with ROUTE_BASE/ROUTE_LIMIT.
+priv const R_LOGIN: u32 = 100u32
+priv const R_LOGIN_POST: u32 = 101u32
+priv const R_REGISTER: u32 = 102u32
+priv const R_REGISTER_POST: u32 = 103u32
+priv const R_LOGOUT_POST: u32 = 104u32
+priv const R_DASHBOARD: u32 = 105u32
+priv const R_SETTINGS_PROFILE: u32 = 106u32
+priv const R_SETTINGS_PROFILE_POST: u32 = 107u32
+priv const R_SETTINGS_SECURITY: u32 = 108u32
+priv const R_SETTINGS_SECURITY_POST: u32 = 109u32
+priv const R_SETTINGS_SIGN_OUT_ALL: u32 = 110u32
+priv const R_FORGOT: u32 = 111u32
+priv const R_FORGOT_POST: u32 = 112u32
+priv const R_RESET: u32 = 113u32
+priv const R_RESET_POST: u32 = 114u32
+
+/// Signed-in navigation; guests get no module nav items.
+pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
+    if !signed_in { return [] }
+    [
+        app.ui.NavItem { title: "Dashboard", path: "/dashboard", icon: "◇" },
+        app.ui.NavItem { title: "Settings", path: "/settings/profile", icon: "✎" },
+    ]
+}
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/login", R_LOGIN)?
+    b.add(.Post, "/login", R_LOGIN_POST)?
+    b.add(.Get, "/register", R_REGISTER)?
+    b.add(.Post, "/register", R_REGISTER_POST)?
+    b.add(.Post, "/logout", R_LOGOUT_POST)?
+    b.add(.Get, "/dashboard", R_DASHBOARD)?
+    b.add(.Get, "/settings/profile", R_SETTINGS_PROFILE)?
+    b.add(.Post, "/settings/profile", R_SETTINGS_PROFILE_POST)?
+    b.add(.Get, "/settings/security", R_SETTINGS_SECURITY)?
+    b.add(.Post, "/settings/security", R_SETTINGS_SECURITY_POST)?
+    b.add(.Post, "/settings/sessions/sign-out-all", R_SETTINGS_SIGN_OUT_ALL)?
+    b.add(.Get, "/forgot-password", R_FORGOT)?
+    b.add(.Post, "/forgot-password", R_FORGOT_POST)?
+    b.add(.Get, "/reset-password/{token}", R_RESET)?
+    b.add(.Post, "/reset-password/{token}", R_RESET_POST)?
+}
+
+/// Forward-only additive DDL: login throttling and hashed password reset tokens.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1001i64,
+            name: "create_auth_login_attempts",
+            up: "CREATE TABLE auth_login_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, attempted_at_ms BIGINT NOT NULL)",
+        },
+        sql.Migration {
+            version: 1002i64,
+            name: "index_auth_login_attempts",
+            up: "CREATE INDEX idx_auth_login_attempts_email_time ON auth_login_attempts (email, attempted_at_ms)",
+        },
+        sql.Migration {
+            version: 1003i64,
+            name: "create_auth_password_resets",
+            up: "CREATE TABLE auth_password_resets (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at_ms BIGINT NOT NULL, expires_at_ms BIGINT NOT NULL, used_at_ms BIGINT NOT NULL DEFAULT 0)",
+        },
+        sql.Migration {
+            version: 1004i64,
+            name: "index_auth_password_resets_user",
+            up: "CREATE INDEX idx_auth_password_resets_user ON auth_password_resets (user_id)",
+        },
+    ]
+}
+
+priv fn demo_env(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() { fallback.clone() } else { trimmed.clone() }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+/// Idempotently seeds the demo user (DEMO_EMAIL / DEMO_PASSWORD override the defaults).
+/// Returns the number of rows created (0 or 1); catches every failure.
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    let email = app.identity.normalize_email(demo_env("DEMO_EMAIL", "demo@example.com"))
+    let password = demo_env("DEMO_PASSWORD", "password123")
+    if app.identity.find_user_by_email(email) is .Some(_) { return 0u64 }
+    let now = app.identity.now_ms()
+    let salt = app.identity.random_bytes(16u64) catch { _ => return 0u64 }
+    let hashed: Result<str, web.auth.Error> = try { web.auth.hash_password(password, salt)? }
+    let password_hash = match hashed {
+        .Ok(h) => h,
+        .Err(_) => return 0u64,
+    }
+    let id = app.identity.new_id() catch { _ => return 0u64 }
+    let inserted: Result<i64, sql.Error> = try { sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${"Demo User"}, ${email}, ${password_hash}, ${now}, ${now})".exec()? }
+    match inserted {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("${app.config.AppConfig.app_name()}: seeded demo user ${email}")
+            1u64
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+/// Dispatches the module's reserved route ids; every handler catches its own failures.
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let rid = req.route_id()
+    match rid {
+        R_LOGIN => handle_login_get(req),
+        R_LOGIN_POST => handle_login_post(req),
+        R_REGISTER => handle_register_get(req),
+        R_REGISTER_POST => handle_register_post(req),
+        R_LOGOUT_POST => handle_logout_post(req),
+        R_DASHBOARD => handle_dashboard_get(req),
+        R_SETTINGS_PROFILE => handle_profile_get(req),
+        R_SETTINGS_PROFILE_POST => handle_profile_post(req),
+        R_SETTINGS_SECURITY => handle_security_get(req),
+        R_SETTINGS_SECURITY_POST => handle_security_post(req),
+        R_SETTINGS_SIGN_OUT_ALL => handle_sign_out_all_post(req),
+        R_FORGOT => handle_forgot_get(req),
+        R_FORGOT_POST => handle_forgot_post(req),
+        R_RESET => handle_reset_get(req),
+        R_RESET_POST => handle_reset_post(req),
+        _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
+    }
+}
+
+// --- shared HTTP helpers -------------------------------------------------------------
+
+priv fn server_error() -> http.Response {
+    app.ui.error_page(500u16, "Something went wrong", "We could not complete that request. Please try again.")
+}
+
+priv fn forbidden_response() -> http.Response {
+    app.ui.error_page(403u16, "Forbidden", "The request could not be verified. Refresh the page and try again.")
+}
+
+priv fn query_flag(req: http.Request, name: str, value: str) -> bool {
+    let query = std.text.from_utf8_lossy(req.query())
+    let parts = query.split("&")
+    for i in 0..parts.len() {
+        if parts[i] == "${name}=${value}" { return true }
+    }
+    false
+}
+
+priv fn with_cleared_cookie(move resp: http.Response) -> http.Response needs { app.config.AppConfig } {
+    match web.http.clear_session_cookie_header(app.config.AppConfig.cookie_options()) {
+        .Some(header) => resp.with_header("Set-Cookie", header),
+        .None => resp,
+    }
+}
+

@@ -1,0 +1,159 @@
+/// Native tests for the auth password reset stretch flow (dev link + production no-leak).
+namespace app.tests.auth_reset
+
+test "auth forgot password stores hashed tokens and renders dev links only for existing emails" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        let resp = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("DEMO@Example.com"), "")?
+        assert resp.status == 200u16
+        let html = app.tests.auth_support.body_text(resp)
+        assert html.contains("If an account exists for that email")
+        assert html.contains("Development reset link")
+        let path = app.tests.auth_support.reset_path(html)
+        assert path.starts_with("/reset-password/reset_")
+        let token = app.tests.auth_support.token_from_path(path)
+        assert token.starts_with("reset_")
+        assert token.len() > 40u64
+        let stored_hash: str = sql"SELECT token_hash FROM auth_password_resets".scalar<str>()?
+        assert stored_hash == web.auth.hash_token(token)
+        assert stored_hash.len() == 64u64
+        assert stored_hash != token
+        let by_hash: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets WHERE token_hash = ${web.auth.hash_token(token)}".scalar<i64>()?
+        assert by_hash == 1i64
+        let by_raw: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets WHERE token_hash = ${token}".scalar<i64>()?
+        assert by_raw == 0i64
+        let now = app.identity.now_ms()
+        let created: i64 = sql"SELECT created_at_ms FROM auth_password_resets".scalar<i64>()?
+        let expires: i64 = sql"SELECT expires_at_ms FROM auth_password_resets".scalar<i64>()?
+        assert expires > now
+        assert expires - created == 1_800_000i64
+        assert created <= now
+        let form = app.tests.auth_support.get(path, "")?
+        assert form.status == 200u16
+        let form_html = app.tests.auth_support.body_text(form)
+        assert form_html.contains("Reset password")
+        assert form_html.contains(path)
+        let unknown = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("ghost@example.com"), "")?
+        assert unknown.status == 200u16
+        let unknown_html = app.tests.auth_support.body_text(unknown)
+        assert unknown_html.contains("If an account exists for that email")
+        assert !unknown_html.contains("reset-password")
+        assert !unknown_html.contains("Development reset link")
+        let total: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
+        assert total == 1i64
+        let invalid = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("not-an-email"), "")?
+        assert invalid.status == 200u16
+        assert app.tests.auth_support.body_text(invalid).contains("valid email")
+        let csrf = app.tests.auth_support.post_no_origin("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?
+        assert csrf.status == 403u16
+        let total_after_csrf: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
+        assert total_after_csrf == 1i64
+        let second = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?
+        assert second.status == 200u16
+        let path2 = app.tests.auth_support.reset_path(app.tests.auth_support.body_text(second))
+        assert path2.starts_with("/reset-password/reset_")
+        assert path2 != path
+        let rotated: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
+        assert rotated == 1i64
+        assert (app.tests.auth_support.get(path, "")?).status == 400u16
+        assert (app.tests.auth_support.get(path2, "")?).status == 200u16
+    }
+}
+
+test "auth production mode never renders or leaks reset tokens" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.prod_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        let login = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert login.status == 303u16
+        let set = login.header("Set-Cookie") ?? ""
+        assert set.starts_with("__Host-bw_session=")
+        assert set.contains("; Secure")
+        assert set.contains("; HttpOnly")
+        let resp = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?
+        assert resp.status == 200u16
+        let html = app.tests.auth_support.body_text(resp)
+        assert html.contains("If an account exists for that email")
+        assert !html.contains("reset-password")
+        assert !html.contains("reset_")
+        assert !html.contains("Development reset link")
+        let resets: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
+        assert resets == 1i64
+        let hash: str = sql"SELECT token_hash FROM auth_password_resets".scalar<str>()?
+        assert hash.len() == 64u64
+        assert !html.contains(hash)
+        let unknown = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("ghost@example.com"), "")?
+        assert unknown.status == 200u16
+        let unknown_html = app.tests.auth_support.body_text(unknown)
+        assert unknown_html.contains("If an account exists for that email")
+        assert !unknown_html.contains("reset-password")
+        assert !unknown_html.contains("reset_")
+        let resets_after: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
+        assert resets_after == 1i64
+    }
+}
+
+test "auth reset link changes the password once, revokes sessions, and expires" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        let old_cookie = app.tests.auth_support.login_cookie("demo@example.com", "password123")?
+        assert (app.tests.auth_support.get("/dashboard", old_cookie)?).status == 200u16
+        let forgot = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?
+        assert forgot.status == 200u16
+        let path = app.tests.auth_support.reset_path(app.tests.auth_support.body_text(forgot))
+        assert path.starts_with("/reset-password/reset_")
+        let form = app.tests.auth_support.get(path, "")?
+        assert form.status == 200u16
+        assert app.tests.auth_support.body_text(form).contains(path)
+        let short = app.tests.auth_support.post(path, app.tests.auth_support.form_of_reset("short", "short"), "")?
+        assert short.status == 200u16
+        assert app.tests.auth_support.body_text(short).contains("at least 8 characters")
+        let mismatch = app.tests.auth_support.post(path, app.tests.auth_support.form_of_reset("newpassword99", "different99"), "")?
+        assert mismatch.status == 200u16
+        assert app.tests.auth_support.body_text(mismatch).contains("do not match")
+        let csrf = app.tests.auth_support.post_no_origin(path, app.tests.auth_support.form_of_reset("newpassword99", "newpassword99"), "")?
+        assert csrf.status == 403u16
+        assert (app.tests.auth_support.get("/dashboard", old_cookie)?).status == 200u16
+        let reset = app.tests.auth_support.post(path, app.tests.auth_support.form_of_reset("newpassword99", "newpassword99"), "")?
+        assert reset.status == 303u16
+        assert app.tests.auth_support.location_of(reset) == "/login?reset=1"
+        let stale = app.tests.auth_support.get("/dashboard", old_cookie)?
+        assert stale.status == 303u16
+        assert app.tests.auth_support.location_of(stale) == "/login"
+        let old_login = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert old_login.status == 200u16
+        assert app.tests.auth_support.body_text(old_login).contains("Invalid email or password")
+        let new_login = app.tests.auth_support.login("demo@example.com", "newpassword99")?
+        assert new_login.status == 303u16
+        let login_page = app.tests.auth_support.get("/login?reset=1", "")?
+        assert login_page.status == 200u16
+        assert app.tests.auth_support.body_text(login_page).contains("Your password has been updated")
+        let reused = app.tests.auth_support.get(path, "")?
+        assert reused.status == 400u16
+        assert app.tests.auth_support.body_text(reused).contains("invalid or has expired")
+        let reused_post = app.tests.auth_support.post(path, app.tests.auth_support.form_of_reset("anotherpass1", "anotherpass1"), "")?
+        assert reused_post.status == 400u16
+        let bogus = app.tests.auth_support.get("/reset-password/reset_bogus-token", "")?
+        assert bogus.status == 400u16
+        let bogus_post = app.tests.auth_support.post("/reset-password/reset_bogus-token", app.tests.auth_support.form_of_reset("anotherpass1", "anotherpass1"), "")?
+        assert bogus_post.status == 400u16
+        let forgot2 = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?
+        assert forgot2.status == 200u16
+        let path2 = app.tests.auth_support.reset_path(app.tests.auth_support.body_text(forgot2))
+        assert path2.starts_with("/reset-password/reset_")
+        assert path2 != path
+        let expired_ms = app.identity.now_ms() - 1_000i64
+        let _ = sql"UPDATE auth_password_resets SET expires_at_ms = ${expired_ms}".exec()?
+        let expired_get = app.tests.auth_support.get(path2, "")?
+        assert expired_get.status == 400u16
+        let expired_post = app.tests.auth_support.post(path2, app.tests.auth_support.form_of_reset("anotherpass1", "anotherpass1"), "")?
+        assert expired_post.status == 400u16
+        let still_new = app.tests.auth_support.login("demo@example.com", "newpassword99")?
+        assert still_new.status == 303u16
+        let still_old = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert still_old.status == 200u16
+    }
+}
+

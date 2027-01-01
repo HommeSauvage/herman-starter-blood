@@ -1,0 +1,227 @@
+/// Notes module entry points and request handlers.
+///
+/// Module layout (all in namespace app.modules.notes):
+///   model.blood   persisted row, draft, limits, validation shapes
+///   forms.blood   form/query parsing and validation
+///   repo.blood    SQL queries
+///   policy.blood  ownership checks (foreign notes are indistinguishable from missing ones)
+///   pages.blood   pages rendered through app.ui
+///   seed.blood    idempotent demo notes
+///   routes.blood  exports, route table, dispatch, and request handlers (this file)
+namespace app.modules.notes
+
+pub const ROUTE_BASE: u32 = 300u32
+pub const ROUTE_LIMIT: u32 = 100u32
+
+/// Route ids live inside 300..399 (module.json routeBase 300, routeLimit 100).
+priv const LIST: u32 = 301u32
+priv const NEW: u32 = 302u32
+priv const CREATE: u32 = 303u32
+priv const SHOW: u32 = 304u32
+priv const EDIT: u32 = 305u32
+priv const UPDATE: u32 = 306u32
+priv const DELETE: u32 = 307u32
+
+/// Adds "Notes" to the shell navigation only for signed-in users.
+pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
+    if signed_in {
+        [app.ui.NavItem { title: "Notes", path: "/notes", icon: "▤" }]
+    } else {
+        []
+    }
+}
+
+/// Registers the notes route table. Mutations are POST-only; static `/notes/new` beats `/notes/{id}`.
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/notes", LIST)?
+    b.add(.Get, "/notes/new", NEW)?
+    b.add(.Post, "/notes", CREATE)?
+    b.add(.Get, "/notes/{id}", SHOW)?
+    b.add(.Get, "/notes/{id}/edit", EDIT)?
+    b.add(.Post, "/notes/{id}", UPDATE)?
+    b.add(.Post, "/notes/{id}/delete", DELETE)?
+}
+
+/// Migration 3001: notes table plus the user_id index used by list and ownership lookups.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 3001i64,
+            name: "create_notes",
+            up: "CREATE TABLE notes (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL); CREATE INDEX idx_notes_user_id ON notes (user_id)",
+        },
+    ]
+}
+
+/// Dispatches only route ids owned by this module; unknown ids in 300..399 return 404.
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    match req.route_id() {
+        LIST => handle_list(req),
+        NEW => handle_new(req),
+        CREATE => handle_create(req),
+        SHOW => handle_show(req),
+        EDIT => handle_edit(req),
+        UPDATE => handle_update(req),
+        DELETE => handle_delete(req),
+        _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
+    }
+}
+
+/// GET /notes
+priv fn handle_list(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let listed: Result<Vec<Note>, sql.Error> = try { list_for_user(user.id)? }
+    let notes = match listed {
+        .Ok(notes) => notes,
+        .Err(e) => return server_error("list notes", e),
+    }
+    let notice = notice_message(read_query(req, "notice"))
+    page_index(move user, notes, notice)
+}
+
+/// GET /notes/new
+priv fn handle_new(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    page_new(move user, empty_draft(), empty_errors())
+}
+
+/// POST /notes: validate, create an owned note, then 303 to the detail page with a flash.
+priv fn handle_create(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let draft = read_draft(req)
+    let checked = validate_draft(draft)
+    let valid = match checked {
+        .Ok(valid) => valid,
+        .Err(errors) => return with_status(page_new(move user, draft, errors), 422u16),
+    }
+    let note_id = app.identity.new_id() catch { e => {
+        std.sys.Stdio.eprintln("notes: create id failed: ${e}")
+        return app.ui.error_page(500u16, "Something went wrong", "Please try again.")
+    } }
+    let now_ms = app.identity.now_ms()
+    let saved: Result<Note, sql.Error> = try { insert_note(user.id, note_id, valid, now_ms)? }
+    let note = match saved {
+        .Ok(note) => note,
+        .Err(e) => return server_error("create note", e),
+    }
+    web.http.see_other("/notes/${note.id}?notice=created")
+}
+
+/// GET /notes/{id}: 404 for missing or foreign notes (never reveals their content).
+priv fn handle_show(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let note_id = req.param(0u64) ?? ""
+    let found: Result<Option<Note>, sql.Error> = try { find_owned(user, note_id)? }
+    let owned = match found {
+        .Ok(owned) => owned,
+        .Err(e) => return server_error("load note", e),
+    }
+    let .Some(note) = owned else { return not_found() }
+    let notice = notice_message(read_query(req, "notice"))
+    page_detail(move user, note, notice)
+}
+
+/// GET /notes/{id}/edit: ownership enforced before the form is rendered.
+priv fn handle_edit(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let note_id = req.param(0u64) ?? ""
+    let found: Result<Option<Note>, sql.Error> = try { find_owned(user, note_id)? }
+    let owned = match found {
+        .Ok(owned) => owned,
+        .Err(e) => return server_error("edit load", e),
+    }
+    let .Some(note) = owned else { return not_found() }
+    let draft = NoteDraft { title: note.title.clone(), body: note.body.clone() }
+    page_edit(move user, note, draft, empty_errors())
+}
+
+/// POST /notes/{id}: ownership first, then validation; invalid input re-renders the edit form.
+priv fn handle_update(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let note_id = req.param(0u64) ?? ""
+    let found: Result<Option<Note>, sql.Error> = try { find_owned(user, note_id)? }
+    let owned = match found {
+        .Ok(owned) => owned,
+        .Err(e) => return server_error("update load", e),
+    }
+    let .Some(note) = owned else { return not_found() }
+    let draft = read_draft(req)
+    let checked = validate_draft(draft)
+    let valid = match checked {
+        .Ok(valid) => valid,
+        .Err(errors) => return with_status(page_edit(move user, note, draft, errors), 422u16),
+    }
+    let now_ms = app.identity.now_ms()
+    let updated: Result<bool, sql.Error> = try { update_owned(user.id, note_id, valid, now_ms)? }
+    let changed = match updated {
+        .Ok(changed) => changed,
+        .Err(e) => return server_error("update note", e),
+    }
+    if !changed { return not_found() }
+    web.http.see_other("/notes/${note_id}?notice=updated")
+}
+
+/// POST /notes/{id}/delete: ownership enforced, then 303 back to the list with a flash.
+priv fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let note_id = req.param(0u64) ?? ""
+    let found: Result<Option<Note>, sql.Error> = try { find_owned(user, note_id)? }
+    let owned = match found {
+        .Ok(owned) => owned,
+        .Err(e) => return server_error("delete load", e),
+    }
+    let .Some(_) = owned else { return not_found() }
+    let deleted: Result<bool, sql.Error> = try { delete_owned(user.id, note_id)? }
+    let changed = match deleted {
+        .Ok(changed) => changed,
+        .Err(e) => return server_error("delete note", e),
+    }
+    if !changed { return not_found() }
+    web.http.see_other("/notes?notice=deleted")
+}
+
+/// Maps the `notice` query code to a success message; unknown or absent codes show nothing.
+priv fn notice_message(code: str) -> str {
+    match code {
+        "created" => "Note created.",
+        "updated" => "Note updated.",
+        "deleted" => "Note deleted.",
+        _ => "",
+    }
+}
+
+/// Replaces a rendered page's status without re-rendering (used for 422 validation errors).
+priv fn with_status(move response: http.Response, status: u16) -> http.Response {
+    response.status = status
+    response
+}
+
+priv fn not_found() -> http.Response {
+    app.ui.error_page(404u16, "Note not found", "The note does not exist.")
+}
+
+priv fn server_error(context: str, e: sql.Error) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("notes: ${context} failed: ${e}")
+    app.ui.error_page(500u16, "Something went wrong", "Please try again.")
+}

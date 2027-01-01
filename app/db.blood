@@ -1,0 +1,31 @@
+/// Database boot: auth session tables, core migrations, and the forward-only runner.
+namespace app.db
+
+priv fn core_migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1,
+            name: "create_users",
+            up: "CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, email_verified_at BIGINT NOT NULL DEFAULT 0, created_at_ms BIGINT NOT NULL)",
+        },
+    ]
+}
+
+pub fn all_migrations() -> Vec<sql.Migration> {
+    let all = core_migrations()
+    let module_migrations = app.modules.migrations()
+    for i in 0..module_migrations.len() {
+        all.push(module_migrations[i].clone())
+    }
+    all
+}
+
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    web.auth.sql.migrate()?
+    let migrations = all_migrations()
+    let _ = sql.migrate(migrations)?
+}
+
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    app.modules.seed()
+}

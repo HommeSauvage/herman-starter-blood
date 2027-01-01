@@ -1,0 +1,26 @@
+/// Herman Blood Starter: a server-rendered Blood app with SSR pages, SQLite, and token sessions.
+Package {
+    name: "app"
+    src: "."
+    toolchain: "0.0.30"
+    entry: "app.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "aaac6b06d773f6c325d56d3e3efe28e17a64129e", path: "pkg/web" } }
+        Dep { name: "web.runtime", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "aaac6b06d773f6c325d56d3e3efe28e17a64129e", path: "pkg/web/runtime" } }
+        Dep { name: "web.http", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "aaac6b06d773f6c325d56d3e3efe28e17a64129e", path: "pkg/web/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web.ui", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "aaac6b06d773f6c325d56d3e3efe28e17a64129e", path: "pkg/web/ui" } }
+        Dep { name: "web.auth", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "aaac6b06d773f6c325d56d3e3efe28e17a64129e", path: "pkg/web/auth" } }
+        Dep { name: "web.auth.sql", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "aaac6b06d773f6c325d56d3e3efe28e17a64129e", path: "pkg/web/auth/sql" }, caps: [.Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "crypto", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

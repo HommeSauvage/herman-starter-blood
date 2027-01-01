@@ -1,0 +1,126 @@
+HERMAN BLOOD STARTER + BLOOD-MODULES BUILD CONTRACT (plain text, v0)
+======================================================================
+
+Repos (local, main branch, no remote):
+  /Users/aladdin/Projects/herman-blood-starter
+  /Users/aladdin/Projects/blood-modules
+
+Toolchain (use this exact env for every Blood command):
+  export PATH=/Users/aladdin/Projects/clique-herman/scratchpad/assessment/toolchain:$PATH
+  export BLOOD_TOOLCHAIN=local
+  export BLOOD_PKG_CACHE=/Users/aladdin/Projects/clique-herman/scratchpad/assessment/pkg-cache
+  blood --version          # must print blood 0.0.30
+  blood check --all-errors
+  blood test --engine native
+  blood build app.main -o target/app --opt 0
+  # wasm-ld only for optional WASM builds: BLOOD_WASM_LD=/Users/aladdin/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld
+
+STARTER ARCHITECTURE
+--------------------
+- One Blood package named `app`, root /Users/aladdin/Projects/herman-blood-starter, entry `app.main`.
+- Server-rendered MPA using http.App (pkg/http), web.http.page with Tier Static, SQLite via sql.sqlite, sessions via web.auth.sql.Store.
+- No JS/WASM required on the default path. Forms are native POST + 303 redirects. CSRF via web.http.check_csrf / web.http.require.
+- package.blood pins blood-web at aaac6b06d773f6c325d56d3e3efe28e17a64129e and toolchain 0.0.30.
+- Core files already implemented: app/main.blood, app/config.blood, app/identity.blood, app/db.blood, app/routes.blood, app/modules.blood (generated placeholder), app/ui/ui.blood (placeholder UI), public/app.css (placeholder), package.blood, package.lock.
+- Core route ids: HOME=1, HEALTH=2, ASSETS=3. Modules start at 100.
+- Core tables: users (id TEXT PK, name, email UNIQUE, password_hash, email_verified_at, created_at_ms), auth_sessions/auth_tokens/auth_passkeys/auth_passkey_challenges (web.auth.sql.migrate), schema_migrations.
+- Core services provided in main: std.sys.Host, sql.sqlite.Open(DATABASE_PATH), web.auth.sql.Store, crypto.Unaudited, app.config.Live(cfg), app.routes.Site. Tests provide std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(test_config), app.routes.Site, http.Call.Loopback.
+- Env: APP_ENV (local default; production => secure __Host- cookie + trust forwarded host), PORT (8080), HOST (127.0.0.1 local, 0.0.0.0 production), DATABASE_PATH (data/app.db), APP_NAME, APP_URL, APP_ROOT (.), TRUST_FORWARDED_HOST=1.
+- CLI modes: ./app migrate, ./app seed, ./app (serve); flags --port N, --db PATH. Startup runs migrations automatically.
+- Seed: app.db.seed() calls app.modules.seed(). All module seed functions are called in registry order.
+
+CORE APIS (do not change signatures; add helpers if needed)
+-----------------------------------------------------------
+app.config.AppConfig service: app_name() -> str, env() -> str, dev_mode() -> bool, port() -> u16, host() -> str, db_path() -> str, app_url() -> str, root_dir() -> str, trust_forwarded_host() -> bool, cookie_options() -> web.http.SessionCookieOptions, require_options() -> web.http.RequireOptions.
+
+app.identity:
+  @derive(sql.Row) pub struct User { pub id: str, pub name: str, pub email: str, pub password_hash: str, pub email_verified_at: i64, pub created_at_ms: i64 }
+  now_ms() -> i64 needs { std.sys.Clock }
+  random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { web.auth.Error }
+  new_id() -> str needs { std.sys.Random } fails { web.auth.Error }
+  normalize_email(raw: str) -> str
+  find_user_by_id(id: str) -> Option<User> needs { sql.Db }
+  find_user_by_email(email: str) -> Option<User> needs { sql.Db }
+  current_principal(req) -> Option<web.auth.Principal> needs { web.auth.Store, std.sys.Clock, app.config.AppConfig }
+  current_user(req) -> Option<User> needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig }
+  require_user(req) -> User needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } fails { web.auth.Error }
+  guard(req) -> Result<User, http.Response> needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig }
+  auth_failure_response(e: web.auth.Error) -> http.Response
+  signed_in(req) -> bool needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig }
+  guard(req) is the standard module guard: unauthenticated/expired/invalid -> 303 /login; CSRF/forbidden -> 403; other -> 500. It enforces CSRF on POST.
+
+app.ui:
+  pub struct NavItem { pub title: str, pub path: str, pub icon: str }
+  page(title: str, user: Option<app.identity.User>, active: str, body: (mut web.View<()>) -> ()) -> http.Response
+  field(mut v: web.View<()>, label: str, name: str, kind: str, value: str, error: str, required: bool)
+  textarea(mut v: web.View<()>, label: str, name: str, value: str, error: str, required: bool)
+  alert(mut v: web.View<()>, kind: str, message: str)   # kind: error | success | info
+  submit(mut v: web.View<()>, label: str)
+  error_page(status: u16, title: str, message: str) -> http.Response
+  CSS class vocabulary: .container .row .card .page-title .page-lede .muted .btn .btn-primary .btn-secondary .btn-danger .btn-sm .field .error-text .alert .alert-error .alert-success .alert-info .table .empty-state .badge. UI agent owns/improves app/ui/** and public/app.css; do not edit those files from module work.
+
+MODULE CONTRACT (compile-time, copy-in source)
+----------------------------------------------
+Installed target layout in starter:
+  modules/<id>/<files>.blood        namespace app.modules.<id>
+  tests/modules/<id>/<tests>.blood   test blocks
+Catalog payload in /Users/aladdin/Projects/blood-modules/modules/<id>/files/ mirrors the target paths, e.g. files/modules/auth/routes.blood and files/tests/modules/auth/auth_tests.blood.
+
+Every module must export exactly these public functions (namespace app.modules.<id>):
+  pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem>
+  pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+  pub fn migrations() -> Vec<sql.Migration>
+  pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig }
+  pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig }
+
+Rules:
+- Use only the service envelope above unless the core contract is extended. Modules must not require new services.
+- Route ids must stay inside the module's reserved range: auth 100..199, teams 200..299, notes 300..399. Declare ROUTE_BASE/ROUTE_LIMIT constants. Duplicate ids fail at compile_app (RouteConflict).
+- register routes with b.add(.Get/.Post, path, ID). Path params use {id} and req.param(0u64).
+- handle() is called only when rid is in the module's range. Return app.ui.error_page(404,...) for unknown ids in range.
+- No cross-module code calls: modules may read core tables and core APIs only. (Notes is user-scoped in v0.1: notes.user_id = auth user id. Teams is independent.)
+- Migrations: version numbers are globally unique, ascending, and never reused; auth 1001+, teams 2001+, notes 3001+. SQLite DDL only; no BEGIN/COMMIT inside up SQL; additive forward-only; catch errors in seed().
+- seed() must be idempotent and catch all failures; return count of rows created. Use defaults: demo@example.com / password123 unless env overrides DEMO_EMAIL/DEMO_PASSWORD.
+- Forms: parse urlencoded bodies with http.Form.parse(std.text.from_utf8_lossy(req.body_bytes())); read with http.Form.get_cloned(pairs, "name") ?? "". Guest POSTs must call web.http.check_csrf(req, "", app.config.AppConfig.trust_forwarded_host()); authenticated POSTs use app.identity.guard(req) or web.http.require which checks CSRF.
+- Redirect after successful POST with web.http.see_other("/path"). Cookie: web.http.session_cookie_header(token, app.config.AppConfig.cookie_options()); clear with web.http.clear_session_cookie_header(app.config.AppConfig.cookie_options()).
+- Session creation: mint_token(entropy) -> Session { id, user_id, token_hash: token.hash_hex, token_raw: token.raw (cookie), scopes/roles, actor_kind: .Human, created_at_ms, expires_at_ms, max_expires_at_ms }. See examples in blood-web pkg/web/auth.
+- Password hashing: web.auth.hash_password(password, salt) / web.auth.verify_password(password, phc) with crypto.Crypto; Argon2id default, min 8 bytes.
+- Email normalization: app.identity.normalize_email.
+- No .md files. No markdown, no commits/staging. Use comments and .txt only.
+- Do not touch ~/.herman or existing projects. Kill only PIDs you captured.
+
+GENERATED REGISTRY (app/modules.blood; written by installer, verified syntax)
+----------------------------------------------------------------------------
+namespace app.modules
+pub const AUTH_ENABLED: bool = <true when an installed module has providesAuth: true>
+pub const ROUTE_BASE: u32 = 100u32
+pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> { let items: Vec<app.ui.NavItem> = []; # for each module in order: let m = app.modules.<id>.nav(signed_in); for i in 0..m.len() { items.push(m[i].clone()) }; items }
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { # each module: app.modules.<id>.routes(mut b)? }
+pub fn migrations() -> Vec<sql.Migration> { let all: Vec<sql.Migration> = []; # each module: let m = app.modules.<id>.migrations(); for i in 0..m.len() { all.push(m[i].clone()) }; all }
+pub fn seed() -> u64 needs {...} { let n: u64 = 0u64; # each module: n += app.modules.<id>.seed(); n }
+pub fn handle(mut req: http.Request) -> http.Response needs {...} { let rid = req.route_id(); # each module: if rid >= <base>u32 && rid < <base+limit>u32 { return app.modules.<id>.handle(mut req) }; ...; app.ui.error_page(404u16, "Not found", "The page does not exist.") }
+Order: modules sorted by routeBase ascending. Use `let`, never `let mut`.
+
+MODULE MANIFEST (blood-modules/modules/<id>/module.json)
+--------------------------------------------------------
+{
+  "id": "auth",
+  "name": "Accounts & Auth",
+  "description": "...",
+  "version": "0.1.0",
+  "starter": { "name": "herman-blood-starter", "repository": "", "testedCommit": "" },
+  "requires": { "toolchain": "0.0.30", "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e", "modules": {} },
+  "routeBase": 100,
+  "routeLimit": 100,
+  "providesAuth": true,
+  "install": { "files": "files", "hints": ["..."] }
+}
+Installer supports: list, install <id>, remove <id>, validate [--target], build-registry, check-registry. Lockfile modules.lock.json records version, checksum, file hashes, route range, source, starter/toolchain/bloodWeb compatibility. Install copies payload files, refuses unowned collisions, supports --force for owned files, regenerates app/modules.blood, rejects route range overlaps, optionally runs blood check (default on). Remove refuses if another installed module requires it; deletes owned files, regenerates registry, keeps DB/data. (Installer agent implements.)
+
+DELIVERY / TESTING FLOW FOR MODULE AGENTS
+-----------------------------------------
+1. Copy starter to your own scratch workspace, e.g. cp -R /Users/aladdin/Projects/herman-blood-starter /tmp/blood-auth-work (re-copy app/ if core changes).
+2. Develop module files under /tmp/blood-<id>-work/modules/<id>/ and tests under /tmp/blood-<id>-work/tests/modules/<id>/; update /tmp/blood-<id>-work/app/modules.blood with the generated registry for your module (+ stubs for any others if needed).
+3. Run blood check --all-errors, blood test --engine native, blood build app.main -o target/app --opt 0; run the server on a unique port and exercise the real forms with curl using a matching Origin header (e.g. http://127.0.0.1:18081).
+4. Copy final payload files into /Users/aladdin/Projects/blood-modules/modules/<id>/files/ and write module.json. Do NOT edit the shared starter except if you are the UI/deploy owner.
+5. Report: files delivered, routes/pages, verification commands/results, known gaps, env needed.

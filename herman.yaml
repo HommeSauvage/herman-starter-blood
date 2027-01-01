@@ -1,0 +1,33 @@
+# Deploy declaration for the clique hosting plane (strict schema: only
+# build/runtime/databases/schedules are allowed). Commands run inside the
+# production image with WORKDIR /app.
+build:
+  mode: dockerfile
+  dockerfile: Dockerfile
+  context: .
+runtime:
+  port: 8080
+  health: /health
+  # One-shot release step before the web process starts (idempotent; also
+  # runs automatically when the server boots).
+  releaseCommand: ./target/app migrate
+  processes:
+    web: {}
+databases:
+  main:
+    type: sqlite
+    management: platform
+    backups: platform
+    preview:
+      seedCommand: ./target/app seed
+    production:
+      firstSeedCommand: ./target/app seed
+schedules:
+  # Placeholder heartbeat until a job queue exists: migrations are idempotent
+  # and safe to run on a schedule. Replace with a real job command later.
+  heartbeat:
+    cron: "*/15 * * * *"
+    timezone: UTC
+    command: ./target/app migrate
+    timeoutSeconds: 120
+    overlap: forbid

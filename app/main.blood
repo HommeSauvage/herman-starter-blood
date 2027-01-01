@@ -1,0 +1,49 @@
+/// Entry point: env config, database boot, and the HTTP server.
+namespace app
+
+priv fn flag_value(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == name { return args[i + 1u64].clone() }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    let args = std.os.args()
+    let mode = if args.len() > 0u64 { args[0u64].clone() } else { "serve".clone() }
+    let cfg = app.config.config_from_env()
+    let port_raw = flag_value(args, "--port", "")
+    if !port_raw.is_empty() {
+        let parsed = std.num.parse_u64(port_raw) ?? 8080u64
+        cfg.port = parsed.to_u16()
+    }
+    let db_override = flag_value(args, "--db", "")
+    if !db_override.is_empty() { cfg.db_path = db_override }
+    let _ = try { std.sys.Fs.make_dir_all("data")?; true } catch { _ => false }
+    let db_path = cfg.db_path.clone()
+    provide {
+        std.sys.Host,
+        sql.sqlite.Open(db_path, .{}),
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(cfg),
+        app.routes.Site,
+    } {
+        if mode == "migrate" || mode == "--migrate" {
+            app.db.migrate()?
+            std.sys.Stdio.eprintln("migrations applied")
+        } else if mode == "seed" || mode == "--seed" {
+            app.db.migrate()?
+            let n = app.db.seed()
+            std.sys.Stdio.eprintln("seeded records: ${n}")
+        } else {
+            app.db.migrate()?
+            let host = app.config.AppConfig.host()
+            let addr = if host == "0.0.0.0" { http.ANY_ADDR } else { http.LOOPBACK }
+            std.sys.Stdio.eprintln("Herman Blood Starter listening on http://127.0.0.1:${app.config.AppConfig.port()}")
+            http.serve_with(app.config.AppConfig.port(), .{ addr }, { _ms => .Continue })?
+        }
+    }
+}

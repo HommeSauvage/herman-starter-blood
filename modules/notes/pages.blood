@@ -1,0 +1,189 @@
+/// Page handlers for the notes module. Presentation only: routes pass in the signed-in user,
+/// rows, submitted drafts, field errors, and success messages. Markup uses the starter's
+/// app.ui components (page, page_header, empty_state, field, textarea, alert, submit) and
+/// classes from public/app.css; no inline styles or scripts (Tier Static CSP).
+namespace app.modules.notes
+
+/// Formats a millisecond timestamp as UTC RFC 3339 for list/detail metadata.
+priv fn format_time(ms: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+/// GET /notes: the user's notes newest first, or an empty state with a create CTA.
+priv fn page_index(move user: app.identity.User, notes: Vec<Note>, notice: str) -> http.Response {
+    app.ui.page("Notes", .Some(user), "/notes", { v =>
+        app.ui.page_header(mut v, "Notes", "Your private notes, newest first.") { v =>
+            v.el("a") { v =>
+                v.attr("href", "/notes/new")
+                v.attr("class", "btn btn-primary")
+                v.text("New note")
+            }
+        }
+        app.ui.alert(mut v, "success", notice)
+        if notes.is_empty() {
+            app.ui.empty_state(mut v, "No notes yet", "Notes stay private to your account. Start with the first one.", "Create your first note", "/notes/new")
+        } else {
+            v.el("div") { v =>
+                v.attr("class", "card card-flush")
+                v.el("div") { v =>
+                    v.attr("class", "table-wrap")
+                    v.el("table") { v =>
+                        v.attr("class", "table")
+                        v.el("thead") { v =>
+                            v.el("tr") { v =>
+                                v.el("th") { v => v.text("Note") }
+                                v.el("th") { v => v.text("Updated") }
+                                v.el("th") { v =>
+                                    v.attr("class", "actions")
+                                    v.text("Actions")
+                                }
+                            }
+                        }
+                        v.el("tbody") { v =>
+                            for i in 0..notes.len() {
+                                let id = notes[i].id.clone()
+                                let title = notes[i].title.clone()
+                                let updated = format_time(notes[i].updated_at_ms)
+                                v.el("tr") { v =>
+                                    v.el("td") { v =>
+                                        v.el("a") { v =>
+                                            v.attr("href", "/notes/${id}")
+                                            v.text(title.clone())
+                                        }
+                                    }
+                                    v.el("td") { v =>
+                                        v.el("time") { v =>
+                                            v.attr("datetime", updated.clone())
+                                            v.text(updated.clone())
+                                        }
+                                    }
+                                    v.el("td") { v =>
+                                        v.attr("class", "actions")
+                                        v.el("a") { v =>
+                                            v.attr("href", "/notes/${id}")
+                                            v.attr("class", "btn btn-ghost btn-sm")
+                                            v.text("View")
+                                        }
+                                        v.el("a") { v =>
+                                            v.attr("href", "/notes/${id}/edit")
+                                            v.attr("class", "btn btn-secondary btn-sm")
+                                            v.text("Edit")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Shared new/edit form. `action` is also the cancel target (`/notes` for new,
+/// `/notes/{id}` for edit). POST forms carry no CSRF token: `app.identity.guard` enforces
+/// the Origin / Sec-Fetch-Site check on every mutation.
+priv fn page_form(move user: app.identity.User, heading: str, action: str, submit_label: str, draft: NoteDraft, errors: NoteErrors) -> http.Response {
+    let title_value = draft.title.clone()
+    let body_value = draft.body.clone()
+    let title_problem = errors.title.clone()
+    let body_problem = errors.body.clone()
+    let has_errors = !errors_valid(errors)
+    let lede = "Title up to ${TITLE_MAX} characters, body up to ${BODY_MAX} characters."
+    app.ui.page(heading.clone(), .Some(user), "/notes", { v =>
+        app.ui.page_header(mut v, heading.clone(), lede.clone()) { _v => }
+        if has_errors {
+            app.ui.alert(mut v, "error", "Check the highlighted fields and try again.")
+        }
+        v.el("div") { v =>
+            v.attr("class", "card medium")
+            v.el("form") { v =>
+                v.attr("method", "post")
+                v.attr("action", action.clone())
+                v.el("div") { v =>
+                    v.attr("class", "stack")
+                    app.ui.field(mut v, "Title", "title", "text", title_value.clone(), title_problem.clone(), true)
+                    app.ui.textarea(mut v, "Body", "body", body_value.clone(), body_problem.clone(), true)
+                    v.el("div") { v =>
+                        v.attr("class", "form-actions")
+                        app.ui.submit(mut v, submit_label.clone())
+                        v.el("a") { v =>
+                            v.attr("href", action.clone())
+                            v.attr("class", "btn btn-secondary")
+                            v.text("Cancel")
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// GET /notes/new and the re-render of an invalid create POST.
+priv fn page_new(move user: app.identity.User, draft: NoteDraft, errors: NoteErrors) -> http.Response {
+    page_form(move user, "New note", "/notes", "Create note", draft, errors)
+}
+
+/// GET /notes/{id}/edit and the re-render of an invalid update POST.
+priv fn page_edit(move user: app.identity.User, note: Note, draft: NoteDraft, errors: NoteErrors) -> http.Response {
+    page_form(move user, "Edit note", "/notes/${note.id}", "Save changes", draft, errors)
+}
+
+/// Renders note text safely: every character goes through `v.text` (HTML-escaped), never raw
+/// HTML. Blank lines separate paragraphs and single line breaks become `<br>`.
+priv fn render_note_body(mut v: web.View<()>, body: str) {
+    let paragraphs = body.split("\n\n")
+    for i in 0..paragraphs.len() {
+        let paragraph = paragraphs[i].trim()
+        if paragraph.is_empty() { continue }
+        v.el("p") { v =>
+            let lines = paragraph.split("\n")
+            for j in 0..lines.len() {
+                if j > 0u64 { v.br() }
+                v.text(lines[j].clone())
+            }
+        }
+    }
+}
+
+/// GET /notes/{id}: show one note with edit/delete actions and a created/updated flash.
+priv fn page_detail(move user: app.identity.User, note: Note, notice: str) -> http.Response {
+    let id = note.id.clone()
+    let title = note.title.clone()
+    let body = note.body.clone()
+    let created = format_time(note.created_at_ms)
+    let updated = format_time(note.updated_at_ms)
+    let meta = "Created ${created} - updated ${updated}"
+    app.ui.page(title.clone(), .Some(user), "/notes", { v =>
+        v.el("div") { v =>
+            v.attr("class", "row")
+            v.el("a") { v =>
+                v.attr("href", "/notes")
+                v.attr("class", "btn btn-ghost btn-sm")
+                v.text("Back to notes")
+            }
+        }
+        app.ui.page_header(mut v, title.clone(), meta.clone()) { v =>
+            v.el("a") { v =>
+                v.attr("href", "/notes/${id}/edit")
+                v.attr("class", "btn btn-secondary")
+                v.text("Edit")
+            }
+            v.el("form") { v =>
+                v.attr("class", "inline-form")
+                v.attr("method", "post")
+                v.attr("action", "/notes/${id}/delete")
+                v.el("button") { v =>
+                    v.attr("type", "submit")
+                    v.attr("class", "btn btn-danger")
+                    v.text("Delete")
+                }
+            }
+        }
+        app.ui.alert(mut v, "success", notice)
+        v.el("div") { v =>
+            v.attr("class", "card")
+            render_note_body(mut v, body.clone())
+        }
+    })
+}
