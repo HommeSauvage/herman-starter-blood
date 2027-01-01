@@ -1,0 +1,164 @@
+/// Markdown renderer tests: supported formatting, raw-HTML escaping, URL allowlist, and
+/// HTML escaping of titles/excerpts on public and manage pages.
+namespace tests.modules.posts
+
+test "markdown renders supported blocks, inline formatting, and safe links" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        let alice = sign_in("u_alice", 31u8)?
+        let body = "# Top\n\nIntro with **bold**, *italic*, ***both***, and `inline <b>x</b>`.\n\n## Sub\n\n### Deep\n\n- one\n- two\n\n1. first\n2. second\n\n> quoted **text**\n\n---\n\n```rust\n<span>hi</span>\n```\n\nRaw <span>raw</span> HTML.\n\n[safe](https://example.com/a?x=1&y=2) [rel](/posts) [mail](mailto:hi@example.com) [wiki](https://en.wikipedia.org/wiki/Foo_(bar)) <https://example.com/auto>."
+        let created = http.Call.execute(req_post_form("/posts", alice, form_body("Markdown Features", "md-features", "A formatting tour.", body, "published")))?
+        assert created.status == 303u16
+        assert location_of(created) == "/posts/manage?notice=created"
+
+        let detail = http.Call.execute(req_get_anon("/posts/md-features"))?
+        assert detail.status == 200u16
+        let html = detail.text()?
+        let article = article_of(html)
+        assert !article.is_empty()
+        assert article.contains("<h1>Top</h1>")
+        assert article.contains("<h2>Sub</h2>")
+        assert article.contains("<h3>Deep</h3>")
+        assert article.contains("<strong>bold</strong>")
+        assert article.contains("<em>italic</em>")
+        assert article.contains("<strong><em>both</em></strong>")
+        assert article.contains("<code>inline &lt;b&gt;x&lt;/b&gt;</code>")
+        assert article.contains("<ul><li>one</li><li>two</li></ul>")
+        assert article.contains("<ol><li>first</li><li>second</li></ol>")
+        assert article.contains("<blockquote><p>quoted <strong>text</strong></p></blockquote>")
+        assert article.contains("<hr>")
+        assert article.contains("<pre><code class=\"language-rust\">&lt;span&gt;hi&lt;/span&gt;</code></pre>")
+        assert article.contains("&lt;span&gt;raw&lt;/span&gt;")
+        assert !article.contains("<span>")
+        assert article.contains("<a href=\"https://example.com/a?x=1&amp;y=2\" rel=\"nofollow noopener noreferrer\">safe</a>")
+        assert article.contains("<a href=\"/posts\">rel</a>")
+        assert article.contains("<a href=\"mailto:hi@example.com\">mail</a>")
+        assert article.contains("href=\"https://en.wikipedia.org/wiki/Foo_(bar)\"")
+        assert article.contains("<a href=\"https://example.com/auto\" rel=\"nofollow noopener noreferrer\">https://example.com/auto</a>")
+
+        // SEO head for the public detail page.
+        assert html.contains("<title>Markdown Features · Posts Test Starter</title>")
+        assert html.contains("<meta name=\"description\" content=\"A formatting tour.\">")
+        assert html.contains("<link rel=\"canonical\" href=\"/posts/md-features\">")
+        assert html.contains("<meta property=\"og:type\" content=\"article\">")
+        assert html.contains("By Alice")
+    }
+}
+
+test "raw HTML is escaped and unsafe URL schemes are dropped" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        let alice = sign_in("u_alice", 32u8)?
+        let body = "<script>alert('raw')</script>\n\n<img src=x onerror=alert(2)>\n\n<a href=\"javascript:alert(3)\">raw link</a>\n\n[BadJs](javascript:alert(4)) [BadUpper](JaVaScRiPt:alert(5)) [BadData](data:text/html,<script>alert(6)</script>) [BadVb](vbscript:msgbox(7)) [BadFile](file:///etc/passwd) [BadProto](//evil.example/x) [BadEntity](&#106;avascript:alert(8)) [BadSlash](/\\evil.example) ![BadImage](data:image/svg+xml,<svg onload=alert(9)>)\n\n[Good](https://example.com/ok) [Root](/posts)\n\nInline `<b>inline</b>` code.\n\n```html\n<script>code</script>\n```"
+        let created = http.Call.execute(req_post_form("/posts", alice, form_body("Unsafe Input", "unsafe-input", "", body, "published")))?
+        assert created.status == 303u16
+
+        let detail = http.Call.execute(req_get_anon("/posts/unsafe-input"))?
+        assert detail.status == 200u16
+        let html = detail.text()?
+        let article = article_of(html)
+        assert !article.is_empty()
+
+        // Raw HTML is never active markup; it is shown as escaped text.
+        assert !article.contains("<script")
+        assert !article.contains("<img")
+        assert !article.contains("<a href=\"javascript")
+        assert article.contains("&lt;script&gt;alert(&#39;raw&#39;)&lt;/script&gt;")
+        assert article.contains("&lt;img src=x onerror=alert(2)&gt;")
+        assert article.contains("&lt;a href=&quot;javascript:alert(3)&quot;&gt;raw link&lt;/a&gt;")
+        assert article.contains("<code>&lt;b&gt;inline&lt;/b&gt;</code>")
+        assert article.contains("<pre><code class=\"language-html\">&lt;script&gt;code&lt;/script&gt;</code></pre>")
+
+        // Unsafe markdown URLs are dropped entirely (labels remain as plain text).
+        assert !article.contains("href=\"javascript")
+        assert !article.contains("href=\"data:")
+        assert !article.contains("href=\"vbscript:")
+        assert !article.contains("href=\"file:")
+        assert !article.contains("href=\"//evil")
+        assert !article.contains("javascript:alert(4)")
+        assert !article.contains("alert(5)")
+        assert !article.contains("alert(6)")
+        assert !article.contains("data:text/html")
+        assert !article.contains("vbscript:msgbox")
+        assert !article.contains("file:///etc")
+        assert !article.contains("//evil.example")
+        assert !article.contains("&#106;avascript")
+        assert !article.contains("svg+xml")
+        assert !article.contains("<svg onload")
+        assert article.contains("BadJs")
+        assert article.contains("BadData")
+        assert article.contains("BadVb")
+        assert article.contains("BadProto")
+        assert article.contains("BadEntity")
+
+        // Safe destinations still render as links.
+        assert article.contains("<a href=\"https://example.com/ok\" rel=\"nofollow noopener noreferrer\">Good</a>")
+        assert article.contains("<a href=\"/posts\">Root</a>")
+    }
+}
+
+test "post titles and excerpts are HTML-escaped in public and manage pages" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        let alice = sign_in("u_alice", 33u8)?
+        let title = "<script>alert('t')</script>"
+        let excerpt = "<img src=x onerror=alert(1)>"
+        let created = http.Call.execute(req_post_form("/posts", alice, form_body(title, "escape-title", excerpt, "Safe **body**", "published")))?
+        assert created.status == 303u16
+
+        let index = http.Call.execute(req_get_anon("/posts"))?
+        assert index.status == 200u16
+        let index_html = index.text()?
+        assert !index_html.contains("<script>alert('t')</script>")
+        assert index_html.contains("&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;")
+        assert !index_html.contains("<img src=x")
+        assert index_html.contains("&lt;img src=x onerror=alert(1)&gt;")
+        assert index_html.contains("<title>Posts · Posts Test Starter</title>")
+        assert index_html.contains("<meta name=\"description\" content=\"Guides, release notes, and lessons from the Posts Test Starter team.\">")
+        assert index_html.contains("<link rel=\"canonical\" href=\"/posts\">")
+        assert index_html.contains("<meta property=\"og:type\" content=\"website\">")
+
+        let detail = http.Call.execute(req_get_anon("/posts/escape-title"))?
+        assert detail.status == 200u16
+        let detail_html = detail.text()?
+        assert !detail_html.contains("<script>alert('t')</script>")
+        assert detail_html.contains("&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;")
+        assert !detail_html.contains("<img src=x")
+        // The escaped excerpt appears in the page body and in the meta description.
+        assert detail_html.contains("&lt;img src=x onerror=alert(1)&gt;")
+        assert detail_html.contains("content=\"&lt;img src=x onerror=alert(1)&gt;\"")
+
+        let manage = http.Call.execute(req_get("/posts/manage", alice))?
+        assert manage.status == 200u16
+        let manage_html = manage.text()?
+        assert !manage_html.contains("<script>alert('t')</script>")
+        assert manage_html.contains("&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;")
+    }
+}

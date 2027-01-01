@@ -1,0 +1,229 @@
+/// Shared helpers for the posts module native tests (same namespace as the test files).
+namespace tests.modules.posts
+
+priv fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Posts Test Starter",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+priv fn token_entropy(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        out.push(seed.wrapping_add(i.to_u8()))
+    }
+    out
+}
+
+priv fn insert_user(id: str, name: str, email: str) -> () needs { sql.Db } fails { sql.Error } {
+    let now: i64 = 1_700_000_000_000i64
+    let zero: i64 = 0i64
+    let hash = "test-only-password-hash"
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${zero}, ${now})".exec()?
+}
+
+/// Mints a real session token for `user_id` in the session store; returns the raw cookie value.
+priv fn sign_in(user_id: str, seed: u8) -> str needs { web.auth.Store } fails { web.auth.Error } {
+    let minted = web.auth.mint_token(token_entropy(seed))?
+    let created: i64 = 1_700_000_000_000i64
+    let expires: i64 = 4_000_000_000_000i64
+    let session_id = "sess_${user_id}"
+    web.auth.Store.put_session(web.auth.Session {
+        id: session_id,
+        user_id: user_id.clone(),
+        token_hash: minted.hash_hex.clone(),
+        created_at_ms: created,
+        expires_at_ms: expires,
+    })?
+    minted.raw
+}
+
+priv fn cookie_of(token: str) -> str {
+    "bw_session=${token}"
+}
+
+priv fn pair(key: str, value: str) -> str {
+    let out: str = ""
+    std.url.encode_form(mut out, key)
+    out.push("=")
+    std.url.encode_form(mut out, value)
+    out
+}
+
+/// Full post form body with all fields present (blank values allowed).
+priv fn form_body(title: str, slug: str, excerpt: str, body: str, status: str) -> str {
+    let parts: Vec<str> = [
+        pair("title", title),
+        pair("slug", slug),
+        pair("excerpt", excerpt),
+        pair("body", body),
+        pair("status", status),
+    ]
+    std.text.join(parts, "&")
+}
+
+/// Post form body with title, excerpt, body, and status but no slug field at all.
+priv fn form_body_no_slug(title: str, excerpt: str, body: str, status: str) -> str {
+    let parts: Vec<str> = [
+        pair("title", title),
+        pair("excerpt", excerpt),
+        pair("body", body),
+        pair("status", status),
+    ]
+    std.text.join(parts, "&")
+}
+
+/// Bare name field body for delete POSTs (delete reads the id from the path).
+priv fn empty_form() -> str {
+    ""
+}
+
+priv fn req_get_anon(path: str) -> http.ClientRequest {
+    http.ClientRequest.get("http://app.test${path}")
+}
+
+priv fn req_get(path: str, token: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.get("http://app.test${path}")
+    base.with_header("Cookie", cookie_of(token))?
+}
+
+priv fn req_post_form(path: str, token: str, form: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}")
+    let with_cookie = base.with_header("Cookie", cookie_of(token))?
+    let with_origin = with_cookie.with_header("Origin", "http://app.test")?
+    let with_type = with_origin.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    with_type.with_text_body(form)
+}
+
+priv fn req_post_anon(path: str, form: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}")
+    let with_origin = base.with_header("Origin", "http://app.test")?
+    let with_type = with_origin.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    with_type.with_text_body(form)
+}
+
+priv fn req_post_no_origin(path: str, token: str, form: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}")
+    let with_cookie = base.with_header("Cookie", cookie_of(token))?
+    let with_type = with_cookie.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    with_type.with_text_body(form)
+}
+
+priv fn req_post_foreign_origin(path: str, token: str, form: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}")
+    let with_cookie = base.with_header("Cookie", cookie_of(token))?
+    let with_origin = with_cookie.with_header("Origin", "http://evil.test")?
+    let with_type = with_origin.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    with_type.with_text_body(form)
+}
+
+priv fn location_of(resp: http.ClientResponse) -> str {
+    resp.header("location") ?? ""
+}
+
+priv fn count_posts() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM posts".scalar<i64>()?
+}
+
+priv fn count_by_title(title: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM posts WHERE title = ${title}".scalar<i64>()?
+}
+
+priv fn count_public() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM posts WHERE status = 'published' AND published_at_ms > 0".scalar<i64>()?
+}
+
+priv fn id_by_slug(slug: str) -> str needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT id FROM posts WHERE slug = ${slug}".scalar_opt<str>()? {
+        .Some(id) => id,
+        .None => "".clone(),
+    }
+}
+
+priv fn stored_slug(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT slug FROM posts WHERE id = ${id}".scalar<str>()?
+}
+
+priv fn stored_title(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT title FROM posts WHERE id = ${id}".scalar<str>()?
+}
+
+priv fn stored_body(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT body FROM posts WHERE id = ${id}".scalar<str>()?
+}
+
+priv fn stored_excerpt(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT excerpt FROM posts WHERE id = ${id}".scalar<str>()?
+}
+
+priv fn stored_status(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT status FROM posts WHERE id = ${id}".scalar<str>()?
+}
+
+priv fn stored_published_at(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT published_at_ms FROM posts WHERE id = ${id}".scalar<i64>()?
+}
+
+priv fn stored_user(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT user_id FROM posts WHERE id = ${id}".scalar<str>()?
+}
+
+/// Inserts a published row directly with an exact publish timestamp (pagination/order tests).
+priv fn insert_published(id: str, user_id: str, title: str, slug: str, excerpt: str, body: str, published_at_ms: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let created: i64 = 1_700_000_000_000i64
+    let status = "published"
+    let _ = sql"INSERT INTO posts (id, user_id, title, slug, excerpt, body, status, published_at_ms, created_at_ms, updated_at_ms) VALUES (${id}, ${user_id}, ${title}, ${slug}, ${excerpt}, ${body}, ${status}, ${published_at_ms}, ${created}, ${created})".exec()?
+}
+
+/// One row from `PRAGMA table_info(posts)`.
+@derive(sql.Row)
+priv struct PostsColumn {
+    pub name: str
+    pub pk: i64
+    pub notnull: i64
+}
+
+/// Config with APP_URL set, used to verify absolute canonical URLs.
+priv fn test_config_with_app_url(url: str) -> app.config.Config {
+    app.config.Config {
+        app_name: "Posts Test Starter",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: url.clone(),
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+/// Post form body with title, excerpt, and body only (slug and status omitted).
+priv fn form_body_bare(title: str, excerpt: str, body: str) -> str {
+    let parts: Vec<str> = [
+        pair("title", title),
+        pair("excerpt", excerpt),
+        pair("body", body),
+    ]
+    std.text.join(parts, "&")
+}
+
+/// Extracts the rendered public article body (between the first article tags), so tests can
+/// assert on rendered markdown without matching the site shell.
+priv fn article_of(html: str) -> str {
+    let marker = "<article class=\"card\">"
+    let start = html.find(marker) ?? std.u64.MAX
+    if start == std.u64.MAX { return "" }
+    let from = start + marker.len()
+    let rest = html[from..].clone()
+    let end = rest.find("</article>") ?? std.u64.MAX
+    if end == std.u64.MAX { return rest }
+    rest[0u64..end].clone()
+}
+

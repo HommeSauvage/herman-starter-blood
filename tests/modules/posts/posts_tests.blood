@@ -1,0 +1,586 @@
+/// Posts module tests: guest gating and CSRF, author CRUD and publish workflow, slug rules,
+/// ownership denial, public visibility, pagination, validation, and canonical SEO URLs.
+namespace tests.modules.posts
+
+test "guests are gated from author routes and authenticated mutations enforce CSRF" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        let alice = sign_in("u_alice", 1u8)?
+
+        // Public index is open to guests, with empty state and SEO head; no author nav.
+        let index = http.Call.execute(req_get_anon("/posts"))?
+        assert index.status == 200u16
+        let index_html = index.text()?
+        assert index_html.contains("No posts yet")
+        assert index_html.contains("<title>Posts · Posts Test Starter</title>")
+        assert index_html.contains("<link rel=\"canonical\" href=\"/posts\">")
+        assert !index_html.contains("href=\"/posts/manage\"")
+        assert !index_html.contains("href=\"/posts/new\"")
+        assert !index_html.contains("page-status")
+
+        // Author GET routes redirect guests to /login.
+        let new_anon = http.Call.execute(req_get_anon("/posts/new"))?
+        assert new_anon.status == 303u16
+        assert location_of(new_anon) == "/login"
+        let manage_anon = http.Call.execute(req_get_anon("/posts/manage"))?
+        assert manage_anon.status == 303u16
+        assert location_of(manage_anon) == "/login"
+        let edit_anon = http.Call.execute(req_get_anon("/posts/any-id/edit"))?
+        assert edit_anon.status == 303u16
+        assert location_of(edit_anon) == "/login"
+
+        // Guest POST with a valid Origin redirects to /login and creates nothing.
+        let post_anon = http.Call.execute(req_post_anon("/posts", form_body("Sneaky", "", "", "Body", "published")))?
+        assert post_anon.status == 303u16
+        assert location_of(post_anon) == "/login"
+        assert count_posts()? == 0i64
+
+        // Signed-in POSTs without Origin or with a foreign Origin fail CSRF with 403.
+        let no_origin = http.Call.execute(req_post_no_origin("/posts", alice, form_body("No origin", "", "", "Body", "draft")))?
+        assert no_origin.status == 403u16
+        let foreign = http.Call.execute(req_post_foreign_origin("/posts", alice, form_body("Evil", "", "", "Body", "draft")))?
+        assert foreign.status == 403u16
+        assert count_posts()? == 0i64
+
+        // Signed-in nav shows Posts -> /posts/manage; public index exposes author actions.
+        let home = http.Call.execute(req_get("/", alice))?
+        assert home.status == 200u16
+        let home_html = home.text()?
+        assert home_html.contains("href=\"/posts/manage\"")
+        assert home_html.contains(">Posts<")
+        let signed_index = http.Call.execute(req_get("/posts", alice))?
+        assert signed_index.status == 200u16
+        let signed_html = signed_index.text()?
+        assert signed_html.contains("href=\"/posts/manage\"")
+        assert signed_html.contains("href=\"/posts/new\"")
+        assert signed_html.contains("No posts yet")
+        assert signed_html.contains("Write the first post")
+    }
+}
+
+test "author CRUD lifecycle covers draft, publish, unpublish, re-publish, and delete" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        let alice = sign_in("u_alice", 2u8)?
+
+        // New form renders fields, status select, and the public markdown hint.
+        let new_page = http.Call.execute(req_get("/posts/new", alice))?
+        assert new_page.status == 200u16
+        let new_html = new_page.text()?
+        assert new_html.contains("action=\"/posts\"")
+        assert new_html.contains("name=\"title\"")
+        assert new_html.contains("name=\"slug\"")
+        assert new_html.contains("name=\"excerpt\"")
+        assert new_html.contains("name=\"body\"")
+        assert new_html.contains("name=\"status\"")
+        assert new_html.contains("Markdown is supported")
+
+        // Create a draft: blank slug auto-generates from the title; 303 to manage.
+        let created = http.Call.execute(req_post_form("/posts", alice, form_body("First draft", "", "A short excerpt", "Hello **world**\n\n- one\n- two", "draft")))?
+        assert created.status == 303u16
+        assert location_of(created) == "/posts/manage?notice=created"
+        assert count_posts()? == 1i64
+        let id = id_by_slug("first-draft")?
+        assert !id.is_empty()
+        assert stored_slug(id)? == "first-draft"
+        assert stored_status(id)? == "draft"
+        assert stored_published_at(id)? == 0i64
+        assert stored_title(id)? == "First draft"
+        assert stored_excerpt(id)? == "A short excerpt"
+        assert stored_user(id)? == "u_alice"
+
+        // Manage shows the draft with a Draft badge and the created flash.
+        let manage = http.Call.execute(req_get("/posts/manage?notice=created", alice))?
+        assert manage.status == 200u16
+        let manage_html = manage.text()?
+        assert manage_html.contains("Post created.")
+        assert manage_html.contains("First draft")
+        assert manage_html.contains("badge-neutral")
+        assert manage_html.contains(">Draft<")
+        assert !manage_html.contains("badge-success")
+        assert manage_html.contains("href=\"/posts/${id}/edit\"")
+        assert manage_html.contains("action=\"/posts/${id}/delete\"")
+
+        // Drafts are invisible to the public.
+        let public_draft = http.Call.execute(req_get_anon("/posts/first-draft"))?
+        assert public_draft.status == 404u16
+        assert !(public_draft.text()?).contains("First draft")
+        let public_list = http.Call.execute(req_get_anon("/posts"))?
+        assert (public_list.text()?).contains("No posts yet")
+
+        // Edit form is prefilled with the stored draft.
+        let edit = http.Call.execute(req_get("/posts/${id}/edit", alice))?
+        assert edit.status == 200u16
+        let edit_html = edit.text()?
+        assert edit_html.contains("value=\"First draft\"")
+        assert edit_html.contains("action=\"/posts/${id}\"")
+        assert edit_html.contains("Hello **world**")
+        assert !edit_html.contains("View post")
+
+        // Publish: 303 to manage with updated flash; publish timestamp is set.
+        let published = http.Call.execute(req_post_form("/posts/${id}", alice, form_body("First post", "", "A short excerpt", "# Heading\n\nHello **world** and [home](/posts).", "published")))?
+        assert published.status == 303u16
+        assert location_of(published) == "/posts/manage?notice=updated"
+        assert stored_status(id)? == "published"
+        assert stored_published_at(id)? > 0i64
+        assert stored_slug(id)? == "first-draft"
+        let first_published_at = stored_published_at(id)?
+
+        let manage_published = http.Call.execute(req_get("/posts/manage?notice=updated", alice))?
+        assert manage_published.status == 200u16
+        let manage_published_html = manage_published.text()?
+        assert manage_published_html.contains("Post updated.")
+        assert manage_published_html.contains("badge-success")
+        assert manage_published_html.contains(">Published<")
+        assert manage_published_html.contains("href=\"/posts/first-draft\"")
+
+        // Public index and detail now show the published post with SEO metadata.
+        let public_index = http.Call.execute(req_get_anon("/posts"))?
+        assert public_index.status == 200u16
+        let public_index_html = public_index.text()?
+        assert public_index_html.contains("First post")
+        assert public_index_html.contains("A short excerpt")
+        assert public_index_html.contains("href=\"/posts/first-draft\"")
+        assert !public_index_html.contains("No posts yet")
+
+        let detail = http.Call.execute(req_get_anon("/posts/first-draft"))?
+        assert detail.status == 200u16
+        let detail_html = detail.text()?
+        assert detail_html.contains("<title>First post · Posts Test Starter</title>")
+        assert detail_html.contains("<h1>Heading</h1>")
+        assert detail_html.contains("<strong>world</strong>")
+        assert detail_html.contains("<a href=\"/posts\">home</a>")
+        assert detail_html.contains("<link rel=\"canonical\" href=\"/posts/first-draft\">")
+        assert detail_html.contains("By Alice")
+        assert detail_html.contains("href=\"/posts\"")
+
+        // Unpublish: clears published_at_ms and hides the post from the public.
+        let unpublished = http.Call.execute(req_post_form("/posts/${id}", alice, form_body("First post", "first-draft", "A short excerpt", "Body after unpublish", "draft")))?
+        assert unpublished.status == 303u16
+        assert stored_status(id)? == "draft"
+        assert stored_published_at(id)? == 0i64
+        let hidden_index = http.Call.execute(req_get_anon("/posts"))?
+        assert (hidden_index.text()?).contains("No posts yet")
+        let hidden_detail = http.Call.execute(req_get_anon("/posts/first-draft"))?
+        assert hidden_detail.status == 404u16
+
+        // Re-publish and then update without slug/status: keeps slug, status, and publish time.
+        let republished = http.Call.execute(req_post_form("/posts/${id}", alice, form_body("First post", "", "A short excerpt", "Body after re-publish", "published")))?
+        assert republished.status == 303u16
+        assert stored_status(id)? == "published"
+        assert stored_published_at(id)? > 0i64
+        let republished_at = stored_published_at(id)?
+        let bare_update = http.Call.execute(req_post_form("/posts/${id}", alice, form_body_bare("Renamed post", "", "New body")))?
+        assert bare_update.status == 303u16
+        assert stored_title(id)? == "Renamed post"
+        assert stored_slug(id)? == "first-draft"
+        assert stored_status(id)? == "published"
+        assert stored_published_at(id)? == republished_at
+        assert stored_body(id)? == "New body"
+        let old_url = http.Call.execute(req_get_anon("/posts/first-draft"))?
+        assert old_url.status == 200u16
+        assert (old_url.text()?).contains("Renamed post")
+
+        // Delete: 303 back to manage with a deleted flash; detail is 404 and manage is empty.
+        let deleted = http.Call.execute(req_post_form("/posts/${id}/delete", alice, empty_form()))?
+        assert deleted.status == 303u16
+        assert location_of(deleted) == "/posts/manage?notice=deleted"
+        assert count_posts()? == 0i64
+        let after_delete = http.Call.execute(req_get("/posts/manage?notice=deleted", alice))?
+        assert after_delete.status == 200u16
+        let after_html = after_delete.text()?
+        assert after_html.contains("Post deleted.")
+        assert after_html.contains("No posts yet")
+        assert !after_html.contains("Renamed post")
+        let gone = http.Call.execute(req_get_anon("/posts/first-draft"))?
+        assert gone.status == 404u16
+        let _ = first_published_at
+    }
+}
+
+test "slug generation suffixes collisions and explicit slugs are validated" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        let alice = sign_in("u_alice", 3u8)?
+
+        // Auto-generated slug and collision suffixes.
+        let one = http.Call.execute(req_post_form("/posts", alice, form_body("Hello Starter World", "", "", "One body", "draft")))?
+        assert one.status == 303u16
+        let two = http.Call.execute(req_post_form("/posts", alice, form_body("Hello Starter World", "", "", "Two body", "draft")))?
+        assert two.status == 303u16
+        let three = http.Call.execute(req_post_form("/posts", alice, form_body("Hello Starter World", "", "", "Three body", "draft")))?
+        assert three.status == 303u16
+        let id_one = id_by_slug("hello-starter-world")?
+        let id_two = id_by_slug("hello-starter-world-2")?
+        let id_three = id_by_slug("hello-starter-world-3")?
+        assert !id_one.is_empty() && !id_two.is_empty() && !id_three.is_empty()
+        assert count_by_title("Hello Starter World")? == 3i64
+
+        // Punctuation-only titles fall back to "post" with suffixes.
+        let p1 = http.Call.execute(req_post_form("/posts", alice, form_body("!!!", "", "", "Punctuation one", "draft")))?
+        assert p1.status == 303u16
+        let p2 = http.Call.execute(req_post_form("/posts", alice, form_body("???", "", "", "Punctuation two", "draft")))?
+        assert p2.status == 303u16
+        assert !id_by_slug("post")?.is_empty()
+        assert !id_by_slug("post-2")?.is_empty()
+
+        // Reserved slugs never shadow static routes when auto-generated.
+        let r1 = http.Call.execute(req_post_form("/posts", alice, form_body("New", "", "", "Reserved title new", "draft")))?
+        assert r1.status == 303u16
+        let r2 = http.Call.execute(req_post_form("/posts", alice, form_body("Manage", "", "", "Reserved title manage", "draft")))?
+        assert r2.status == 303u16
+        assert !id_by_slug("new-2")?.is_empty()
+        assert !id_by_slug("manage-2")?.is_empty()
+
+        // Explicit valid slug is stored as-is.
+        let custom = http.Call.execute(req_post_form("/posts", alice, form_body("Custom", "my-custom-slug", "", "Custom body", "draft")))?
+        assert custom.status == 303u16
+        let custom_id = id_by_slug("my-custom-slug")?
+        assert !custom_id.is_empty()
+        assert stored_slug(custom_id)? == "my-custom-slug"
+
+        // Invalid explicit slugs are rejected with 422 and no row is inserted.
+        let before = count_posts()?
+        let bad_slugs: Vec<str> = ["Bad Slug", "bad_slug", "UPPER", "bad/slash", "bad.dot"]
+        for k in 0..bad_slugs.len() {
+            let resp = http.Call.execute(req_post_form("/posts", alice, form_body("Bad Slug Attempt", bad_slugs[k].clone(), "", "Body", "draft")))?
+            assert resp.status == 422u16
+            let html = resp.text()?
+            assert html.contains("Slug may use lowercase letters, digits, and hyphens only.")
+            assert count_posts()? == before
+        }
+
+        // Reserved explicit slugs are rejected.
+        let reserved_new = http.Call.execute(req_post_form("/posts", alice, form_body("Reserved explicit", "new", "", "Body", "draft")))?
+        assert reserved_new.status == 422u16
+        assert (reserved_new.text()?).contains("That slug is reserved. Choose another.")
+        let reserved_manage = http.Call.execute(req_post_form("/posts", alice, form_body("Reserved explicit", "manage", "", "Body", "draft")))?
+        assert reserved_manage.status == 422u16
+        assert (reserved_manage.text()?).contains("That slug is reserved. Choose another.")
+        // Surrounding whitespace is trimmed before the reserved check.
+        let reserved_padded = http.Call.execute(req_post_form("/posts", alice, form_body("Reserved explicit", " new ", "", "Body", "draft")))?
+        assert reserved_padded.status == 422u16
+        assert (reserved_padded.text()?).contains("That slug is reserved. Choose another.")
+        assert count_posts()? == before
+
+        // Explicit collision on create is rejected.
+        let collision = http.Call.execute(req_post_form("/posts", alice, form_body("Collision", "hello-starter-world", "", "Body", "draft")))?
+        assert collision.status == 422u16
+        assert (collision.text()?).contains("That slug is already taken. Choose another.")
+        assert count_posts()? == before
+
+        // Update: empty slug keeps the current slug; a colliding explicit slug is rejected;
+        // a fresh explicit slug renames the public URL.
+        let other = http.Call.execute(req_post_form("/posts", alice, form_body("Other Post", "other-post", "", "Other body", "published")))?
+        assert other.status == 303u16
+        let other_id = id_by_slug("other-post")?
+        let update_collide = http.Call.execute(req_post_form("/posts/${other_id}", alice, form_body("Other Post", "hello-starter-world", "", "Other body", "published")))?
+        assert update_collide.status == 422u16
+        assert (update_collide.text()?).contains("That slug is already taken. Choose another.")
+        assert stored_slug(other_id)? == "other-post"
+        let update_keep = http.Call.execute(req_post_form("/posts/${other_id}", alice, form_body("Other Post Renamed", "", "", "Other body", "published")))?
+        assert update_keep.status == 303u16
+        assert stored_slug(other_id)? == "other-post"
+        let update_move = http.Call.execute(req_post_form("/posts/${other_id}", alice, form_body("Other Post Renamed", "renamed-slug", "", "Other body", "published")))?
+        assert update_move.status == 303u16
+        assert stored_slug(other_id)? == "renamed-slug"
+        assert (http.Call.execute(req_get_anon("/posts/other-post"))?).status == 404u16
+        assert (http.Call.execute(req_get_anon("/posts/renamed-slug"))?).status == 200u16
+    }
+}
+
+test "foreign posts are 404 on edit, update, and delete and stay out of manage" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        insert_user("u_bob", "Bob", "bob@example.com")?
+        let alice = sign_in("u_alice", 4u8)?
+        let bob = sign_in("u_bob", 5u8)?
+
+        let alice_pub = http.Call.execute(req_post_form("/posts", alice, form_body("Alice Public", "alice-public", "Public excerpt", "Alice public body", "published")))?
+        assert alice_pub.status == 303u16
+        let alice_draft = http.Call.execute(req_post_form("/posts", alice, form_body("Alice Draft", "alice-draft", "Draft excerpt", "Alice draft body", "draft")))?
+        assert alice_draft.status == 303u16
+        let bob_pub = http.Call.execute(req_post_form("/posts", bob, form_body("Bob Public", "bob-public", "Bob excerpt", "Bob public body", "published")))?
+        assert bob_pub.status == 303u16
+        let alice_pub_id = id_by_slug("alice-public")?
+        let alice_draft_id = id_by_slug("alice-draft")?
+        let bob_pub_id = id_by_slug("bob-public")?
+
+        // Public sees published posts from both authors, never drafts.
+        let guest_index = http.Call.execute(req_get_anon("/posts"))?
+        assert guest_index.status == 200u16
+        let guest_html = guest_index.text()?
+        assert guest_html.contains("Alice Public")
+        assert guest_html.contains("Bob Public")
+        assert !guest_html.contains("Alice Draft")
+        assert (http.Call.execute(req_get_anon("/posts/alice-public"))?).status == 200u16
+        assert (http.Call.execute(req_get_anon("/posts/bob-public"))?).status == 200u16
+        assert (http.Call.execute(req_get_anon("/posts/alice-draft"))?).status == 404u16
+        let unknown = http.Call.execute(req_get_anon("/posts/no-such-post"))?
+        assert unknown.status == 404u16
+        assert (unknown.text()?).contains("Post not found")
+
+        // Bob's manage page lists only Bob's posts.
+        let bob_manage = http.Call.execute(req_get("/posts/manage", bob))?
+        assert bob_manage.status == 200u16
+        let bob_manage_html = bob_manage.text()?
+        assert bob_manage_html.contains("Bob Public")
+        assert !bob_manage_html.contains("Alice Public")
+        assert !bob_manage_html.contains("Alice Draft")
+
+        // Bob cannot read, edit, update, publish, or delete Alice's posts: all 404 without leaks.
+        let bob_edit_pub = http.Call.execute(req_get("/posts/${alice_pub_id}/edit", bob))?
+        assert bob_edit_pub.status == 404u16
+        let bob_edit_pub_html = bob_edit_pub.text()?
+        assert !bob_edit_pub_html.contains("Alice Public")
+        assert !bob_edit_pub_html.contains("Alice public body")
+        let bob_edit_draft = http.Call.execute(req_get("/posts/${alice_draft_id}/edit", bob))?
+        assert bob_edit_draft.status == 404u16
+        assert !(bob_edit_draft.text()?).contains("Alice Draft")
+        let bob_update = http.Call.execute(req_post_form("/posts/${alice_pub_id}", bob, form_body("Hijacked", "hijacked", "", "Hijacked body", "draft")))?
+        assert bob_update.status == 404u16
+        let bob_publish = http.Call.execute(req_post_form("/posts/${alice_draft_id}", bob, form_body("Hijacked", "alice-draft", "", "Hijacked body", "published")))?
+        assert bob_publish.status == 404u16
+        let bob_delete = http.Call.execute(req_post_form("/posts/${alice_pub_id}/delete", bob, empty_form()))?
+        assert bob_delete.status == 404u16
+        let bob_delete_draft = http.Call.execute(req_post_form("/posts/${alice_draft_id}/delete", bob, empty_form()))?
+        assert bob_delete_draft.status == 404u16
+
+        // Alice's rows are untouched and the draft stays hidden.
+        assert stored_title(alice_pub_id)? == "Alice Public"
+        assert stored_body(alice_pub_id)? == "Alice public body"
+        assert stored_status(alice_pub_id)? == "published"
+        assert stored_title(alice_draft_id)? == "Alice Draft"
+        assert stored_status(alice_draft_id)? == "draft"
+        assert count_posts()? == 3i64
+        assert (http.Call.execute(req_get_anon("/posts/alice-draft"))?).status == 404u16
+
+        // Alice cannot edit or delete Bob's post either.
+        assert (http.Call.execute(req_get("/posts/${bob_pub_id}/edit", alice))?).status == 404u16
+        assert (http.Call.execute(req_post_form("/posts/${bob_pub_id}/delete", alice, empty_form()))?).status == 404u16
+        assert stored_title(bob_pub_id)? == "Bob Public"
+
+        // Signed-in mutation CSRF: no Origin / foreign Origin are rejected before any write.
+        let no_origin = http.Call.execute(req_post_no_origin("/posts/${bob_pub_id}/delete", bob, empty_form()))?
+        assert no_origin.status == 403u16
+        let foreign = http.Call.execute(req_post_foreign_origin("/posts/${bob_pub_id}/delete", bob, empty_form()))?
+        assert foreign.status == 403u16
+        assert stored_title(bob_pub_id)? == "Bob Public"
+    }
+}
+
+test "public index lists published posts newest first with pagination and empty states" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        let alice = sign_in("u_alice", 6u8)?
+        let base: i64 = 1_700_000_000_000i64
+        for i in 0..10u64 {
+            let n = i + 1u64
+            let title = if n < 10u64 { "Article 0${n}" } else { "Article ${n}" }
+            let slug = if n < 10u64 { "article-0${n}" } else { "article-${n}" }
+            let id = "post_${n}"
+            insert_published(id, "u_alice", title, slug, "Excerpt ${n}", "Body ${n}", base + n.to_i64() * 1_000i64)?
+        }
+        // A draft newer than every published row must not appear.
+        let draft = http.Call.execute(req_post_form("/posts", alice, form_body("Draft Secret", "draft-secret", "", "Draft body", "draft")))?
+        assert draft.status == 303u16
+
+        // Page 1: 9 newest published posts (Article 10 .. Article 02), no draft, pagination to page 2.
+        let page1 = http.Call.execute(req_get_anon("/posts"))?
+        assert page1.status == 200u16
+        let html1 = page1.text()?
+        assert html1.contains("Article 10")
+        assert html1.contains("Article 02")
+        assert !html1.contains("Article 01</")
+        assert !html1.contains("Draft Secret")
+        assert html1.contains("Page 1 of 2")
+        assert html1.contains("href=\"/posts?page=2\"")
+        assert !html1.contains("href=\"/posts?page=3\"")
+        let pos10 = html1.find(">Article 10<") ?? 0u64
+        let pos09 = html1.find(">Article 09<") ?? 0u64
+        let pos02 = html1.find(">Article 02<") ?? 0u64
+        assert pos10 > 0u64 && pos09 > pos10 && pos02 > pos09
+
+        // Page 2: only Article 01, canonical includes ?page=2.
+        let page2 = http.Call.execute(req_get_anon("/posts?page=2"))?
+        assert page2.status == 200u16
+        let html2 = page2.text()?
+        assert html2.contains("Article 01")
+        assert !html2.contains("Article 10")
+        assert !html2.contains("Article 02")
+        assert html2.contains("Page 2 of 2")
+        assert html2.contains("href=\"/posts?page=1\"")
+        assert html2.contains("<link rel=\"canonical\" href=\"/posts?page=2\">")
+
+        // Out-of-range and malformed page values never error: page 0/abc -> 1, 999 -> last page.
+        let zero = http.Call.execute(req_get_anon("/posts?page=0"))?
+        assert zero.status == 200u16
+        let zero_html = zero.text()?
+        assert zero_html.contains("Page 1 of 2")
+        assert zero_html.contains("Article 10")
+        let abc = http.Call.execute(req_get_anon("/posts?page=abc"))?
+        assert abc.status == 200u16
+        assert (abc.text()?).contains("Page 1 of 2")
+        let far = http.Call.execute(req_get_anon("/posts?page=999"))?
+        assert far.status == 200u16
+        let far_html = far.text()?
+        assert far_html.contains("Page 2 of 2")
+        assert far_html.contains("Article 01")
+
+        // A single published post renders without pagination controls.
+        let _ = sql"DELETE FROM posts WHERE slug <> 'article-10'".exec()?
+        let single = http.Call.execute(req_get_anon("/posts"))?
+        assert single.status == 200u16
+        let single_html = single.text()?
+        assert single_html.contains("Article 10")
+        assert !single_html.contains("page-status")
+        assert !single_html.contains("page-link")
+    }
+}
+
+test "validation enforces field limits, normalizes input, and re-renders escaped values" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        let alice = sign_in("u_alice", 7u8)?
+
+        // Required fields.
+        let empty = http.Call.execute(req_post_form("/posts", alice, form_body("   ", "", "", "   ", "draft")))?
+        assert empty.status == 422u16
+        let empty_html = empty.text()?
+        assert empty_html.contains("Title is required.")
+        assert empty_html.contains("Body is required.")
+        assert empty_html.contains("Check the highlighted fields and try again.")
+        assert count_posts()? == 0i64
+
+        // Title boundary: 141 rejected, 140 accepted.
+        let long_title = std.text.repeat("t", 141u64)
+        let title_bad = http.Call.execute(req_post_form("/posts", alice, form_body(long_title, "title-bad", "", "Body", "draft")))?
+        assert title_bad.status == 422u16
+        assert (title_bad.text()?).contains("Title must be 140 characters or fewer.")
+        let title_ok = http.Call.execute(req_post_form("/posts", alice, form_body(std.text.repeat("t", 140u64), "title-max", "", "Body", "draft")))?
+        assert title_ok.status == 303u16
+        let title_id = id_by_slug("title-max")?
+        assert std.text.char_count(stored_title(title_id)?) == 140u64
+
+        // Excerpt boundary: 241 rejected, 240 accepted; blank excerpt is allowed.
+        let excerpt_bad = http.Call.execute(req_post_form("/posts", alice, form_body("Excerpt bad", "excerpt-bad", std.text.repeat("e", 241u64), "Body", "draft")))?
+        assert excerpt_bad.status == 422u16
+        assert (excerpt_bad.text()?).contains("Excerpt must be 240 characters or fewer.")
+        let excerpt_ok = http.Call.execute(req_post_form("/posts", alice, form_body("Excerpt ok", "excerpt-ok", std.text.repeat("e", 240u64), "Body", "draft")))?
+        assert excerpt_ok.status == 303u16
+        let excerpt_id = id_by_slug("excerpt-ok")?
+        assert std.text.char_count(stored_excerpt(excerpt_id)?) == 240u64
+        let no_excerpt = http.Call.execute(req_post_form("/posts", alice, form_body("No excerpt", "no-excerpt", "", "Body", "draft")))?
+        assert no_excerpt.status == 303u16
+        assert stored_excerpt(id_by_slug("no-excerpt")?)? == ""
+
+        // Body boundary: 30001 rejected, 30000 accepted.
+        let body_bad = http.Call.execute(req_post_form("/posts", alice, form_body("Body bad", "body-bad", "", std.text.repeat("b", 30001u64), "draft")))?
+        assert body_bad.status == 422u16
+        assert (body_bad.text()?).contains("Body must be 30000 characters or fewer.")
+        let body_ok = http.Call.execute(req_post_form("/posts", alice, form_body("Body max", "body-max", "", std.text.repeat("b", 30000u64), "draft")))?
+        assert body_ok.status == 303u16
+        let body_id = id_by_slug("body-max")?
+        assert std.text.char_count(stored_body(body_id)?) == 30000u64
+
+        // Invalid status is rejected; CRLF newlines, outer whitespace, and title trimming normalize.
+        let count_before = count_posts()?
+        let bad_status = http.Call.execute(req_post_form("/posts", alice, form_body("Bad status", "bad-status", "", "Body", "archived")))?
+        assert bad_status.status == 422u16
+        assert (bad_status.text()?).contains("Choose Draft or Published.")
+        assert count_posts()? == count_before
+        let normalized = http.Call.execute(req_post_form("/posts", alice, form_body("  Trimmed title  ", "normalized", "  Trim me  ", "line one\r\nline two", "draft")))?
+        assert normalized.status == 303u16
+        let norm_id = id_by_slug("normalized")?
+        assert stored_title(norm_id)? == "Trimmed title"
+        assert stored_body(norm_id)? == "line one\nline two"
+        assert stored_excerpt(norm_id)? == "Trim me"
+
+        // Invalid re-render echoes raw input escaped, never as active markup.
+        let echo = http.Call.execute(req_post_form("/posts", alice, form_body("<b>Hi</b>", "echo", std.text.repeat("x", 241u64), "<script>x</script>", "draft")))?
+        assert echo.status == 422u16
+        let echo_html = echo.text()?
+        assert echo_html.contains("value=\"&lt;b&gt;Hi&lt;/b&gt;\"")
+        assert echo_html.contains("&lt;script&gt;x&lt;/script&gt;")
+        assert !echo_html.contains("<b>Hi</b>")
+    }
+}
+
+test "canonical URLs use APP_URL when configured" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config_with_app_url("https://blog.example.com/")),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_published("p_canon", "u_author", "Canon Post", "canon-post", "Canon excerpt.", "Canon body.", 1_700_000_000_000i64)?
+        let index = http.Call.execute(req_get_anon("/posts"))?
+        assert index.status == 200u16
+        let index_html = index.text()?
+        assert index_html.contains("<link rel=\"canonical\" href=\"https://blog.example.com/posts\">")
+        assert index_html.contains("<meta property=\"og:url\" content=\"https://blog.example.com/posts\">")
+        let detail = http.Call.execute(req_get_anon("/posts/canon-post"))?
+        assert detail.status == 200u16
+        let detail_html = detail.text()?
+        assert detail_html.contains("<link rel=\"canonical\" href=\"https://blog.example.com/posts/canon-post\">")
+        assert detail_html.contains("<meta property=\"og:url\" content=\"https://blog.example.com/posts/canon-post\">")
+    }
+}

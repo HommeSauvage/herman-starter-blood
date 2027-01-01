@@ -1,0 +1,171 @@
+/// Migration and seed tests for the posts module: schema shape, defaults, uniqueness, indexes,
+/// idempotent demo content, registry-order seeding, and DEMO_EMAIL/DEMO_PASSWORD overrides.
+namespace tests.modules.posts
+
+@derive(sql.Row)
+priv struct PostDefaults {
+    pub excerpt: str
+    pub status: str
+    pub published_at_ms: i64
+}
+
+test "migration 4001 creates the posts schema, defaults, unique slug, and indexes" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        assert app.modules.posts.ROUTE_BASE == 400u32
+        assert app.modules.posts.ROUTE_LIMIT == 100u32
+
+        let cols = sql"PRAGMA table_info(posts)".query_as<PostsColumn>()?
+        assert cols.len() == 10u64
+        assert cols[0u64].name == "id" && cols[0u64].pk == 1i64
+        assert cols[1u64].name == "user_id" && cols[1u64].notnull == 1i64
+        assert cols[2u64].name == "title" && cols[2u64].notnull == 1i64
+        assert cols[3u64].name == "slug" && cols[3u64].notnull == 1i64
+        assert cols[4u64].name == "excerpt" && cols[4u64].notnull == 1i64
+        assert cols[5u64].name == "body" && cols[5u64].notnull == 1i64
+        assert cols[6u64].name == "status" && cols[6u64].notnull == 1i64
+        assert cols[7u64].name == "published_at_ms" && cols[7u64].notnull == 1i64
+        assert cols[8u64].name == "created_at_ms" && cols[8u64].notnull == 1i64
+        assert cols[9u64].name == "updated_at_ms" && cols[9u64].notnull == 1i64
+
+        // Column defaults are applied when a minimal row is inserted.
+        let _ = sql"INSERT INTO posts (id, user_id, title, slug, body, created_at_ms, updated_at_ms) VALUES ('p_def', 'u1', 'Defaults', 'defaults', 'Body', 1, 2)".exec()?
+        let row = sql"SELECT excerpt, status, published_at_ms FROM posts WHERE id = 'p_def'".query_opt<PostDefaults>()?
+        let .Some(defaults) = row else { assert false; return }
+        assert defaults.excerpt == ""
+        assert defaults.status == "draft"
+        assert defaults.published_at_ms == 0i64
+
+        // slug is unique: a duplicate insert raises a database error.
+        let dup = sql"INSERT INTO posts (id, user_id, title, slug, body, created_at_ms, updated_at_ms) VALUES ('p_dup', 'u1', 'Duplicate', 'defaults', 'Body', 1, 2)".exec() catch { _ => -1i64 }
+        assert dup == -1i64
+        assert count_posts()? == 1i64
+
+        let indexes = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'posts' AND name IN ('idx_posts_slug', 'idx_posts_status', 'idx_posts_published_at_ms', 'idx_posts_user_id')".scalar<i64>()?
+        assert indexes == 4i64
+
+        // Migrations are idempotent: a second run keeps the data and applies nothing.
+        app.db.migrate()?
+        assert count_posts()? == 1i64
+    }
+}
+
+test "posts seed creates two published posts and one draft idempotently" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        assert count_posts()? == 0i64
+        let first = app.modules.posts.seed()
+        assert first == 3u64
+        let second = app.modules.posts.seed()
+        assert second == 0u64
+        assert count_posts()? == 3i64
+        assert count_public()? == 2i64
+        assert count_by_title("Welcome to the blog")? == 1i64
+        assert count_by_title("Formatting with Markdown")? == 1i64
+        assert count_by_title("Field notes: a draft")? == 1i64
+        let drafts = sql"SELECT COUNT(*) FROM posts WHERE status = 'draft'".scalar<i64>()?
+        assert drafts == 1i64
+
+        // Every seeded post belongs to the demo account, which is usable to sign in.
+        let demo = app.identity.find_user_by_email("demo@example.com")
+        let .Some(user) = demo else { assert false; return }
+        let owned = sql"SELECT COUNT(*) FROM posts WHERE user_id = ${user.id}".scalar<i64>()?
+        assert owned == 3i64
+        assert web.auth.verify_password("password123", user.password_hash)?
+
+        // Slugs are generated from titles.
+        assert !id_by_slug("welcome-to-the-blog")?.is_empty()
+        assert !id_by_slug("formatting-with-markdown")?.is_empty()
+        assert !id_by_slug("field-notes-a-draft")?.is_empty()
+
+        // Public index shows both published demos, never the draft.
+        let index = http.Call.execute(req_get_anon("/posts"))?
+        assert index.status == 200u16
+        let index_html = index.text()?
+        assert index_html.contains("Welcome to the blog")
+        assert index_html.contains("Formatting with Markdown")
+        assert !index_html.contains("Field notes: a draft")
+
+        // The seeded markdown post renders formatting and escapes its code sample.
+        let detail = http.Call.execute(req_get_anon("/posts/formatting-with-markdown"))?
+        assert detail.status == 200u16
+        let detail_html = detail.text()?
+        assert detail_html.contains("<h1>Formatting with Markdown</h1>")
+        assert detail_html.contains("<h2>Inline formatting</h2>")
+        assert detail_html.contains("<strong>bold</strong>")
+        assert detail_html.contains("<em>italic</em>")
+        assert detail_html.contains("<pre><code class=\"language-text\">&lt;p&gt;This HTML is shown as text, not rendered.&lt;/p&gt;</code></pre>")
+        assert detail_html.contains("<blockquote>")
+        assert detail_html.contains("<hr>")
+        assert detail_html.contains("href=\"https://example.com\"")
+
+        // The seeded draft is 404 publicly.
+        let draft = http.Call.execute(req_get_anon("/posts/field-notes-a-draft"))?
+        assert draft.status == 404u16
+    }
+}
+
+test "posts seed honors DEMO_EMAIL and DEMO_PASSWORD overrides" {
+    let patch = std.sys.EnvPatch.new().set("DEMO_EMAIL", "Writer@Example.com")?.set("DEMO_PASSWORD", "override-password-123")?
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+        std.sys.Env.Overlay(patch),
+    } {
+        app.db.migrate()?
+        assert app.modules.posts.seed() == 3u64
+        let override = app.identity.find_user_by_email("writer@example.com")
+        let .Some(user) = override else { assert false; return }
+        assert app.identity.find_user_by_email("demo@example.com") is .None
+        assert web.auth.verify_password("override-password-123", user.password_hash)?
+        assert count_posts()? == 3i64
+        let owned = sql"SELECT COUNT(*) FROM posts WHERE user_id = ${user.id}".scalar<i64>()?
+        assert owned == 3i64
+        assert app.modules.posts.seed() == 0u64
+    }
+}
+
+test "registry-order seeding creates posts after auth and stays idempotent" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.Unaudited,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        let first = app.db.seed()
+        assert first >= 3u64
+        assert count_posts()? == 3i64
+        assert count_public()? == 2i64
+        let second = app.db.seed()
+        assert second == 0u64
+        assert count_posts()? == 3i64
+        let users = sql"SELECT COUNT(*) FROM users".scalar<i64>()?
+        assert users == 1i64
+        assert app.identity.find_user_by_email("demo@example.com") is .Some(_)
+    }
+}

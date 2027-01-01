@@ -61,7 +61,7 @@ test "auth forgot password stores hashed tokens and renders dev links only for e
     }
 }
 
-test "auth production mode never renders or leaks reset tokens" {
+test "auth production mode disables reset honestly and never issues tokens" {
     provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.prod_config()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
@@ -71,26 +71,27 @@ test "auth production mode never renders or leaks reset tokens" {
         assert set.starts_with("__Host-bw_session=")
         assert set.contains("; Secure")
         assert set.contains("; HttpOnly")
+        let page = app.tests.auth_support.get("/forgot-password", "")?
+        assert page.status == 200u16
+        let html = app.tests.auth_support.body_text(page)
+        assert html.contains("Password reset is not configured")
+        assert !html.contains("action=\"/forgot-password\"")
+        assert !html.contains("reset_")
         let resp = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?
         assert resp.status == 200u16
-        let html = app.tests.auth_support.body_text(resp)
-        assert html.contains("If an account exists for that email")
-        assert !html.contains("reset-password")
-        assert !html.contains("reset_")
-        assert !html.contains("Development reset link")
+        let resp_html = app.tests.auth_support.body_text(resp)
+        assert resp_html.contains("Password reset is not configured")
+        assert !resp_html.contains("reset-password")
+        assert !resp_html.contains("reset_")
         let resets: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
-        assert resets == 1i64
-        let hash: str = sql"SELECT token_hash FROM auth_password_resets".scalar<str>()?
-        assert hash.len() == 64u64
-        assert !html.contains(hash)
+        assert resets == 0i64
         let unknown = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("ghost@example.com"), "")?
         assert unknown.status == 200u16
         let unknown_html = app.tests.auth_support.body_text(unknown)
-        assert unknown_html.contains("If an account exists for that email")
-        assert !unknown_html.contains("reset-password")
+        assert unknown_html.contains("Password reset is not configured")
         assert !unknown_html.contains("reset_")
         let resets_after: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
-        assert resets_after == 1i64
+        assert resets_after == 0i64
     }
 }
 
