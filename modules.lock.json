@@ -36,7 +36,7 @@
       },
       "source": {
         "repository": "git@github.com:HommeSauvage/blood-modules.git",
-        "commit": "831302a38302f70ea78f5edc8c210847967656fa",
+        "commit": "f3767b3a308a26bcd39c5c2676379614e0ceaed0",
         "dirty": false
       },
       "files": {
@@ -80,7 +80,7 @@
       },
       "source": {
         "repository": "git@github.com:HommeSauvage/blood-modules.git",
-        "commit": "831302a38302f70ea78f5edc8c210847967656fa",
+        "commit": "f3767b3a308a26bcd39c5c2676379614e0ceaed0",
         "dirty": false
       },
       "files": {
@@ -94,6 +94,55 @@
         "tests/modules/notes/notes_tests.blood": "sha256:2b11a92ac9c8c302cbee489bcae74093dc649afdad91863120b778eee42bf339",
         "tests/modules/notes/notes_validation_tests.blood": "sha256:b768a89843f046117b04627821513dd5b44bc1e6f2ffa98d17311ad28e0493ca",
         "tests/modules/notes/support.blood": "sha256:3655eb6b78670c116f1ee861278efe5261ebbc66b96fbbb69514984dd5bdbd59"
+      }
+    },
+    "posts": {
+      "id": "posts",
+      "name": "Posts & Blog",
+      "version": "0.1.0",
+      "routeBase": 400,
+      "routeLimit": 100,
+      "providesAuth": false,
+      "checksum": "sha256:bf31b316a19a8e1f1c4a1b8d3e54358e3de8a3e2efb59746fdb70ee88d5a07fa",
+      "manifestSha256": "sha256:9e7b86b12acf58e9db6de11fc03a7930c7ac4af6ecfb0743de298f674e2df169",
+      "requires": {
+        "toolchain": "0.0.30",
+        "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
+        "modules": {}
+      },
+      "compatibility": {
+        "starter": {
+          "name": "herman-blood-starter",
+          "testedCommit": ""
+        },
+        "toolchain": {
+          "required": "0.0.30",
+          "actual": "0.0.30"
+        },
+        "bloodWeb": {
+          "required": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
+          "actual": "aaac6b06d773f6c325d56d3e3efe28e17a64129e"
+        }
+      },
+      "source": {
+        "repository": "git@github.com:HommeSauvage/blood-modules.git",
+        "commit": "f3767b3a308a26bcd39c5c2676379614e0ceaed0",
+        "dirty": false
+      },
+      "files": {
+        "modules/posts/forms.blood": "sha256:b807585b432cee1dbb93bbf26493ab6cf452631c666c1f61904fdad695cf2881",
+        "modules/posts/inline.blood": "sha256:996e2cdaac45a8df80966bf6d669df67ebeef0694508578e668494cf8331c7c4",
+        "modules/posts/markdown.blood": "sha256:15966c2a60072c2af40d87eb2219831f25591b64b568f4feee0319e0a027272f",
+        "modules/posts/model.blood": "sha256:1a609a8565bacfaf6761546ffb3efe724323f62ee309d412c45133070782b87a",
+        "modules/posts/pages.blood": "sha256:7220e9d7c2bcf56603d28481ff9acfa997f0fdc5eb71f8f6dd57164911a54ac0",
+        "modules/posts/policy.blood": "sha256:82da96daa8aae60e01df144da3f864c5b1569f15268ebaf2eb7472c12b080ed9",
+        "modules/posts/repo.blood": "sha256:f7af824a765dcdcbab8e5de51e34360f73bbea7202c1d0397528de52a06c6b4b",
+        "modules/posts/routes.blood": "sha256:e7f6a660bc25cf50d526ec16169fa495761b0343acf80d87180015e8633f6fd6",
+        "modules/posts/seed.blood": "sha256:61f8ae2cd8b3922bffc0d93134804ae9da32c91419308a849f9995cee3025c95",
+        "tests/modules/posts/markdown_tests.blood": "sha256:c8a09cd8b2d7b755641b80872585bf9f3fc0a08a0483af3583aac72f51c81788",
+        "tests/modules/posts/posts_tests.blood": "sha256:1589f7dd822e7ad74e6e7b061ade7e5187674a655698e66490b43405ea0b6284",
+        "tests/modules/posts/seed_tests.blood": "sha256:7777721a2634510ad441a84309c93ba4dcf7bdd829192fd7fa7851ff6faa6464",
+        "tests/modules/posts/support.blood": "sha256:9ba67dbdf22070079546a322684f750c54ebdb5e00f094150c334a896ea9004d"
       }
     },
     "teams": {
@@ -126,7 +175,7 @@
       },
       "source": {
         "repository": "git@github.com:HommeSauvage/blood-modules.git",
-        "commit": "831302a38302f70ea78f5edc8c210847967656fa",
+        "commit": "f3767b3a308a26bcd39c5c2676379614e0ceaed0",
         "dirty": false
       },
       "files": {

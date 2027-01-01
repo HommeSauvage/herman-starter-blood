@@ -1,0 +1,370 @@
+/// Safe block markdown renderer for post bodies.
+///
+/// Supported blocks: ATX headings (h1-h6), paragraphs, unordered and ordered lists (nested
+/// via indentation), fenced code blocks (``` or ~~~), blockquotes, and horizontal rules.
+/// Inline support lives in inline.blood. Rendering uses `web.View` elements and `v.text`
+/// only, so raw HTML is escaped and unsafe URLs are dropped; `v.html` is never used.
+namespace app.modules.posts
+
+priv struct ListMarker {
+    pub ordered: bool
+    pub offset: u64
+}
+
+priv struct FenceInfo {
+    pub ch: u8
+    pub len: u64
+    pub info: str
+}
+
+priv struct ListItem {
+    pub lines: Vec<str>
+}
+
+priv fn is_blank(line: str) -> bool {
+    line.trim().is_empty()
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() && line.byte(i) == ' ' { i += 1u64 }
+    i
+}
+
+/// Returns 1..6 for an ATX heading (`# Text`), or 0 when the line is not a heading.
+priv fn heading_level(trimmed: str) -> u64 {
+    let count = 0u64
+    while count < trimmed.len() && count < 7u64 {
+        if trimmed.byte(count) != '#' { break }
+        count += 1u64
+    }
+    if count == 0u64 || count > 6u64 { return 0u64 }
+    if count < trimmed.len() && trimmed.byte(count) != ' ' { return 0u64 }
+    count
+}
+
+priv fn fence_start(trimmed: str) -> Option<FenceInfo> {
+    if trimmed.is_empty() { return .None }
+    let ch = trimmed.byte(0u64)
+    if ch != '`' && ch != '~' { return .None }
+    let len = marker_run(trimmed, 0u64, ch)
+    if len < 3u64 { return .None }
+    let info = trimmed[len..].trim().clone()
+    .Some(FenceInfo { ch: ch, len: len, info: info })
+}
+
+priv fn fence_close(trimmed: str, ch: u8, min_len: u64) -> bool {
+    if trimmed.is_empty() || trimmed.byte(0u64) != ch { return false }
+    let run = marker_run(trimmed, 0u64, ch)
+    if run < min_len { return false }
+    trimmed[run..].trim().is_empty()
+}
+
+/// Sanitizes a fence info string into a safe `language-*` class token (empty when unusable).
+priv fn fence_lang(info: str) -> str {
+    let words = info.trim().split_whitespace()
+    if words.len() == 0u64 { return "".clone() }
+    let token = words[0u64].clone()
+    let out = std.bytes.Bytes.new()
+    for k in 0..token.len() {
+        let b = token.byte(k)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '+'
+        if !ok { return "".clone() }
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// True for a thematic break: three or more `-`, `*`, or `_` (spaces allowed between).
+priv fn is_hr(trimmed: str) -> bool {
+    let count = 0u64
+    let mark = 0u8
+    let any = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' { continue }
+        if b != '-' && b != '*' && b != '_' { return false }
+        if !any {
+            mark = b
+            any = true
+        } else if b != mark {
+            return false
+        }
+        count += 1u64
+    }
+    any && count >= 3u64
+}
+
+/// Parses an unordered (`- `, `* `, `+ `) or ordered (`1. `) list marker at the start of a
+/// trimmed line. `offset` is the byte index where the item content begins.
+priv fn list_marker(trimmed: str) -> Option<ListMarker> {
+    let n = trimmed.len()
+    if n == 0u64 { return .None }
+    let b0 = trimmed.byte(0u64)
+    if b0 == '-' || b0 == '*' || b0 == '+' {
+        if n == 1u64 { return .Some(ListMarker { ordered: false, offset: 1u64 }) }
+        if trimmed.byte(1u64) == ' ' { return .Some(ListMarker { ordered: false, offset: 2u64 }) }
+        return .None
+    }
+    let digits = 0u64
+    while digits < n && trimmed.byte(digits) >= '0' && trimmed.byte(digits) <= '9' { digits += 1u64 }
+    if digits == 0u64 || digits > 9u64 { return .None }
+    if digits < n && trimmed.byte(digits) == '.' {
+        if digits + 1u64 == n { return .Some(ListMarker { ordered: true, offset: digits + 1u64 }) }
+        if trimmed.byte(digits + 1u64) == ' ' { return .Some(ListMarker { ordered: true, offset: digits + 2u64 }) }
+    }
+    .None
+}
+
+/// Removes one list-nesting level (two spaces) from an item continuation line.
+priv fn dedent_line(line: str) -> str {
+    let spaces = leading_spaces(line)
+    let cut = if spaces > 2u64 { 2u64 } else { spaces }
+    line[cut..].clone()
+}
+
+priv fn is_block_start(trimmed: str) -> bool {
+    heading_level(trimmed) > 0u64
+        || fence_start(trimmed) is .Some(_)
+        || is_hr(trimmed)
+        || trimmed.starts_with(">")
+        || list_marker(trimmed) is .Some(_)
+}
+
+/// Renders a markdown body into `v`.
+priv fn render_markdown(mut v: web.View<()>, body: str) {
+    let lines = body.lines()
+    render_lines(mut v, lines)
+}
+
+priv fn render_lines(mut v: web.View<()>, lines: Vec<str>) {
+    let n = lines.len()
+    let i = 0u64
+    while i < n {
+        let raw = lines[i].clone()
+        if is_blank(raw) {
+            i += 1u64
+            continue
+        }
+        let trimmed = raw.trim()
+        let level = heading_level(trimmed)
+        if level > 0u64 {
+            let content = trimmed[level..].trim().clone()
+            let tag = "h${level}"
+            v.el(tag) { v => render_inline(mut v, content.clone()) }
+            i += 1u64
+            continue
+        }
+        if fence_start(trimmed) is .Some(fence) {
+            let code_lines: Vec<str> = []
+            let language = fence_lang(fence.info.clone())
+            i += 1u64
+            while i < n {
+                let candidate = lines[i].trim()
+                if fence_close(candidate, fence.ch, fence.len) {
+                    i += 1u64
+                    break
+                }
+                code_lines.push(lines[i].clone())
+                i += 1u64
+            }
+            let code = std.text.join(code_lines, "\n")
+            v.el("pre") { v =>
+                v.el("code") { v =>
+                    if !language.is_empty() { v.attr("class", "language-${language}") }
+                    v.text(code.clone())
+                }
+            }
+            continue
+        }
+        if is_hr(trimmed) {
+            v.leaf("hr")
+            i += 1u64
+            continue
+        }
+        if trimmed.starts_with(">") {
+            let quote_lines: Vec<str> = []
+            while i < n {
+                let t = lines[i].trim_start()
+                if !t.starts_with(">") { break }
+                let rest = t[1u64..].clone()
+                let inner = if rest.starts_with(" ") { rest[1u64..].clone() } else { rest }
+                quote_lines.push(inner)
+                i += 1u64
+            }
+            let inner_body = std.text.join(quote_lines, "\n")
+            v.el("blockquote") { v => render_markdown(mut v, inner_body.clone()) }
+            continue
+        }
+        if list_marker(trimmed) is .Some(marker) {
+            i = render_list(mut v, lines, i, marker.ordered)
+            continue
+        }
+        let para_lines: Vec<str> = []
+        while i < n {
+            let raw_line = lines[i].clone()
+            if is_blank(raw_line) { break }
+            let t = raw_line.trim()
+            if !para_lines.is_empty() && is_block_start(t) { break }
+            para_lines.push(t.clone())
+            i += 1u64
+        }
+        if !para_lines.is_empty() {
+            let text = std.text.join(para_lines, " ")
+            v.el("p") { v => render_inline(mut v, text.clone()) }
+        }
+    }
+}
+
+/// Renders a list starting at `start` and returns the index of the first line after it.
+priv fn render_list(mut v: web.View<()>, lines: Vec<str>, start: u64, ordered: bool) -> u64 {
+    let n = lines.len()
+    let items: Vec<ListItem> = []
+    let idx = start
+    while idx < n {
+        let line_trim = lines[idx].trim()
+        let .Some(marker) = list_marker(line_trim) else { break }
+        if marker.ordered != ordered { break }
+        let first = line_trim[marker.offset..].trim().clone()
+        let item_lines: Vec<str> = [first]
+        idx += 1u64
+        while idx < n {
+            let next_raw = lines[idx].clone()
+            if is_blank(next_raw) { break }
+            let indent = leading_spaces(next_raw)
+            let next_trim = next_raw.trim()
+            if list_marker(next_trim) is .Some(_) && indent < 2u64 { break }
+            if indent < 2u64 && is_block_start(next_trim) { break }
+            if indent >= 2u64 {
+                item_lines.push(dedent_line(next_raw.clone()))
+            } else {
+                item_lines.push(next_trim.clone())
+            }
+            idx += 1u64
+        }
+        items.push(ListItem { lines: item_lines })
+        if idx >= n { break }
+        if is_blank(lines[idx]) {
+            let look = idx
+            while look < n && is_blank(lines[look]) { look += 1u64 }
+            if look < n {
+                let t = lines[look].trim()
+                match list_marker(t) {
+                    .Some(next_marker) if next_marker.ordered == ordered && leading_spaces(lines[look]) < 2u64 => {
+                        idx = look
+                        continue
+                    },
+                    _ => break,
+                }
+            }
+            break
+        }
+        let t = lines[idx].trim()
+        match list_marker(t) {
+            .Some(next_marker) if next_marker.ordered == ordered && leading_spaces(lines[idx]) < 2u64 => {},
+            _ => break,
+        }
+    }
+    if ordered {
+        v.el("ol") { v =>
+            for k in 0..items.len() {
+                let item_lines = items[k].lines.clone()
+                v.el("li") { v => render_list_item(mut v, item_lines.clone()) }
+            }
+        }
+    } else {
+        v.el("ul") { v =>
+            for k in 0..items.len() {
+                let item_lines = items[k].lines.clone()
+                v.el("li") { v => render_list_item(mut v, item_lines.clone()) }
+            }
+        }
+    }
+    idx
+}
+
+priv fn render_list_item(mut v: web.View<()>, lines: Vec<str>) {
+    if lines.len() == 0u64 { return }
+    if lines.len() == 1u64 {
+        render_inline(mut v, lines[0u64].clone())
+        return
+    }
+    let nested = false
+    for k in 1..lines.len() {
+        let t = lines[k].trim()
+        if !t.is_empty() && is_block_start(t) { nested = true }
+    }
+    if nested {
+        render_lines(mut v, lines)
+        return
+    }
+    for k in 0..lines.len() {
+        if k > 0u64 { v.text(" ".clone()) }
+        render_inline(mut v, lines[k].clone())
+    }
+}
+
+priv fn strip_block_prefix(line: str) -> str {
+    let s = line.trim().clone()
+    let level = heading_level(s)
+    if level > 0u64 { s = s[level..].trim().clone() }
+    while s.starts_with(">") { s = s[1u64..].trim_start().clone() }
+    match list_marker(s) {
+        .Some(marker) => s = s[marker.offset..].trim().clone(),
+        .None => {},
+    }
+    s
+}
+
+/// Converts a markdown body into plain text for meta descriptions and card fallbacks.
+priv fn plain_text(body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_code = false
+    let lines = body.lines()
+    for k in 0..lines.len() {
+        let t = lines[k].trim()
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_code = !in_code
+            continue
+        }
+        if in_code { continue }
+        if t.is_empty() || is_hr(t) { continue }
+        let content = strip_block_prefix(t)
+        let plain = plain_inline(content)
+        let trimmed = plain.trim()
+        if trimmed.is_empty() { continue }
+        if out.len() > 0u64 { out.push_byte(' ') }
+        out.push_str(trimmed)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn truncate_summary(text: str, limit: u64) -> str {
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() { return "" }
+    if std.text.char_count(trimmed) <= limit { return trimmed }
+    let cut = std.text.floor_char_boundary(trimmed, limit)
+    let base = trimmed[0u64..cut].trim_end().clone()
+    "${base}…"
+}
+
+/// Plain-text summary capped at `limit` characters; empty when the body has no text.
+priv fn plain_summary(body: str, limit: u64) -> str {
+    truncate_summary(plain_text(body), limit)
+}
+
+/// Excerpt when present, otherwise a plain-text summary of the body for cards.
+priv fn card_summary(excerpt: str, body: str) -> str {
+    let ex = excerpt.trim()
+    if !ex.is_empty() { return ex.clone() }
+    plain_summary(body, 160u64)
+}
+
+/// Meta description for a post: excerpt, else a plain-text summary, else a fallback sentence.
+priv fn meta_description(excerpt: str, body: str, title: str, app_name: str) -> str {
+    let ex = excerpt.trim()
+    if !ex.is_empty() { return ex.clone() }
+    let summary = plain_summary(body, 160u64)
+    if summary.is_empty() { return "Read ${title} on ${app_name}." }
+    summary
+}

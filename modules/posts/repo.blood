@@ -1,0 +1,86 @@
+/// SQL repository for posts. Public reads filter to published rows; every single-post write
+/// is scoped by `user_id` in SQL, and `find_by_id` is deliberately unscoped so
+/// `policy.find_owned` is the one ownership decision.
+namespace app.modules.posts
+
+/// Lists published posts newest first. `rowid` breaks same-millisecond ties by insertion order.
+priv fn list_published(limit: i64, offset: i64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, user_id, title, slug, excerpt, body, status, published_at_ms, created_at_ms, updated_at_ms FROM posts WHERE status = 'published' AND published_at_ms > 0 ORDER BY published_at_ms DESC, rowid DESC LIMIT ${limit} OFFSET ${offset}".query_as<Post>()?
+}
+
+/// Counts rows visible on the public index (published with a publish time).
+priv fn count_published() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM posts WHERE status = 'published' AND published_at_ms > 0".scalar<i64>()?
+}
+
+/// Finds a public post by slug; drafts and unpublished rows are invisible here.
+priv fn find_published_by_slug(slug: str) -> Option<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, user_id, title, slug, excerpt, body, status, published_at_ms, created_at_ms, updated_at_ms FROM posts WHERE slug = ${slug} AND status = 'published' AND published_at_ms > 0".query_opt<Post>()?
+}
+
+/// Finds a post by id alone (no owner filter). Callers must go through `policy.find_owned`.
+priv fn find_by_id(id: str) -> Option<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, user_id, title, slug, excerpt, body, status, published_at_ms, created_at_ms, updated_at_ms FROM posts WHERE id = ${id}".query_opt<Post>()?
+}
+
+/// Lists one author's drafts and published posts, most recently updated first.
+priv fn list_for_author(user_id: str) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, user_id, title, slug, excerpt, body, status, published_at_ms, created_at_ms, updated_at_ms FROM posts WHERE user_id = ${user_id} ORDER BY updated_at_ms DESC, rowid DESC".query_as<Post>()?
+}
+
+/// True when any post already uses `slug`.
+priv fn slug_exists(slug: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT 1 FROM posts WHERE slug = ${slug} LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+/// True when a post other than `id` already uses `slug`.
+priv fn slug_exists_except(slug: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT 1 FROM posts WHERE slug = ${slug} AND id <> ${id} LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+/// True when `user_id` already has a post titled `title` (used by idempotent seeding).
+priv fn exists_for_user_title(user_id: str, title: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT 1 FROM posts WHERE user_id = ${user_id} AND title = ${title} LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+/// Inserts a post authored by `user_id` and returns the stored row.
+priv fn insert_post(user_id: str, id: str, post: ValidatedPost, now_ms: i64) -> Post needs { sql.Db } fails { sql.Error } {
+    let title = post.title.clone()
+    let slug = post.slug.clone()
+    let excerpt = post.excerpt.clone()
+    let body = post.body.clone()
+    let status = post.status.clone()
+    let published = post.published_at_ms
+    let _ = sql"INSERT INTO posts (id, user_id, title, slug, excerpt, body, status, published_at_ms, created_at_ms, updated_at_ms) VALUES (${id}, ${user_id}, ${title}, ${slug}, ${excerpt}, ${body}, ${status}, ${published}, ${now_ms}, ${now_ms})".exec()?
+    Post {
+        id: id.clone(),
+        user_id: user_id.clone(),
+        title: post.title.clone(),
+        slug: post.slug.clone(),
+        excerpt: post.excerpt.clone(),
+        body: post.body.clone(),
+        status: post.status.clone(),
+        published_at_ms: post.published_at_ms,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    }
+}
+
+/// Updates title/slug/excerpt/body/status/publish time of a post owned by `user_id`;
+/// returns true when a row matched.
+priv fn update_owned(user_id: str, id: str, post: ValidatedPost, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let title = post.title.clone()
+    let slug = post.slug.clone()
+    let excerpt = post.excerpt.clone()
+    let body = post.body.clone()
+    let status = post.status.clone()
+    let published = post.published_at_ms
+    let changed = sql"UPDATE posts SET title = ${title}, slug = ${slug}, excerpt = ${excerpt}, body = ${body}, status = ${status}, published_at_ms = ${published}, updated_at_ms = ${now_ms} WHERE id = ${id} AND user_id = ${user_id}".exec()?
+    changed > 0i64
+}
+
+/// Deletes a post owned by `user_id`; returns true when a row was removed.
+priv fn delete_owned(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = sql"DELETE FROM posts WHERE id = ${id} AND user_id = ${user_id}".exec()?
+    changed > 0i64
+}

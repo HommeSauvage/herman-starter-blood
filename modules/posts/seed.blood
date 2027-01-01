@@ -1,0 +1,111 @@
+/// Idempotent demo content for the posts module: two published posts and one draft for the
+/// demo account (DEMO_EMAIL / DEMO_PASSWORD override demo@example.com / password123).
+namespace app.modules.posts
+
+priv const DEMO_EMAIL_FALLBACK: str = "demo@example.com"
+priv const DEMO_PASSWORD_FALLBACK: str = "password123"
+
+priv const DEMO_TITLE_ONE: str = "Welcome to the blog"
+priv const DEMO_EXCERPT_ONE: str = "A short tour of how posts work: drafts, publishing, markdown, and author controls."
+priv const DEMO_BODY_ONE: str = "# Welcome to the blog\n\nThis is a sample published post. It shows how **posts** work in this starter: signed-in authors can write drafts, publish them, and edit or unpublish them later.\n\n## What you can do\n\n- Read published posts on the public blog.\n- Sign in to write a draft and publish it from Manage posts.\n- Edit a post to change its title, slug, excerpt, body, or status.\n\n> Drafts stay private to their author until they are published.\n\nOpen [the blog index](/posts) to see every published post."
+
+priv const DEMO_TITLE_TWO: str = "Formatting with Markdown"
+priv const DEMO_EXCERPT_TWO: str = "Headings, lists, code, links, quotes, and emphasis render safely without raw HTML."
+priv const DEMO_BODY_TWO: str = "# Formatting with Markdown\n\nPost bodies use a small, safe Markdown subset. Raw HTML is escaped and unsafe links are dropped.\n\n## Inline formatting\n\nWrite **bold**, *italic*, `inline code`, and [links](https://example.com). Autolinks such as <https://example.com> work too.\n\n## Lists and code\n\n1. Headings start with a hash.\n2. Lists use a dash or a number.\n3. Code fences use triple backticks.\n\n```text\n<p>This HTML is shown as text, not rendered.</p>\n```\n\n> Quotes group lines that start with a greater-than sign.\n\n---\n\nThat is most of the syntax you need."
+
+priv const DEMO_TITLE_DRAFT: str = "Field notes: a draft"
+priv const DEMO_EXCERPT_DRAFT: str = "An unpublished draft only its author can see."
+priv const DEMO_BODY_DRAFT: str = "# Field notes\n\nThis draft is visible only on **Manage posts** for its author. Publish it when it is ready."
+
+/// Why demo seeding stopped early. `seed()` logs the reason and returns 0 instead of failing.
+@derive(Copy)
+priv enum SeedFailure {
+    Db
+    Auth
+}
+
+/// Idempotent seed: creates two published demo posts and one draft for the demo user and
+/// returns how many posts this call created (0 when already seeded). All failures are caught
+/// and reported on stderr.
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    let outcome: Result<u64, SeedFailure> = try { seed_demo_posts()? }
+    match outcome {
+        .Ok(created) => created,
+        .Err(failure) => {
+            let reason = match failure {
+                .Db => "database error",
+                .Auth => "random or password hashing unavailable",
+            }
+            std.sys.Stdio.eprintln("posts: seed skipped (${reason})")
+            0u64
+        },
+    }
+}
+
+priv fn seed_demo_posts() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Env } fails { SeedFailure } {
+    let email = app.identity.normalize_email(demo_email())
+    let password = demo_password()
+    let user_id = ensure_demo_user(email, password)?
+    let now_ms = app.identity.now_ms()
+    let created: u64 = 0u64
+    let older = now_ms - 7_200_000i64
+    let newer = now_ms - 3_600_000i64
+    if seed_one(user_id, DEMO_TITLE_ONE, DEMO_EXCERPT_ONE, DEMO_BODY_ONE, STATUS_PUBLISHED, older, now_ms)? { created += 1u64 }
+    if seed_one(user_id, DEMO_TITLE_TWO, DEMO_EXCERPT_TWO, DEMO_BODY_TWO, STATUS_PUBLISHED, newer, now_ms)? { created += 1u64 }
+    if seed_one(user_id, DEMO_TITLE_DRAFT, DEMO_EXCERPT_DRAFT, DEMO_BODY_DRAFT, STATUS_DRAFT, 0i64, now_ms)? { created += 1u64 }
+    created
+}
+
+/// Returns the demo user's id. Existing accounts are never modified; when posts is installed
+/// without an auth module this creates the core `users` row with the demo password hash.
+priv fn ensure_demo_user(email: str, password: str) -> str needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random } fails { SeedFailure } {
+    match app.identity.find_user_by_email(email) {
+        .Some(user) => return user.id.clone(),
+        .None => {},
+    }
+    let id = app.identity.new_id() catch { _ => fail .Auth }
+    let salt = app.identity.random_bytes(16u64) catch { _ => fail .Auth }
+    let hash = web.auth.hash_password(password, salt) catch { _ => fail .Auth }
+    let now_ms = app.identity.now_ms()
+    let name = "Demo User"
+    let verified = now_ms
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${verified}, ${now_ms})".exec() catch { _ => fail .Db }
+    id
+}
+
+/// Inserts one demo post unless the demo user already has a post with the same title.
+priv fn seed_one(user_id: str, title: str, excerpt: str, body: str, status: str, published_at_ms: i64, now_ms: i64) -> bool needs { sql.Db, std.sys.Random } fails { SeedFailure } {
+    let exists = exists_for_user_title(user_id, title) catch { _ => fail .Db }
+    if exists { return false }
+    let slug = unique_generated_slug(title) catch { _ => fail .Db }
+    let id = app.identity.new_id() catch { _ => fail .Auth }
+    let post = ValidatedPost {
+        title: title.clone(),
+        slug: slug.clone(),
+        excerpt: excerpt.clone(),
+        body: body.clone(),
+        status: status.clone(),
+        published_at_ms: published_at_ms,
+    }
+    let _ = insert_post(user_id, id, post, now_ms) catch { _ => fail .Db }
+    true
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) if !value.trim().is_empty() => value.trim(),
+        _ => fallback.clone(),
+    }
+}
+
+/// Demo account email: `DEMO_EMAIL` override, normalized; default `demo@example.com`.
+priv fn demo_email() -> str needs { std.sys.Env } {
+    let raw = env_or("DEMO_EMAIL", DEMO_EMAIL_FALLBACK)
+    app.identity.normalize_email(raw)
+}
+
+/// Demo account password used only when this module creates the demo user: `DEMO_PASSWORD`
+/// override; default `password123`.
+priv fn demo_password() -> str needs { std.sys.Env } {
+    env_or("DEMO_PASSWORD", DEMO_PASSWORD_FALLBACK)
+}

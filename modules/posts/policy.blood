@@ -1,0 +1,23 @@
+/// Ownership and visibility policy for posts.
+/// Every edit/update/delete resolves the post through `find_owned`, so a post authored by
+/// another user is indistinguishable from a missing post: callers answer 404 and never render
+/// or mutate the row. Public reads go through the published-only queries in `repo.blood`.
+namespace app.modules.posts
+
+/// True when `user` is the author of `post`.
+priv fn can_access(user: app.identity.User, post: Post) -> bool {
+    post.user_id == user.id
+}
+
+/// Finds `post_id` only when `user` owns it; `None` for missing and foreign posts alike.
+priv fn find_owned(user: app.identity.User, post_id: str) -> Option<Post> needs { sql.Db } fails { sql.Error } {
+    let found = find_by_id(post_id)?
+    let .Some(post) = found else { return .None }
+    if !can_access(user, post) { return .None }
+    .Some(post)
+}
+
+/// True when a stored row is visible to the public: explicitly published with a publish time.
+priv fn is_public(post: Post) -> bool {
+    post.status == STATUS_PUBLISHED && post.published_at_ms > 0i64
+}

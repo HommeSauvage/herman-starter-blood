@@ -1,0 +1,278 @@
+/// Posts module entry points and request handlers.
+///
+/// Module layout (all in namespace app.modules.posts):
+///   model.blood   row, drafts, validated values, limits
+///   forms.blood   form/query parsing, validation, slug helpers, status resolution
+///   repo.blood    SQL queries (public filters + author-scoped writes)
+///   policy.blood  ownership checks (foreign posts are indistinguishable from missing ones)
+///   inline.blood  safe inline markdown (code spans, links, emphasis, URL allowlist)
+///   markdown.blood block markdown renderer, summaries, meta descriptions
+///   pages.blood   public blog (custom SEO head) and author manage/form pages
+///   seed.blood    idempotent demo posts
+///   routes.blood  exports, route table, dispatch, and request handlers (this file)
+namespace app.modules.posts
+
+pub const ROUTE_BASE: u32 = 400u32
+pub const ROUTE_LIMIT: u32 = 100u32
+
+/// Route ids live inside 400..499 (module.json routeBase 400, routeLimit 100).
+priv const LIST: u32 = 401u32
+priv const NEW: u32 = 402u32
+priv const CREATE: u32 = 403u32
+priv const SHOW: u32 = 404u32
+priv const EDIT: u32 = 405u32
+priv const UPDATE: u32 = 406u32
+priv const DELETE: u32 = 407u32
+priv const MANAGE: u32 = 408u32
+
+/// Signed-in authors get a "Posts" nav item that lands on the manage page; guests get none
+/// because the public blog is reachable at /posts.
+pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
+    if signed_in {
+        [app.ui.NavItem { title: "Posts", path: "/posts/manage", icon: "✎" }]
+    } else {
+        []
+    }
+}
+
+/// Registers the posts route table. Static /posts/new and /posts/manage beat /posts/{slug}.
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/posts", LIST)?
+    b.add(.Get, "/posts/new", NEW)?
+    b.add(.Get, "/posts/manage", MANAGE)?
+    b.add(.Post, "/posts", CREATE)?
+    b.add(.Get, "/posts/{id}", SHOW)?
+    b.add(.Get, "/posts/{id}/edit", EDIT)?
+    b.add(.Post, "/posts/{id}", UPDATE)?
+    b.add(.Post, "/posts/{id}/delete", DELETE)?
+}
+
+/// Migration 4001: posts table plus indexes on slug, status, published_at_ms, and user_id.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 4001i64,
+            name: "create_posts",
+            up: "CREATE TABLE posts (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, excerpt TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft', published_at_ms BIGINT NOT NULL DEFAULT 0, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL); CREATE INDEX idx_posts_slug ON posts (slug); CREATE INDEX idx_posts_status ON posts (status); CREATE INDEX idx_posts_published_at_ms ON posts (published_at_ms); CREATE INDEX idx_posts_user_id ON posts (user_id)",
+        },
+    ]
+}
+
+/// Dispatches only route ids owned by this module; unknown ids in 400..499 return 404.
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    match req.route_id() {
+        LIST => handle_list(req),
+        NEW => handle_new(req),
+        CREATE => handle_create(req),
+        SHOW => handle_show(req),
+        EDIT => handle_edit(req),
+        UPDATE => handle_update(req),
+        DELETE => handle_delete(req),
+        MANAGE => handle_manage(req),
+        _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
+    }
+}
+
+/// GET /posts: public index of published posts, newest first, paginated 9 per page.
+priv fn handle_list(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = app.identity.current_user(req)
+    let counted: Result<i64, sql.Error> = try { count_published()? }
+    let count = match counted {
+        .Ok(n) => n,
+        .Err(e) => return server_error("count posts", e),
+    }
+    let total_count = if count < 0i64 { 0u64 } else { count.to_u64() }
+    let total_pages = if total_count == 0u64 { 1u64 } else { (total_count + POSTS_PER_PAGE - 1u64) / POSTS_PER_PAGE }
+    let requested = read_query(req, "page")
+    let parsed = std.num.parse_u64(requested.trim()) ?? 1u64
+    let page = if parsed == 0u64 { 1u64 } else if parsed > total_pages { total_pages } else { parsed }
+    let offset = (page - 1u64) * POSTS_PER_PAGE
+    let listed: Result<Vec<Post>, sql.Error> = try { list_published(POSTS_PER_PAGE.to_i64(), offset.to_i64())? }
+    let posts = match listed {
+        .Ok(posts) => posts,
+        .Err(e) => return server_error("list posts", e),
+    }
+    page_public_index(user, posts, page, total_pages)
+}
+
+/// GET /posts/{slug}: only published posts; drafts and unknown slugs are 404.
+priv fn handle_show(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = app.identity.current_user(req)
+    let slug = req.param(0u64) ?? ""
+    let found: Result<Option<Post>, sql.Error> = try { find_published_by_slug(slug)? }
+    let post = match found {
+        .Ok(post) => post,
+        .Err(e) => return server_error("load post", e),
+    }
+    let .Some(post) = post else { return not_found() }
+    let author_name = match app.identity.find_user_by_id(post.user_id.clone()) {
+        .Some(author) => if author.name.trim().is_empty() { "Unknown author".clone() } else { author.name.clone() },
+        .None => "Unknown author".clone(),
+    }
+    page_public_detail(user, post, author_name)
+}
+
+/// GET /posts/manage: the signed-in author's own drafts and published posts.
+priv fn handle_manage(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let listed: Result<Vec<Post>, sql.Error> = try { list_for_author(user.id.clone())? }
+    let posts = match listed {
+        .Ok(posts) => posts,
+        .Err(e) => return server_error("list author posts", e),
+    }
+    page_manage(move user, posts, read_query(req, "notice"))
+}
+
+/// GET /posts/new: create form (signed-in authors only).
+priv fn handle_new(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    page_new(move user, empty_draft(), empty_errors())
+}
+
+/// POST /posts: validate, resolve a unique slug, insert, then 303 to the manage page.
+priv fn handle_create(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let draft = read_draft(req)
+    let checked = validate_fields(draft)
+    let fields = match checked {
+        .Ok(fields) => fields,
+        .Err(errors) => return with_status(page_new(move user, draft, errors), 422u16),
+    }
+    let now_ms = app.identity.now_ms()
+    let (status, published_at_ms) = resolve_status(fields.status.clone(), "".clone(), 0i64, now_ms)
+    let slug = if fields.slug.is_empty() {
+        let generated: Result<str, sql.Error> = try { unique_generated_slug(fields.title.clone())? }
+        match generated {
+            .Ok(slug) => slug,
+            .Err(e) => return server_error("generate slug", e),
+        }
+    } else {
+        let taken: Result<bool, sql.Error> = try { slug_exists(fields.slug.clone())? }
+        match taken {
+            .Ok(true) => {
+                let errors = empty_errors()
+                errors.slug = "That slug is already taken. Choose another.".clone()
+                return with_status(page_new(move user, draft, errors), 422u16)
+            },
+            .Ok(false) => fields.slug.clone(),
+            .Err(e) => return server_error("check slug", e),
+        }
+    }
+    let post_id = app.identity.new_id() catch { e => {
+        std.sys.Stdio.eprintln("posts: create id failed: ${e}")
+        return app.ui.error_page(500u16, "Something went wrong", "Please try again.")
+    } }
+    let prepared = validated_post(fields, slug, status, published_at_ms)
+    let saved: Result<Post, sql.Error> = try { insert_post(user.id.clone(), post_id, prepared, now_ms)? }
+    match saved {
+        .Ok(_) => web.http.see_other("/posts/manage?notice=created"),
+        .Err(e) => server_error("create post", e),
+    }
+}
+
+/// GET /posts/{id}/edit: ownership enforced before the form is rendered.
+priv fn handle_edit(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let post_id = req.param(0u64) ?? ""
+    let found: Result<Option<Post>, sql.Error> = try { find_owned(user, post_id)? }
+    let owned = match found {
+        .Ok(owned) => owned,
+        .Err(e) => return server_error("edit load", e),
+    }
+    let .Some(post) = owned else { return not_found() }
+    let draft = draft_from_post(post)
+    page_edit(move user, post, draft, empty_errors())
+}
+
+/// POST /posts/{id}: ownership first, then validation and slug resolution; invalid input
+/// re-renders the edit form with 422.
+priv fn handle_update(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let post_id = req.param(0u64) ?? ""
+    let found: Result<Option<Post>, sql.Error> = try { find_owned(user, post_id.clone())? }
+    let owned = match found {
+        .Ok(owned) => owned,
+        .Err(e) => return server_error("update load", e),
+    }
+    let .Some(post) = owned else { return not_found() }
+    let draft = read_draft(req)
+    let checked = validate_fields(draft)
+    let fields = match checked {
+        .Ok(fields) => fields,
+        .Err(errors) => return with_status(page_edit(move user, post, draft, errors), 422u16),
+    }
+    let now_ms = app.identity.now_ms()
+    let (status, published_at_ms) = resolve_status(fields.status.clone(), post.status.clone(), post.published_at_ms, now_ms)
+    let slug = if fields.slug.is_empty() || fields.slug == post.slug {
+        post.slug.clone()
+    } else {
+        let taken: Result<bool, sql.Error> = try { slug_exists_except(fields.slug.clone(), post.id.clone())? }
+        match taken {
+            .Ok(true) => {
+                let errors = empty_errors()
+                errors.slug = "That slug is already taken. Choose another.".clone()
+                return with_status(page_edit(move user, post, draft, errors), 422u16)
+            },
+            .Ok(false) => fields.slug.clone(),
+            .Err(e) => return server_error("check slug", e),
+        }
+    }
+    let prepared = validated_post(fields, slug, status, published_at_ms)
+    let updated: Result<bool, sql.Error> = try { update_owned(user.id.clone(), post_id.clone(), prepared, now_ms)? }
+    match updated {
+        .Ok(true) => web.http.see_other("/posts/manage?notice=updated"),
+        .Ok(false) => not_found(),
+        .Err(e) => server_error("update post", e),
+    }
+}
+
+/// POST /posts/{id}/delete: ownership enforced, then 303 back to the manage page.
+priv fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let post_id = req.param(0u64) ?? ""
+    let found: Result<Option<Post>, sql.Error> = try { find_owned(user, post_id.clone())? }
+    let owned = match found {
+        .Ok(owned) => owned,
+        .Err(e) => return server_error("delete load", e),
+    }
+    let .Some(_) = owned else { return not_found() }
+    let deleted: Result<bool, sql.Error> = try { delete_owned(user.id.clone(), post_id)? }
+    match deleted {
+        .Ok(true) => web.http.see_other("/posts/manage?notice=deleted"),
+        .Ok(false) => not_found(),
+        .Err(e) => server_error("delete post", e),
+    }
+}
+
+/// Replaces a rendered page's status without re-rendering (used for 422 validation errors).
+priv fn with_status(move response: http.Response, status: u16) -> http.Response {
+    response.status = status
+    response
+}
+
+priv fn not_found() -> http.Response {
+    app.ui.error_page(404u16, "Post not found", "The post does not exist.")
+}
+
+priv fn server_error(context: str, e: sql.Error) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("posts: ${context} failed: ${e}")
+    app.ui.error_page(500u16, "Something went wrong", "Please try again.")
+}

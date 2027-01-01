@@ -1,0 +1,111 @@
+/// Posts domain model: persisted row, submitted form draft, validated values, and field errors.
+namespace app.modules.posts
+
+/// Status values stored in `posts.status`.
+priv const STATUS_DRAFT: str = "draft"
+priv const STATUS_PUBLISHED: str = "published"
+
+/// Posts per public index page (Laravel reference uses nine).
+priv const POSTS_PER_PAGE: u64 = 9u64
+
+/// Field limits enforced on every create and update. Lengths count Unicode scalar values.
+priv const TITLE_MAX: u64 = 140u64
+priv const BODY_MAX: u64 = 30_000u64
+priv const EXCERPT_MAX: u64 = 240u64
+
+/// Slugs that would shadow static routes (GET /posts/new and GET /posts/manage).
+priv const RESERVED_NEW: str = "new"
+priv const RESERVED_MANAGE: str = "manage"
+
+/// A persisted post. `user_id` is the author's core `users.id`.
+@derive(sql.Row)
+priv struct Post {
+    pub id: str
+    pub user_id: str
+    pub title: str
+    pub slug: str
+    pub excerpt: str
+    pub body: str
+    pub status: str
+    pub published_at_ms: i64
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// Raw post form values before validation.
+priv struct PostDraft {
+    pub title: str
+    pub slug: str
+    pub excerpt: str
+    pub body: str
+    pub status: str
+}
+
+/// Trimmed, newline-normalized form values with per-field formats validated. `slug` may be
+/// empty (auto-generate on create, keep existing on update); `status` may be empty (draft on
+/// create, keep existing on update).
+priv struct ValidatedFields {
+    pub title: str
+    pub slug: str
+    pub excerpt: str
+    pub body: str
+    pub status: str
+}
+
+/// Values ready to persist: resolved unique slug, status, and publish timestamp.
+priv struct ValidatedPost {
+    pub title: str
+    pub slug: str
+    pub excerpt: str
+    pub body: str
+    pub status: str
+    pub published_at_ms: i64
+}
+
+/// Per-field validation messages. An empty message means that field is valid.
+priv struct PostErrors {
+    pub title: str
+    pub slug: str
+    pub excerpt: str
+    pub body: str
+    pub status: str
+}
+
+priv fn errors_valid(errors: PostErrors) -> bool {
+    errors.title.is_empty()
+        && errors.slug.is_empty()
+        && errors.excerpt.is_empty()
+        && errors.body.is_empty()
+        && errors.status.is_empty()
+}
+
+priv fn empty_draft() -> PostDraft {
+    PostDraft {
+        title: "",
+        slug: "",
+        excerpt: "",
+        body: "",
+        status: STATUS_DRAFT.clone(),
+    }
+}
+
+priv fn empty_errors() -> PostErrors {
+    PostErrors {
+        title: "",
+        slug: "",
+        excerpt: "",
+        body: "",
+        status: "",
+    }
+}
+
+/// Form values pre-filled from an existing post for the edit screen.
+priv fn draft_from_post(post: Post) -> PostDraft {
+    PostDraft {
+        title: post.title.clone(),
+        slug: post.slug.clone(),
+        excerpt: post.excerpt.clone(),
+        body: post.body.clone(),
+        status: post.status.clone(),
+    }
+}

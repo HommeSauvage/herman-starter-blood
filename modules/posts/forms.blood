@@ -1,0 +1,186 @@
+/// Form/query parsing, field validation, slug generation, and status resolution for posts.
+namespace app.modules.posts
+
+/// Reads the urlencoded post form body (title, slug, excerpt, body, status).
+priv fn read_draft(req: http.Request) -> PostDraft {
+    let raw = std.text.from_utf8_lossy(req.body_bytes())
+    let pairs = http.Form.parse(raw)
+    PostDraft {
+        title: http.Form.get_cloned(pairs, "title") ?? "",
+        slug: http.Form.get_cloned(pairs, "slug") ?? "",
+        excerpt: http.Form.get_cloned(pairs, "excerpt") ?? "",
+        body: http.Form.get_cloned(pairs, "body") ?? "",
+        status: http.Form.get_cloned(pairs, "status") ?? "",
+    }
+}
+
+/// Reads one query-string value from a GET request ("" when absent or undecodable).
+priv fn read_query(req: http.Request, key: str) -> str {
+    let raw = std.text.from_utf8_lossy(req.query())
+    let pairs = http.Form.parse(raw)
+    http.Form.get_cloned(pairs, key) ?? ""
+}
+
+/// Browsers submit textarea line breaks as CRLF; normalize CRLF and lone CR to `\n`.
+priv fn normalize_newlines(raw: str) -> str {
+    raw.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// ASCII lowercasing that preserves every other byte (UTF-8 safe).
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Validates title, slug, excerpt, body, and status. Trims outer whitespace and normalizes
+/// newlines; slug/status may be empty (the caller resolves those). Lengths count scalars.
+priv fn validate_fields(draft: PostDraft) -> Result<ValidatedFields, PostErrors> {
+    let title = draft.title.trim()
+    let slug = draft.slug.trim()
+    let excerpt = normalize_newlines(draft.excerpt.clone()).trim()
+    let body = normalize_newlines(draft.body.clone()).trim()
+    let status = lower_ascii(draft.status.trim())
+    let errors = PostErrors {
+        title: title_error(title),
+        slug: slug_error(slug),
+        excerpt: excerpt_error(excerpt),
+        body: body_error(body),
+        status: status_error(status),
+    }
+    if errors_valid(errors) {
+        .Ok(ValidatedFields {
+            title: title.clone(),
+            slug: slug.clone(),
+            excerpt: excerpt.clone(),
+            body: body.clone(),
+            status: status.clone(),
+        })
+    } else {
+        .Err(errors)
+    }
+}
+
+priv fn title_error(title: str) -> str {
+    let n = std.text.char_count(title)
+    if n == 0u64 { return "Title is required." }
+    if n > TITLE_MAX { return "Title must be ${TITLE_MAX} characters or fewer." }
+    ""
+}
+
+priv fn body_error(body: str) -> str {
+    let n = std.text.char_count(body)
+    if n == 0u64 { return "Body is required." }
+    if n > BODY_MAX { return "Body must be ${BODY_MAX} characters or fewer." }
+    ""
+}
+
+priv fn excerpt_error(excerpt: str) -> str {
+    let n = std.text.char_count(excerpt)
+    if n > EXCERPT_MAX { return "Excerpt must be ${EXCERPT_MAX} characters or fewer." }
+    ""
+}
+
+priv fn status_error(status: str) -> str {
+    if status.is_empty() || status == STATUS_DRAFT || status == STATUS_PUBLISHED { return "" }
+    "Choose Draft or Published."
+}
+
+priv fn slug_reserved(slug: str) -> bool {
+    slug == RESERVED_NEW || slug == RESERVED_MANAGE
+}
+
+/// True when `slug` matches `[a-z0-9-]+`.
+priv fn valid_slug(slug: str) -> bool {
+    if slug.is_empty() { return false }
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn slug_error(slug: str) -> str {
+    if slug.is_empty() { return "" }
+    if slug_reserved(slug) { return "That slug is reserved. Choose another." }
+    if !valid_slug(slug) { return "Slug may use lowercase letters, digits, and hyphens only." }
+    ""
+}
+
+/// Derives a `[a-z0-9-]+` slug from a title: ASCII letters are lowercased, runs of other
+/// characters collapse to one hyphen, and a title with no usable characters becomes "post".
+priv fn slugify(title: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending_sep = false
+    for i in 0..title.len() {
+        let b = title.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') {
+            if pending_sep && out.len() > 0u64 { out.push_byte('-') }
+            pending_sep = false
+            out.push_byte(lower)
+        } else if out.len() > 0u64 {
+            pending_sep = true
+        }
+    }
+    let slug = std.text.from_utf8_lossy(out.view_of())
+    if slug.is_empty() { "post".clone() } else { slug }
+}
+
+/// Builds a unique slug from a title when the form left the slug blank. Collisions append
+/// `-2`, `-3`, ...; reserved slugs ("new", "manage") start at `-2` so static routes win.
+priv fn unique_generated_slug(title: str) -> str needs { sql.Db } fails { sql.Error } {
+    let base = slugify(title)
+    let candidate = base.clone()
+    let suffix = 2u64
+    if slug_reserved(candidate) {
+        candidate = "${base}-${suffix}"
+        suffix += 1u64
+    }
+    let attempts = 0u64
+    while slug_exists(candidate)? {
+        candidate = "${base}-${suffix}"
+        suffix += 1u64
+        attempts += 1u64
+        if attempts > 10_000u64 { break }
+    }
+    candidate
+}
+
+/// Resolves the status and publish timestamp. Publishing a never-published draft (or a
+/// previously unpublished post) stamps `published_at_ms` with `now_ms`; keeping a published
+/// post published preserves its original timestamp; drafting clears it. An empty requested
+/// status defaults to draft on create (existing_status "") and keeps the current status on edit.
+priv fn resolve_status(requested: str, existing_status: str, existing_published_at_ms: i64, now_ms: i64) -> (str, i64) {
+    let status = if requested.is_empty() {
+        if existing_status.is_empty() { STATUS_DRAFT.clone() } else { existing_status.clone() }
+    } else {
+        requested.clone()
+    }
+    if status == STATUS_PUBLISHED {
+        let published = if existing_published_at_ms > 0i64 { existing_published_at_ms } else { now_ms }
+        (status, published)
+    } else {
+        (status, 0i64)
+    }
+}
+
+/// Builds the persistable values from validated fields plus resolved slug/status.
+priv fn validated_post(fields: ValidatedFields, slug: str, status: str, published_at_ms: i64) -> ValidatedPost {
+    ValidatedPost {
+        title: fields.title.clone(),
+        slug: slug.clone(),
+        excerpt: fields.excerpt.clone(),
+        body: fields.body.clone(),
+        status: status.clone(),
+        published_at_ms,
+    }
+}

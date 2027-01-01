@@ -1,0 +1,460 @@
+/// Safe inline markdown renderer: code spans, links, autolinks, strong/emphasis, and escapes.
+///
+/// Every text node is emitted through `v.text` (HTML-escaped), and links are emitted as
+/// `v.el("a")` only after `safe_link_url` accepts the destination. Raw HTML is never passed
+/// through and `v.html` is never used. Only http(s), mailto, and scheme-less relative URLs
+/// (including root-relative paths) are allowed; javascript:, data:, vbscript:, file:,
+/// protocol-relative //host, backslashes, control bytes, whitespace, and quotes are rejected.
+namespace app.modules.posts
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if lower_byte(s.byte(i)) != lower_byte(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+/// Rejects control bytes, whitespace, backslashes, quotes, and angle brackets in URLs.
+priv fn has_unsafe_url_bytes(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '\\' || b == '"' || b == '\'' || b == '<' || b == '>' {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the trimmed URL when it is safe to place in an href, or `None` to drop the link.
+/// Allowed: http://, https://, mailto:, and scheme-less relative references (not //host).
+priv fn safe_link_url(raw: str) -> Option<str> {
+    let url = raw.trim()
+    if url.is_empty() { return .None }
+    if has_unsafe_url_bytes(url) { return .None }
+    if starts_with_ci(url, "https://") || starts_with_ci(url, "http://") {
+        if starts_with_ci(url, "https://") {
+            if url.len() <= 8u64 { return .None }
+        } else if url.len() <= 7u64 {
+            return .None
+        }
+        return .Some(url.clone())
+    }
+    if starts_with_ci(url, "mailto:") {
+        if url.len() <= 7u64 { return .None }
+        return .Some(url.clone())
+    }
+    // Any colon before the first /, ?, or # introduces an unsupported scheme.
+    let j = 0u64
+    while j < url.len() {
+        let b = url.byte(j)
+        if b == ':' { return .None }
+        if b == '/' || b == '?' || b == '#' { break }
+        j += 1u64
+    }
+    if url.starts_with("//") { return .None }
+    .Some(url.clone())
+}
+
+/// Autolinks (`<https://...>`) only accept explicit http(s)/mailto destinations.
+priv fn safe_autolink_url(raw: str) -> Option<str> {
+    let url = raw.trim()
+    if url.is_empty() { return .None }
+    if !(starts_with_ci(url, "https://") || starts_with_ci(url, "http://") || starts_with_ci(url, "mailto:")) {
+        return .None
+    }
+    safe_link_url(url)
+}
+
+priv fn is_external_http(url: str) -> bool {
+    starts_with_ci(url, "https://") || starts_with_ci(url, "http://")
+}
+
+priv fn is_escapable(b: u8) -> bool {
+    b >= 33u8 && b <= 126u8 && !is_ascii_alnum(b)
+}
+
+priv fn is_marker(b: u8) -> bool {
+    b == '*' || b == '_'
+}
+
+priv fn marker_run(s: str, i: u64, marker: u8) -> u64 {
+    let run = 0u64
+    while i + run < s.len() && s.byte(i + run) == marker { run += 1u64 }
+    run
+}
+
+priv struct CodeSpan {
+    pub content_start: u64
+    pub close_start: u64
+    pub next: u64
+}
+
+priv fn parse_code_span(s: str, i: u64) -> Option<CodeSpan> {
+    let n = s.len()
+    let run = marker_run(s, i, '`')
+    if run == 0u64 { return .None }
+    let j = i + run
+    while j < n {
+        if s.byte(j) == '`' {
+            let other = marker_run(s, j, '`')
+            if other == run {
+                return .Some(CodeSpan { content_start: i + run, close_start: j, next: j + other })
+            }
+            j += other
+            continue
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn trim_code_content(content: str) -> str {
+    if content.len() >= 2u64 && content.starts_with(" ") && content.ends_with(" ") && !content.trim().is_empty() {
+        content[1u64..(content.len() - 1u64)].clone()
+    } else {
+        content
+    }
+}
+
+priv struct LinkSpan {
+    pub label_start: u64
+    pub label_end: u64
+    pub dest_start: u64
+    pub dest_end: u64
+    pub next: u64
+}
+
+priv fn parse_link(s: str, i: u64) -> Option<LinkSpan> {
+    let n = s.len()
+    let rest = s[(i + 1u64)..].clone()
+    let bracket = rest.find("](") ?? std.u64.MAX
+    if bracket == std.u64.MAX { return .None }
+    let label_end = i + 1u64 + bracket
+    let dest_start = label_end + 2u64
+    // Find the matching closing paren, balancing nested parens in destinations such as
+    // javascript:alert(1) or https://en.wikipedia.org/wiki/Foo_(bar).
+    let depth = 0u64
+    let j = dest_start
+    let close = std.u64.MAX
+    while j < n {
+        let c = s.byte(j)
+        if c == '\\' && j + 1u64 < n {
+            j += 2u64
+            continue
+        }
+        if c == '(' {
+            depth += 1u64
+        } else if c == ')' {
+            if depth == 0u64 {
+                close = j
+                break
+            }
+            depth -= 1u64
+        }
+        j += 1u64
+    }
+    if close == std.u64.MAX { return .None }
+    .Some(LinkSpan {
+        label_start: i + 1u64,
+        label_end: label_end,
+        dest_start: dest_start,
+        dest_end: close,
+        next: close + 1u64,
+    })
+}
+
+/// Extracts the destination from `url "optional title"` or `<url>`.
+priv fn extract_destination(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("<") {
+        let end = t.find(">") ?? std.u64.MAX
+        if end != std.u64.MAX {
+            return t[1u64..end].trim().clone()
+        }
+    }
+    let words = t.split_whitespace()
+    if words.len() > 0u64 { return words[0u64].clone() }
+    "".clone()
+}
+
+priv struct AutolinkSpan {
+    pub text_start: u64
+    pub text_end: u64
+    pub next: u64
+}
+
+priv fn parse_autolink(s: str, i: u64) -> Option<AutolinkSpan> {
+    let after = s[(i + 1u64)..].clone()
+    let rel = after.find(">") ?? std.u64.MAX
+    if rel == std.u64.MAX { return .None }
+    let text_end = i + 1u64 + rel
+    let inner = s[(i + 1u64)..text_end].trim()
+    match safe_autolink_url(inner.clone()) {
+        .Some(_) => .Some(AutolinkSpan { text_start: i + 1u64, text_end: text_end, next: text_end + 1u64 }),
+        .None => .None,
+    }
+}
+
+priv fn find_triple_close(s: str, from: u64, marker: u8) -> Option<u64> {
+    let n = s.len()
+    let j = from
+    while j + 2u64 < n {
+        if s.byte(j) == marker && s.byte(j + 1u64) == marker && s.byte(j + 2u64) == marker {
+            let after = j + 3u64
+            if marker == '_' && after < n && is_ascii_alnum(s.byte(after)) {
+                j += 1u64
+                continue
+            }
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Finds the closing `**` / `__` run. When the closing run is three markers long the last
+/// two close the strong span and the first one closes an inner emphasis span, so
+/// `**bold *italic***` renders as strong containing italic.
+priv fn find_double_close(s: str, from: u64, marker: u8) -> Option<u64> {
+    let n = s.len()
+    let j = from
+    while j + 1u64 < n {
+        if s.byte(j) == marker && s.byte(j + 1u64) == marker {
+            let after = j + 2u64
+            if after < n && s.byte(after) == marker {
+                return .Some(j + 1u64)
+            }
+            if marker == '_' && after < n && is_ascii_alnum(s.byte(after)) {
+                j += 1u64
+                continue
+            }
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Finds the closing single `*` / `_`, skipping over nested doubled delimiters.
+priv fn find_single_close(s: str, from: u64, marker: u8) -> Option<u64> {
+    let n = s.len()
+    let j = from
+    while j < n {
+        if s.byte(j) == marker {
+            if j + 1u64 < n && s.byte(j + 1u64) == marker {
+                j += 2u64
+                continue
+            }
+            if marker == '_' && j + 1u64 < n && is_ascii_alnum(s.byte(j + 1u64)) {
+                j += 1u64
+                continue
+            }
+            if j > from { return .Some(j) }
+            return .None
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv struct EmphasisMatch {
+    pub kind: u8
+    pub content_start: u64
+    pub content_end: u64
+    pub next: u64
+}
+
+/// Matches strong+em (***), strong (**), or em (*) at position `i`. `kind`: 1 em, 2 strong,
+/// 3 strong+em. Underscore delimiters require a non-word character before the opener.
+priv fn parse_emphasis(s: str, i: u64) -> Option<EmphasisMatch> {
+    let marker = s.byte(i)
+    if !is_marker(marker) { return .None }
+    if marker == '_' && i > 0u64 && is_ascii_alnum(s.byte(i - 1u64)) { return .None }
+    let run = marker_run(s, i, marker)
+    if run >= 3u64 {
+        if find_triple_close(s, i + 3u64, marker) is .Some(close) {
+            if close > i + 3u64 {
+                return .Some(EmphasisMatch {
+                    kind: 3u8,
+                    content_start: i + 3u64,
+                    content_end: close,
+                    next: close + 3u64,
+                })
+            }
+        }
+    }
+    if run >= 2u64 {
+        if find_double_close(s, i + 2u64, marker) is .Some(close) {
+            if close > i + 2u64 {
+                return .Some(EmphasisMatch {
+                    kind: 2u8,
+                    content_start: i + 2u64,
+                    content_end: close,
+                    next: close + 2u64,
+                })
+            }
+        }
+    }
+    if find_single_close(s, i + 1u64, marker) is .Some(close) {
+        if close > i + 1u64 {
+            return .Some(EmphasisMatch {
+                kind: 1u8,
+                content_start: i + 1u64,
+                content_end: close,
+                next: close + 1u64,
+            })
+        }
+    }
+    .None
+}
+
+priv fn flush_text(mut v: web.View<()>, s: str, start: u64, end: u64) {
+    if end > start { v.text(s[start..end].clone()) }
+}
+
+/// Renders inline markdown into `v`. Text is always escaped by `v.text` and unsafe link
+/// destinations are dropped (the label is still rendered as safe inline text).
+priv fn render_inline(mut v: web.View<()>, s: str) {
+    let n = s.len()
+    let i = 0u64
+    let text_start = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            if i + 1u64 < n && is_escapable(s.byte(i + 1u64)) {
+                flush_text(mut v, s, text_start, i)
+                v.text(s[(i + 1u64)..(i + 2u64)].clone())
+                i += 2u64
+                text_start = i
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == '`' {
+            if parse_code_span(s, i) is .Some(span) {
+                flush_text(mut v, s, text_start, i)
+                let content = trim_code_content(s[span.content_start..span.close_start].clone())
+                v.el("code") { v => v.text(content.clone()) }
+                i = span.next
+                text_start = i
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == '[' {
+            if parse_link(s, i) is .Some(link) {
+                flush_text(mut v, s, text_start, i)
+                let label = s[link.label_start..link.label_end].clone()
+                let raw_dest = s[link.dest_start..link.dest_end].clone()
+                let url = extract_destination(raw_dest)
+                match safe_link_url(url) {
+                    .Some(href) => {
+                        let external = is_external_http(href.clone())
+                        let href_owned = href.clone()
+                        let label_owned = label.clone()
+                        v.el("a") { v =>
+                            v.attr("href", href_owned.clone())
+                            if external { v.attr("rel", "nofollow noopener noreferrer") }
+                            render_inline(mut v, label_owned.clone())
+                        }
+                    },
+                    .None => render_inline(mut v, label.clone()),
+                }
+                i = link.next
+                text_start = i
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == '<' {
+            if parse_autolink(s, i) is .Some(autolink) {
+                flush_text(mut v, s, text_start, i)
+                let raw = s[autolink.text_start..autolink.text_end].trim().clone()
+                match safe_autolink_url(raw) {
+                    .Some(href) => {
+                        let href_owned = href.clone()
+                        let label_owned = href.clone()
+                        v.el("a") { v =>
+                            v.attr("href", href_owned.clone())
+                            v.attr("rel", "nofollow noopener noreferrer")
+                            v.text(label_owned.clone())
+                        }
+                    },
+                    .None => (),
+                }
+                i = autolink.next
+                text_start = i
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if is_marker(b) {
+            if parse_emphasis(s, i) is .Some(m) {
+                flush_text(mut v, s, text_start, i)
+                let inner = s[m.content_start..m.content_end].clone()
+                if m.kind == 3u8 {
+                    let nested = inner.clone()
+                    v.el("strong") { v => v.el("em") { v => render_inline(mut v, nested.clone()) } }
+                } else if m.kind == 2u8 {
+                    v.el("strong") { v => render_inline(mut v, inner.clone()) }
+                } else {
+                    v.el("em") { v => render_inline(mut v, inner.clone()) }
+                }
+                i = m.next
+                text_start = i
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    flush_text(mut v, s, text_start, n)
+}
+
+/// Strips inline markdown to plain text for meta descriptions and card fallbacks.
+priv fn plain_inline(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            out.push_byte(s.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        if b == '[' {
+            if parse_link(s, i) is .Some(link) {
+                let label = s[link.label_start..link.label_end].clone()
+                out.push_str(plain_inline(label))
+                i = link.next
+                continue
+            }
+        }
+        if b == '`' {
+            if parse_code_span(s, i) is .Some(span) {
+                let code = trim_code_content(s[span.content_start..span.close_start].clone())
+                out.push_str(code)
+                i = span.next
+                continue
+            }
+        }
+        if b == '*' || b == '_' || b == '`' {
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
