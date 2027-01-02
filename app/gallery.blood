@@ -50,6 +50,8 @@ pub fn page(user: Option<app.identity.User>) -> http.Response needs { app.config
                     app.ui.select_field(mut v, "Role", "role", "member", [("member".clone(), "Member".clone()), ("admin".clone(), "Admin".clone())], "", false)
                     app.ui.input(mut v, app.ui.Input { label: "Slug", name: "slug", hint: "Lowercase letters, digits, and dashes." })
                 }
+                app.ui.upload(mut v, app.ui.Upload { label: "Photo", name: "photo", accept: "image/jpeg,image/png,image/webp", hint: "JPEG, PNG, or WebP, up to 5 MB." })
+                app.ui.upload(mut v, app.ui.Upload { label: "Contract", name: "contract", accept: "application/pdf", file_id: "example", file_name: "contract-2026.pdf", error: "The file is too large. The limit is 5 MB." })
                 app.ui.textarea(mut v, "Notes", "notes", "", "", false)
                 app.ui.checkbox(mut v, "Email me a copy", "copy", "1", true, "")
                 app.ui.switch_field(mut v, "Weekly summary", "weekly", true, "Sent on Monday morning.")

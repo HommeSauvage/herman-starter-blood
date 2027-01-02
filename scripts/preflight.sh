@@ -6,13 +6,13 @@
 #     blood 0.0.30, clang below the platform floor, missing C compiler/linker,
 #     structurally invalid module lock/registry, malformed APP_KEY or uncreatable
 #     key file (malformed/unsafe/uncreatable), unwritable SQLite path, unwritable
-#     uploads dir while uploads is installed, production without APP_URL while
-#     account/email flows are active).
+#     storage folder, STORAGE_DISK=s3 without its settings, production without
+#     APP_URL while account/email flows are active).
 #   - [warn] issues never fail the check (stale package cache, mail gaps in
 #     production, TRUST_FORWARDED_HOST risk, unusual APP_ENV, key/2FA caveats,
-#     non-persistent uploads dir in production, ...).
+#     non-persistent storage folder in production, ...).
 #   - [hint] lines are actionable notes (worker, dev mailbox, mail defaults).
-# Secrets are never printed: RESEND_API_KEY is reported only as set / not set
+# Secrets are never printed: RESEND_API_KEY and the AWS keys are reported only as set / not set
 # and APP_KEY only as set / key file / malformed (never its value).
 #
 # Reuses scripts/common.sh for .env loading and toolchain resolution, so it
@@ -32,8 +32,8 @@ Environment preflight for local development and deployment. Prints one line
 per fact: blood toolchain, clang (and ld.lld on Linux), locked package cache,
 installed modules/registry, APP_ENV / APP_URL / TRUST_FORWARDED_HOST, APP_KEY
 or its key file, SQLite path and writability, MAIL_TRANSPORT validity,
-RESEND_API_KEY presence (never its value), MAIL_FROM, uploads directory, and
-the mail worker/dev mailbox hints.
+RESEND_API_KEY presence (never its value), MAIL_FROM, file storage, and the
+mail worker/dev mailbox hints.
 
 Exit code 0 when there is no fatal issue (warnings and hints are allowed),
 1 when at least one [fail] line was printed.
@@ -397,47 +397,57 @@ else
     fi
 fi
 
-# --- uploads directory ------------------------------------------------------
-# The uploads module stores files beside the SQLite database: the parent of
-# DATABASE_PATH plus /uploads (data/uploads or /data/uploads; data/uploads
-# when DATABASE_PATH is :memory:).
-uploads_override="$(env_value UPLOADS_DIR '')"
-if [ -n "$uploads_override" ]; then
-    uploads_dir="$uploads_override"
-else
+# --- file storage -----------------------------------------------------------
+# The same rules as app/config.blood: the local disk is a storage folder beside the SQLite file,
+# and the S3 disk takes its settings from the usual AWS_* variables.
+if has_module storage; then
+    storage_disk="$(env_value STORAGE_DISK local)"
+    [ -n "$storage_disk" ] || storage_disk=local
     case "$db_path" in
-        :memory:|'') uploads_dir="data/uploads" ;;
-        *)
-            db_parent="$(dirname "$db_path")"
-            if [ "$db_parent" = "." ]; then uploads_dir="data/uploads"; else uploads_dir="${db_parent}/uploads"; fi
-            ;;
+        :memory:|'') storage_dir="data/storage" ;;
+        */*) storage_dir="$(dirname "$db_path")/storage" ;;
+        *) storage_dir="storage" ;;
     esac
-fi
-uploads_abs="$(abs_path "$uploads_dir")"
-if has_module uploads; then uploads_state="uploads module installed"; else uploads_state="uploads module not installed"; fi
-if [ -d "$uploads_abs" ]; then
-    if [ -w "$uploads_abs" ]; then
-        ok "uploads: ${uploads_dir} (exists, writable; ${uploads_state})"
-    elif has_module uploads; then
-        fail "uploads: ${uploads_dir} is not writable; the uploads module needs a writable directory on the same persistent volume as SQLite"
-    else
-        warn "uploads: ${uploads_dir} is not writable (${uploads_state})"
-    fi
-elif writable_or_creatable "$uploads_abs"; then
-    if has_module uploads; then
-        ok "uploads: ${uploads_dir} (created on first upload; parent writable; ${uploads_state})"
-    else
-        ok "uploads: ${uploads_dir} (not created yet; parent writable; ${uploads_state})"
-    fi
-elif has_module uploads; then
-    fail "uploads: ${uploads_dir} cannot be created (parent not writable); the uploads module needs a writable directory beside SQLite"
-else
-    warn "uploads: ${uploads_dir} cannot be created (parent not writable; ${uploads_state})"
-fi
-if [ "$app_env" = "production" ] && has_module uploads; then
-    case "$uploads_dir" in
-        /data/*) ;;
-        *) warn "uploads: ${uploads_dir} is not under /data; the container filesystem is ephemeral, so uploads vanish on redeploy (set DATABASE_PATH=/data/db)" ;;
+    case "$storage_disk" in
+        local)
+            storage_abs="$(abs_path "$storage_dir")"
+            if [ -d "$storage_abs" ] && [ -w "$storage_abs" ]; then
+                ok "storage: local disk in ${storage_dir} (exists, writable)"
+            elif [ ! -e "$storage_abs" ] && writable_or_creatable "$storage_abs"; then
+                ok "storage: local disk in ${storage_dir} (created on the first upload)"
+            else
+                fail "storage: ${storage_dir} is not a writable folder"
+            fi
+            if [ "$app_env" = "production" ]; then
+                case "$storage_dir" in
+                    /data/*) hint "storage: files are on the /data volume, but the platform's database backup does not include them (blood-deploy skill)" ;;
+                    *) warn "storage: ${storage_dir} is not under /data, so files vanish when the container is replaced (set DATABASE_PATH=/data/db)" ;;
+                esac
+            fi
+            ;;
+        s3)
+            storage_missing=""
+            for name in AWS_BUCKET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+                [ -n "$(env_value "$name" '')" ] || storage_missing="${storage_missing} ${name}"
+            done
+            storage_endpoint="$(env_value AWS_ENDPOINT_URL_S3 '')"
+            if [ -n "$storage_missing" ]; then
+                fail "storage: STORAGE_DISK=s3 is missing${storage_missing}"
+            else
+                case "$storage_endpoint" in
+                    ''|https://*) ok "storage: S3 bucket $(env_value AWS_BUCKET '') (credentials set; not contacted)" ;;
+                    http://*)
+                        if [ "$app_env" = "production" ]; then
+                            warn "storage: AWS_ENDPOINT_URL_S3 uses http, so files travel unencrypted and outgoing requests may reach private addresses"
+                        else
+                            ok "storage: S3 bucket $(env_value AWS_BUCKET '') over http (local server; not contacted)"
+                        fi
+                        ;;
+                    *) fail "storage: AWS_ENDPOINT_URL_S3 must start with https:// (or http:// for a local server)" ;;
+                esac
+            fi
+            ;;
+        *) fail "storage: STORAGE_DISK must be local or s3" ;;
     esac
 fi
 

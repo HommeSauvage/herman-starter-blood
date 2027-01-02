@@ -2,7 +2,7 @@
 namespace app.tests.auth_flow
 
 test "auth seed creates the demo account idempotently and demo can sign in" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.identity.find_user_by_email("demo@example.com") is .None
         assert app.modules.auth.seed() == 1u64
@@ -42,7 +42,7 @@ test "auth seed creates the demo account idempotently and demo can sign in" {
 }
 
 test "auth registration validates input, hashes passwords, queues verification, and gates the dashboard" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let page = app.tests.auth_support.get("/register", "")?
         assert page.status == 200u16
@@ -139,7 +139,7 @@ test "auth registration validates input, hashes passwords, queues verification, 
 }
 
 test "auth login rejects bad credentials, sets an HttpOnly cookie, and logout clears it" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let wrong = app.tests.auth_support.login("demo@example.com", "nope-nope")?
@@ -191,7 +191,7 @@ test "auth login rejects bad credentials, sets an HttpOnly cookie, and logout cl
 }
 
 test "auth login rate limits after ten failures per email without blocking other emails" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let other_cookie = app.tests.auth_support.register_verified_cookie("Other User", "other@example.com", "Amber-Falcon-77")?
@@ -223,7 +223,7 @@ test "auth login rate limits after ten failures per email without blocking other
 }
 
 test "auth guarded pages redirect guests and cross-site POSTs fail CSRF" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let login_page = app.tests.auth_support.get("/login", "")?
         assert login_page.status == 200u16

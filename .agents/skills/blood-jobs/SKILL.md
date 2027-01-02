@@ -36,7 +36,7 @@ Export both functions from `modules/<id>/<id>.blood`, then run `./scripts/module
 must start with the module's id.
 
 ```blood
-pub fn run_job(kind: str, payload: str) -> Result<(), str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+pub fn run_job(kind: str, payload: str) -> Result<(), str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
     if kind == "invoices.make_pdf" { return make_pdf(payload) }
     if kind == "invoices.remind" { return remind(payload) }
     if kind == "invoices.cleanup" { return cleanup() }

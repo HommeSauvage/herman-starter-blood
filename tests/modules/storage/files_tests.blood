@@ -1,0 +1,125 @@
+/// Storing, finding, copying, moving, keeping, and expiring files.
+namespace tests.modules.storage
+
+test "a file is stored with its details, read back byte for byte, and deleted with its bytes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let bytes = png("hello")
+        let file = app.modules.storage.put(bytes.clone(), app.modules.storage.NewFile { owner_id: OWNER, name: "C:\\fakepath\\../../etc/Nice photo.png" })?
+        assert file.name == "Nice photo.png"
+        assert file.mime == "image/png"
+        assert file.size == bytes.len().to_i64()
+        assert file.sha256 == std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        assert file.disk == "local"
+        assert file.temporary
+        assert !file.is_public
+        assert file.expires_at_ms > app.identity.now_ms() + 86_000_000i64
+        // The key is random and says nothing about the name.
+        assert app.modules.storage.key_is_safe(file.object_key)
+        assert file.object_key.ends_with(".png")
+        assert !file.object_key.contains("photo")
+        assert app.modules.storage.get(file.id)? == bytes
+        assert app.modules.storage.exists(file.id)?
+        assert std.sys.Fs.read("vault/${file.object_key}")? == bytes
+        app.modules.storage.delete(file.id)?
+        assert !app.modules.storage.exists(file.id)?
+        assert !std.sys.Fs.exists("vault/${file.object_key}")?
+        assert rows() == 0i64
+        app.modules.storage.delete(file.id)?
+        assert refusal(try app.modules.storage.get(file.id)) == "not found"
+    }
+}
+
+test "only the owner can keep a temporary file, and a kept file has no end date" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let file = app.modules.storage.put(png("a"), app.modules.storage.NewFile { owner_id: OWNER })?
+        assert refusal(try app.modules.storage.keep(file.id, OTHER)) == "not found"
+        app.modules.storage.keep(file.id, OWNER)?
+        let kept = app.modules.storage.find(file.id)?
+        assert !kept.temporary
+        assert kept.expires_at_ms == 0i64
+        // In a transaction, keeping is undone with the rest.
+        let second = app.modules.storage.put(png("b"), app.modules.storage.NewFile { owner_id: OWNER })?
+        let saved: Result<bool, sql.Error> = try {
+            sql.tx_write { mut tx =>
+                assert app.modules.storage.keep_in(mut tx, second.id, OWNER)?
+                let _ = tx.exec(sql"INSERT INTO no_such_table (id) VALUES (1)")?
+                true
+            }?
+        }
+        assert saved is .Err(_)
+        assert app.modules.storage.find(second.id)?.temporary
+        // A permanent file can have an end date, and keeping it again does not remove that.
+        let soon = app.identity.now_ms() + 60_000i64
+        app.modules.storage.set_expiry(file.id, soon)?
+        app.modules.storage.keep(file.id, OWNER)?
+        assert app.modules.storage.find(file.id)?.expires_at_ms == soon
+        assert refusal(try app.modules.storage.set_expiry(second.id, 0i64)) == "not found"
+        // An expired file cannot be brought back.
+        app.modules.storage.set_expiry(file.id, app.identity.now_ms() - 1i64)?
+        assert refusal(try app.modules.storage.keep(file.id, OWNER)) == "not found"
+        assert refusal(try app.modules.storage.find(file.id)) == "not found"
+    }
+}
+
+test "a derived file shares its original's owner and visibility, and goes with it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let original = app.modules.storage.put(png("a"), app.modules.storage.NewFile { owner_id: OWNER, permanent: true })?
+        let small = app.modules.storage.put(png("s"), app.modules.storage.NewFile { parent_id: original.id.clone(), permanent: true })?
+        assert small.owner_id == OWNER
+        assert !small.is_public
+        app.modules.storage.set_visibility(original.id, true)?
+        assert app.modules.storage.find(small.id)?.is_public
+        // No chains, and no children of a file that is not there.
+        assert refusal(try app.modules.storage.put(png("x"), app.modules.storage.NewFile { parent_id: small.id })) == "not found"
+        assert refusal(try app.modules.storage.put(png("x"), app.modules.storage.NewFile { parent_id: "missing" })) == "not found"
+        app.modules.storage.delete(original.id)?
+        assert rows() == 0i64
+        assert !std.sys.Fs.exists("vault/${small.object_key}")?
+    }
+}
+
+test "copy makes an independent file, and files move between disks without changing their id" {
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200u16 })
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.Memory, app.config.Live(s3_config("https://s3.example.com", true)), http.Client.Stub(move stub) } {
+        app.db.migrate()?
+        let file = app.modules.storage.put(png("a"), app.modules.storage.NewFile { owner_id: OWNER, name: "a.png", permanent: true, disk: "local" })?
+        let twin = app.modules.storage.copy(file.id, app.modules.storage.NewFile { owner_id: OTHER, disk: "local" })?
+        assert twin.name == "a.png"
+        assert twin.owner_id == OTHER
+        assert twin.object_key != file.object_key
+        app.modules.storage.delete(twin.id)?
+        assert app.modules.storage.get(file.id)? == png("a")
+        let moved = app.modules.storage.move_to(file.id, "s3")?
+        assert moved.id == file.id
+        assert moved.disk == "s3"
+        assert !moved.temporary
+        assert moved.object_key.starts_with("my-app/files/")
+        // The old bytes and the helper row are gone.
+        assert !std.sys.Fs.exists("vault/${file.object_key}")?
+        assert rows() == 1i64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0u64].method is .Put
+    }
+}
+
+test "deleting an account closes the person's files at once, and only theirs" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.MemFs(), std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let mine = app.modules.storage.put(png("a"), app.modules.storage.NewFile { owner_id: OWNER, name: "passport.png", permanent: true, is_public: true })?
+        let small = app.modules.storage.put(png("s"), app.modules.storage.NewFile { parent_id: mine.id.clone(), permanent: true })?
+        let theirs = app.modules.storage.put(png("b"), app.modules.storage.NewFile { owner_id: OTHER, permanent: true })?
+        app.modules.delete_account_data(OWNER)?
+        assert refusal(try app.modules.storage.find(mine.id)) == "not found"
+        assert refusal(try app.modules.storage.find(small.id)) == "not found"
+        assert (sql"SELECT COUNT(*) FROM stored_files WHERE name = 'passport.png'".scalar<i64>()?) == 0i64
+        assert app.modules.storage.run_job(app.modules.storage.CLEANUP, "") is .Ok(_)
+        assert rows() == 1i64
+        assert !std.sys.Fs.exists("vault/${mine.object_key}")?
+        assert !std.sys.Fs.exists("vault/${small.object_key}")?
+        assert app.modules.storage.exists(theirs.id)?
+    }
+}

@@ -1,0 +1,260 @@
+/// Stored files: the public functions, each of which keeps the row and the bytes in step. The row
+/// is written first and removed last, so bytes never exist without a row that leads to them.
+namespace app.modules.storage
+
+/// A temporary file nobody keeps is deleted after a day.
+pub const TEMPORARY_MS: i64 = 86_400_000i64
+/// A file whose bytes were never fully written is deleted after an hour.
+priv const UNFINISHED_MS: i64 = 3_600_000i64
+/// `expires_at_ms` of a deleted file.
+priv const DELETED: i64 = 1i64
+priv const NAME_MAX: u64 = 200u64
+
+pub struct File {
+    pub id: str
+    /// Empty when the file belongs to nobody in particular.
+    pub owner_id: str
+    /// "local" or "s3": where this file is, whatever STORAGE_DISK says today.
+    pub disk: str
+    pub object_key: str
+    /// The name it had on the person's computer. For display only.
+    pub name: str
+    /// Detected from the bytes, never taken from the browser.
+    pub mime: str
+    pub size: i64
+    pub sha256: str
+    pub is_public: bool
+    pub temporary: bool
+    /// 0 is never.
+    pub expires_at_ms: i64
+    /// The file this one was made from, or empty.
+    pub parent_id: str
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// What to record about a new file. The defaults are a private file that is deleted after a day
+/// unless `keep` is called.
+pub struct NewFile {
+    pub owner_id: str = ""
+    pub name: str = ""
+    pub is_public: bool = false
+    pub permanent: bool = false
+    /// When to delete it: 0 is never for a permanent file, and after a day for a temporary one.
+    pub expires_at_ms: i64 = 0
+    /// Makes the file part of another one: it shares that file's owner and visibility, and is
+    /// deleted with it.
+    pub parent_id: str = ""
+    /// Empty is the configured disk.
+    pub disk: str = ""
+}
+
+@derive(sql.Row)
+priv struct Row {
+    pub id: str
+    pub owner_id: str
+    pub disk: str
+    pub object_key: str
+    pub name: str
+    pub mime: str
+    pub size: i64
+    pub sha256: str
+    pub is_public: i64
+    pub temporary: i64
+    pub expires_at_ms: i64
+    pub parent_id: str
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// Stores bytes as a new file.
+pub fn put(move bytes: Vec<u8>, file: NewFile) -> File needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, app.config.AppConfig } fails { Error } {
+    let disk = if file.disk.is_empty() { app.config.AppConfig.storage().disk } else { file.disk.clone() }
+    check_disk(disk)?
+    let mime = detect(bytes.view_of())
+    let sha256 = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    let id = app.identity.new_id() catch { _ => fail .Failed { detail: "no random numbers available" } }
+    let key = new_key(disk, mime)?
+    let now = app.identity.now_ms()
+    let unfinished = now + UNFINISHED_MS
+    let name = clean_name(file.name)
+    let size = bytes.len().to_i64()
+    let is_public: i64 = if file.is_public { 1i64 } else { 0i64 }
+    let temporary: i64 = if file.permanent { 0i64 } else { 1i64 }
+    let parent_id = file.parent_id.clone()
+    // A parent must be a live file that has no parent itself.
+    let added = sql"INSERT INTO stored_files (id, owner_id, disk, object_key, name, mime, size, sha256, is_public, temporary, expires_at_ms, parent_id, created_at_ms, updated_at_ms) SELECT ${id}, COALESCE((SELECT owner_id FROM stored_files WHERE id = ${parent_id}), ${file.owner_id}), ${disk}, ${key}, ${name}, ${mime}, ${size}, ${sha256}, ${is_public}, ${temporary}, ${unfinished}, NULLIF(${parent_id}, ''), ${now}, ${now} WHERE ${parent_id} = '' OR EXISTS (SELECT 1 FROM stored_files WHERE id = ${parent_id} AND parent_id IS NULL AND (expires_at_ms = 0 OR expires_at_ms > ${now}))".exec() catch { e => fail database_error(e) }
+    if added == 0i64 { fail .NotFound }
+    disk_write(disk, key, move bytes, mime, sha256) catch { e => {
+        tombstone(id)
+        fail e
+    } }
+    let expires_at_ms = if file.expires_at_ms == 0i64 && !file.permanent { now + TEMPORARY_MS } else { file.expires_at_ms }
+    // Matches nothing when the parent was deleted meanwhile, because its files went with it.
+    let finished = sql"UPDATE stored_files SET expires_at_ms = ${expires_at_ms} WHERE id = ${id} AND expires_at_ms = ${unfinished}".exec() catch { e => fail database_error(e) }
+    if finished == 0i64 { fail .NotFound }
+    find(id)?
+}
+
+/// Everything known about a file, without reading it.
+pub fn find(id: str) -> File needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now = app.identity.now_ms()
+    let row: Option<Row> = sql"SELECT f.id, f.owner_id, f.disk, f.object_key, f.name, f.mime, f.size, f.sha256, COALESCE(p.is_public, f.is_public) AS is_public, f.temporary, f.expires_at_ms, COALESCE(f.parent_id, '') AS parent_id, f.created_at_ms, f.updated_at_ms FROM stored_files f LEFT JOIN stored_files p ON p.id = f.parent_id WHERE f.id = ${id} AND (f.expires_at_ms = 0 OR f.expires_at_ms > ${now}) AND (f.parent_id IS NULL OR p.expires_at_ms = 0 OR p.expires_at_ms > ${now})".query_opt<Row>() catch { e => fail database_error(e) }
+    match row {
+        .Some(r) => File {
+            id: r.id, owner_id: r.owner_id, disk: r.disk, object_key: r.object_key, name: r.name, mime: r.mime,
+            size: r.size, sha256: r.sha256, is_public: r.is_public == 1i64, temporary: r.temporary == 1i64,
+            expires_at_ms: r.expires_at_ms, parent_id: r.parent_id, created_at_ms: r.created_at_ms, updated_at_ms: r.updated_at_ms,
+        },
+        .None => fail .NotFound,
+    }
+}
+
+/// The bytes of a file.
+pub fn get(id: str) -> Vec<u8> needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    read(find(id)?)?
+}
+
+priv fn read(file: File) -> Vec<u8> needs { http.Client, std.sys.Fs, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    disk_read(file.disk, file.object_key, file.size.to_u64())?
+}
+
+/// Whether the file is recorded, unexpired, and really on its disk.
+pub fn exists(id: str) -> bool needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    let file = find(id) catch {
+        Error.NotFound => return false,
+        e => fail e,
+    }
+    disk_exists(file.disk, file.object_key)?
+}
+
+/// A second, independent file with the same bytes. An empty `name` keeps the original's.
+pub fn copy(id: str, file: NewFile) -> File needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, app.config.AppConfig } fails { Error } {
+    let original = find(id)?
+    let target = file.clone()
+    if target.name.is_empty() { target.name = original.name.clone() }
+    put(read(original)?, target)?
+}
+
+/// Moves a file to another disk ("local" or "s3"). Its id, and so its address, stays the same.
+/// Files made from it are not moved with it.
+pub fn move_to(id: str, disk: str) -> File needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, app.config.AppConfig } fails { Error } {
+    let file = find(id)?
+    if file.disk == disk { return file }
+    // The new bytes get a row of their own, and then the two rows trade places in one step. What is
+    // left is the old bytes in a row that is marked deleted.
+    let moved = put(read(file)?, NewFile { disk: disk.clone() })?
+    let now = app.identity.now_ms()
+    let swapped: Result<bool, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let changed = tx.exec(sql"UPDATE stored_files SET disk = ${moved.disk}, object_key = ${moved.object_key}, updated_at_ms = ${now} WHERE id = ${id} AND object_key = ${file.object_key} AND expires_at_ms != ${DELETED}")?
+            if changed == 0i64 { return false }
+            let _ = tx.exec(sql"UPDATE stored_files SET disk = ${file.disk}, object_key = ${file.object_key} WHERE id = ${moved.id}")?
+            true
+        }?
+    }
+    let result: Result<bool, Error> = match swapped {
+        .Ok(done) => .Ok(done),
+        .Err(e) => .Err(database_error(e)),
+    }
+    delete(moved.id)?
+    if !result? { fail .NotFound }
+    find(id)?
+}
+
+/// Deletes a file and every file made from it. They stop opening at once. Bytes that cannot be
+/// removed now are removed later by the cleanup job. Deleting a file that is gone does nothing.
+pub fn delete(id: str) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    let _ = sql"UPDATE stored_files SET expires_at_ms = ${DELETED}, name = '' WHERE id = ${id} OR parent_id = ${id}".exec() catch { e => fail database_error(e) }
+    let rows = due_where_id(id)?
+    for i in 0..rows.len() { let _ = purge(rows[i], app.identity.now_ms()) catch { e => fail database_error(e) } }
+}
+
+/// Like delete, inside `sql.tx_write { mut tx => ... }`: the file goes only if the rest is saved.
+/// The cleanup job removes the bytes.
+pub fn delete_in(mut tx: sql.Tx, id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE stored_files SET expires_at_ms = ${DELETED}, name = '' WHERE id = ${id} OR parent_id = ${id}")?
+}
+
+/// Makes a temporary file permanent: call it when the form that uses the file is saved. Only the
+/// owner can keep a file, so an id from a form is safe to pass.
+pub fn keep(id: str, owner_id: str) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let kept: Result<bool, sql.Error> = try { sql.tx_write { mut tx => keep_in(mut tx, id, owner_id)? }? }
+    match kept {
+        .Ok(true) => (),
+        .Ok(false) => fail .NotFound,
+        .Err(e) => fail database_error(e),
+    }
+}
+
+/// Like keep, inside `sql.tx_write { mut tx => ... }`, so the file and the record that uses it are
+/// saved together. Returns false when there is no such file; save nothing then.
+pub fn keep_in(mut tx: sql.Tx, id: str, owner_id: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = app.identity.now_ms()
+    let changed = tx.exec(sql"UPDATE stored_files SET expires_at_ms = CASE WHEN temporary = 1 THEN 0 ELSE expires_at_ms END, temporary = 0, updated_at_ms = ${now} WHERE id = ${id} AND owner_id = ${owner_id} AND (expires_at_ms = 0 OR expires_at_ms > ${now})")?
+    changed > 0i64
+}
+
+/// Lets everyone open a file, or only its owner. Files made from it follow.
+pub fn set_visibility(id: str, is_public: bool) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now = app.identity.now_ms()
+    let flag: i64 = if is_public { 1i64 } else { 0i64 }
+    let changed = sql"UPDATE stored_files SET is_public = ${flag}, updated_at_ms = ${now} WHERE id = ${id} AND parent_id IS NULL AND (expires_at_ms = 0 OR expires_at_ms > ${now})".exec() catch { e => fail database_error(e) }
+    if changed == 0i64 { fail .NotFound }
+}
+
+/// Sets when a permanent file is deleted; 0 is never.
+pub fn set_expiry(id: str, expires_at_ms: i64) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now = app.identity.now_ms()
+    let at = if expires_at_ms < 0i64 { DELETED } else { expires_at_ms }
+    let changed = sql"UPDATE stored_files SET expires_at_ms = ${at}, updated_at_ms = ${now} WHERE id = ${id} AND temporary = 0 AND (expires_at_ms = 0 OR expires_at_ms > ${now})".exec() catch { e => fail database_error(e) }
+    if changed == 0i64 { fail .NotFound }
+}
+
+// --- private -------------------------------------------------------------------------
+
+/// Marks a file whose bytes could not be written. When this fails too, UNFINISHED_MS removes it.
+priv fn tombstone(id: str) needs { sql.Db } {
+    let _ = sql"UPDATE stored_files SET expires_at_ms = ${DELETED}, name = '' WHERE id = ${id}".exec() catch { _ => 0i64 }
+}
+
+/// "files/3f/3f9c….jpg": random, so a key says nothing about the file or its owner.
+priv fn new_key(disk: str, mime: str) -> str needs { std.sys.Random, app.config.AppConfig } fails { Error } {
+    let random = std.sys.Random.bytes(16u64) catch { _ => fail .Failed { detail: "no random numbers available" } }
+    let name = std.enc.hex_str(random.view_of())
+    let path = "files/${name[0u64..2u64]}/${name}${extension(mime)}"
+    let prefix = app.config.AppConfig.storage().prefix.trim_matches("/").clone()
+    if disk != "s3" || prefix.is_empty() { path } else { "${prefix}/${path}" }
+}
+
+/// The type of a file, decided by its bytes. HTML, XML, and SVG are recognised so that they can be
+/// refused or served as a harmless download.
+pub fn detect(bytes: [u8]) -> str {
+    std.mime.sniff_with(bytes, std.mime.SniffOptions { scriptable: true }).clone()
+}
+
+priv fn extension(mime: str) -> str {
+    match mime {
+        "image/jpeg" => ".jpg",
+        "image/png" => ".png",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        "application/pdf" => ".pdf",
+        "text/plain" => ".txt",
+        "application/zip" => ".zip",
+        _ => "",
+    }.clone()
+}
+
+/// The last part of a name, without control characters, and short enough to show.
+priv fn clean_name(raw: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '/' || b == '\\' { out.clear() } else if b >= 32u8 && b != 127u8 { out.push_byte(b) }
+    }
+    let name = std.text.from_utf8_lossy(out.view_of()).trim().clone()
+    if name.len() > NAME_MAX { name[0u64..std.text.floor_char_boundary(name, NAME_MAX)].clone() } else { name }
+}
+
+priv fn database_error(e: sql.Error) -> Error { .Failed { detail: "database: ${e}" } }

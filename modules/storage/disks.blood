@@ -1,0 +1,72 @@
+/// The two places files can be. Every function takes the disk from the file's row, so changing
+/// STORAGE_DISK affects new files only.
+namespace app.modules.storage
+
+/// Refuses to start a write on a disk that is not set up.
+priv fn check_disk(disk: str) needs { app.config.AppConfig } fails { Error } {
+    let settings = app.config.AppConfig.storage()
+    settings.disk = disk.clone()
+    let problem = app.config.storage_problem(settings)
+    if !problem.is_empty() { fail .Failed { detail: problem } }
+}
+
+priv fn disk_write(disk: str, key: str, move bytes: Vec<u8>, mime: str, sha256: str) needs { http.Client, std.sys.Fs, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    if disk == "s3" {
+        s3_put(key, move bytes, mime, sha256)?
+        return
+    }
+    let path = local_path(disk, key)?
+    let folder = path[0u64..(path.rfind("/") ?? 0u64)].clone()
+    std.sys.Fs.make_dir_all(folder) catch { e => fail local_error("create a folder", e) }
+    // Written to a temporary name, flushed, and renamed; readable by this app only.
+    std.sys.Fs.write(path, bytes) catch { e => fail local_error("write a file", e) }
+}
+
+priv fn disk_read(disk: str, key: str, size: u64) -> Vec<u8> needs { http.Client, std.sys.Fs, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    if disk == "s3" { return s3_get(key, size)? }
+    let path = local_path(disk, key)?
+    std.sys.Fs.read(path) catch { e => {
+        if e.kind is .NotFound { fail .NotFound }
+        fail local_error("read a file", e)
+    } }
+}
+
+priv fn disk_exists(disk: str, key: str) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    if disk == "s3" { return s3_exists(key)? }
+    let path = local_path(disk, key)?
+    std.sys.Fs.exists(path) catch { e => fail local_error("look for a file", e) }
+}
+
+/// Removing what is not there succeeds, so a deletion that stopped half way can run again.
+priv fn disk_delete(disk: str, key: str) needs { http.Client, std.sys.Fs, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    if disk == "s3" {
+        s3_delete(key)?
+        return
+    }
+    let path = local_path(disk, key)?
+    std.sys.Fs.remove(path) catch { e => {
+        if e.kind is .NotFound { return }
+        fail local_error("delete a file", e)
+    } }
+}
+
+/// Keys come from new_key. They are checked again here, so nothing can reach outside the folder.
+pub fn key_is_safe(key: str) -> bool {
+    if key.is_empty() || key.starts_with("/") || key.contains("..") || key.contains("//") { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '-' || b == '_'
+        if !plain { return false }
+    }
+    true
+}
+
+priv fn local_path(disk: str, key: str) -> str needs { app.config.AppConfig } fails { Error } {
+    if disk != "local" { fail .Failed { detail: "a file names an unknown disk" } }
+    if !key_is_safe(key) { fail .Failed { detail: "a file has an unsafe key" } }
+    "${app.config.AppConfig.storage().local_dir}/${key}"
+}
+
+priv fn local_error(action: str, e: std.sys.IoError) -> Error {
+    .Failed { detail: "local disk could not ${action}: ${e}" }
+}

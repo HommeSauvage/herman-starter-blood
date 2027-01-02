@@ -4,6 +4,23 @@ namespace app.config
 /// Default sender address when MAIL_FROM is unset or empty.
 pub const DEFAULT_MAIL_FROM: str = "noreply@example.com"
 
+/// Where uploaded files are kept (see modules/storage). `disk` is "local" or "s3".
+pub struct StorageConfig {
+    pub disk: str = "local"
+    /// Folder of the local disk. It sits beside the SQLite file, so it is on the same volume.
+    pub local_dir: str = "data/storage"
+    pub bucket: str = ""
+    pub s3_region: str = "us-east-1"
+    /// Origin of the S3 service, such as https://s3.eu-west-1.amazonaws.com.
+    pub endpoint: str = ""
+    pub access_key_id: str = ""
+    pub secret_access_key: str = ""
+    /// true puts the bucket in the path (MinIO, R2), false in the host name (AWS).
+    pub path_style: bool = false
+    /// Put in front of every new S3 key, for a bucket shared with other apps.
+    pub prefix: str = ""
+}
+
 pub struct Config {
     pub app_name: str
     pub env: str
@@ -22,6 +39,7 @@ pub struct Config {
     pub app_key: str = ""
     /// Human-readable, non-secret explanation when APP_KEY / the key file cannot be used.
     pub app_key_problem: str = ""
+    pub storage: StorageConfig = StorageConfig {}
 }
 
 pub shareable service AppConfig {
@@ -41,6 +59,7 @@ pub shareable service AppConfig {
     fn mail_available() -> bool
     fn app_key() -> str
     fn app_key_problem() -> str
+    fn storage() -> StorageConfig
     fn cookie_options() -> web.http.SessionCookieOptions
     fn require_options() -> web.http.RequireOptions
 }
@@ -50,6 +69,12 @@ pub fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
         .Some(v) => v.trim().clone(),
         .None => fallback.clone(),
     }
+}
+
+/// Like env_str, and an empty value counts as unset.
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = env_str(name, fallback)
+    if value.is_empty() { fallback.clone() } else { value }
 }
 
 /// Trims and lowercases a mail transport name. Unknown values become "none" so a typo
@@ -200,6 +225,7 @@ pub fn config_from_env_with_db(db_override: str) -> Config needs { std.sys.Env, 
     let env_db_path = env_str("DATABASE_PATH", "data/app.db")
     let db_path = if db_override.trim().is_empty() { env_db_path } else { db_override.trim().clone() }
     let (app_key, app_key_problem) = resolve_app_key(db_path.clone())
+    let storage = storage_from_env(db_path)
     Config {
         app_name,
         env: env_name,
@@ -215,7 +241,42 @@ pub fn config_from_env_with_db(db_override: str) -> Config needs { std.sys.Env, 
         resend_api_key: env_str("RESEND_API_KEY", ""),
         app_key,
         app_key_problem,
+        storage,
     }
+}
+
+priv fn storage_from_env(db_path: str) -> StorageConfig needs { std.sys.Env } {
+    let dir = dir_of(db_path)
+    let s3_region = env_or("AWS_REGION", "us-east-1")
+    let endpoint = env_str("AWS_ENDPOINT_URL_S3", "")
+    let path_style = env_str("AWS_USE_PATH_STYLE_ENDPOINT", "")
+    StorageConfig {
+        disk: env_or("STORAGE_DISK", "local"),
+        local_dir: if db_path == ":memory:" { "data/storage" } else if dir.is_empty() { "storage" } else { "${dir}/storage" },
+        bucket: env_str("AWS_BUCKET", ""),
+        endpoint: if endpoint.is_empty() { "https://s3.${s3_region}.amazonaws.com" } else { endpoint.trim_matches("/").clone() },
+        s3_region,
+        access_key_id: env_str("AWS_ACCESS_KEY_ID", ""),
+        secret_access_key: env_str("AWS_SECRET_ACCESS_KEY", ""),
+        path_style: if path_style.is_empty() { !endpoint.is_empty() } else { path_style == "true" || path_style == "1" },
+        prefix: env_str("STORAGE_PREFIX", ""),
+    }
+}
+
+/// Why files cannot be stored with this configuration; empty when they can. Names settings, never
+/// their values.
+pub fn storage_problem(storage: StorageConfig) -> str {
+    if storage.disk == "local" { return "" }
+    if storage.disk != "s3" { return "STORAGE_DISK must be local or s3." }
+    let missing: Vec<str> = []
+    if storage.bucket.is_empty() { missing.push("AWS_BUCKET") }
+    if storage.access_key_id.is_empty() { missing.push("AWS_ACCESS_KEY_ID") }
+    if storage.secret_access_key.is_empty() { missing.push("AWS_SECRET_ACCESS_KEY") }
+    if !missing.is_empty() { return "STORAGE_DISK=s3 also needs ${std.text.join(missing, ", ")}." }
+    if !storage.endpoint.starts_with("https://") && !storage.endpoint.starts_with("http://") {
+        return "AWS_ENDPOINT_URL_S3 must start with https:// (or http:// for a local server)."
+    }
+    ""
 }
 
 pub layer Live(config: Config): AppConfig {
@@ -239,6 +300,7 @@ pub layer Live(config: Config): AppConfig {
     }
     fn app_key() -> str { config.app_key.clone() }
     fn app_key_problem() -> str { config.app_key_problem.clone() }
+    fn storage() -> StorageConfig { config.storage.clone() }
     fn cookie_options() -> web.http.SessionCookieOptions {
         let dev = config.env != "production"
         web.http.SessionCookieOptions {

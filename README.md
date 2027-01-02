@@ -25,6 +25,8 @@ You need macOS 15 or newer on Apple silicon, or Linux on x86-64 or arm64, with g
 - **Teams:** roles, email invitations, ownership transfer.
 - **Email:** an outbox with retries, sent through Resend, with HTML and text versions.
 - **Background jobs:** saved in the database, retried on failure, now, later, or on a schedule.
+- **Files:** uploads to the local disk or any S3-compatible service, private by default, with links
+  that expire and cleanup of what nobody kept.
 - **Notifications:** an inbox, email, and per-person preferences.
 - **Authorization:** policies in one place, used by every module.
 - **Interface:** landing page, dashboard, settings, and a component for most needs, in light and dark.
@@ -71,5 +73,6 @@ Copy `.env.example` to `.env` for local changes. In production set at least `APP
 
 ## Limits
 
-One running instance, because of SQLite. Background jobs run one at a time. Resend is the
+One running instance, because of SQLite. Files pass through the app's memory, so it suits documents and
+photos and not large videos. Background jobs run one at a time. Resend is the
 only email provider. There are no live updates: pages change when they load.

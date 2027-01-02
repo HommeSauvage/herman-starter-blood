@@ -7,7 +7,7 @@ priv const ASSETS: u32 = 3u32
 priv const THEME: u32 = 4u32
 priv const GALLERY: u32 = 5u32
 
-pub layer Site: http.App needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+pub layer Site: http.App needs { sql.Db, web.auth.Store, crypto.Crypto, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", HOME)?
         b.add(.Get, "/health", HEALTH)?

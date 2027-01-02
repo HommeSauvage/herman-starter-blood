@@ -5,7 +5,7 @@ const ALICE: str = "alice@example.com"
 const ALICE_PASSWORD: str = "Violet-Canyon-42"
 
 test "auth regression: a fresh challenge does not reset the 2FA guess limit" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = register_verified_cookie("Alice", ALICE, ALICE_PASSWORD)?
         let fixture = enable_two_factor_for(cookie, ALICE_PASSWORD)?
@@ -24,7 +24,7 @@ test "auth regression: a fresh challenge does not reset the 2FA guess limit" {
 }
 
 test "auth regression: an unreadable TOTP secret still demands the second factor" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = register_verified_cookie("Alice", ALICE, ALICE_PASSWORD)?
         let fixture = enable_two_factor_for(cookie, ALICE_PASSWORD)?
@@ -40,7 +40,7 @@ test "auth regression: an unreadable TOTP secret still demands the second factor
 }
 
 test "auth regression: a stolen session cannot move the account to another address" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = register_verified_cookie("Alice", ALICE, ALICE_PASSWORD)?
         assert post("/settings/profile", form_of_profile("Alice", "thief@example.com"), cookie)?.status == 422u16
@@ -53,7 +53,7 @@ test "auth regression: a stolen session cannot move the account to another addre
 }
 
 test "auth regression: a visitor cannot choose their own IP or lock someone else out" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(forwarded_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(forwarded_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let _ = register_verified_rich("Alice", ALICE, ALICE_PASSWORD, "198.51.100.7", "test")?
         // The proxy appends the real address; everything before it came from the visitor.
@@ -65,7 +65,7 @@ test "auth regression: a visitor cannot choose their own IP or lock someone else
 }
 
 test "auth account deletion needs the password, refuses team owners, and removes the person's data" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = register_verified_cookie("Alice", ALICE, ALICE_PASSWORD)?
         let bob = register_verified_cookie("Bob", "bob@example.com", "Amber-Falcon-77")?
@@ -91,7 +91,7 @@ test "auth account deletion needs the password, refuses team owners, and removes
 }
 
 test "auth appearance choice is stored in a cookie and served as one stylesheet rule" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = register_verified_cookie("Alice", ALICE, ALICE_PASSWORD)?
         let saved = post("/settings/appearance", "theme=dark", cookie)?

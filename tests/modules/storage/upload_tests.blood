@@ -1,0 +1,89 @@
+/// Multipart parsing and the checks on an uploaded file.
+namespace tests.modules.storage
+
+priv const KIND: str = "multipart/form-data; boundary=XBOUND"
+
+priv fn sample() -> Vec<u8> {
+    let body: Vec<u8> = []
+    part(mut body, "title", "", "Holiday\r\n--XBOUN")
+    part(mut body, "photo", "beach; \\\"day\\\" %22one%22.png", png("bytes\r\n\r\n--").view_of())
+    body.push_str("--XBOUND--\r\n")
+    body
+}
+
+test "a multipart form gives its fields and its files exactly" {
+    let form = app.modules.storage.parse_multipart(KIND, sample().view_of())?
+    assert form.text("title") == "Holiday\r\n--XBOUN"
+    assert form.text("missing") == ""
+    assert form.files.len() == 1u64
+    assert form.files[0u64].field == "photo"
+    assert form.files[0u64].name == "beach; \"day\" \"one\".png"
+    assert form.files[0u64].bytes == png("bytes\r\n\r\n--")
+    assert app.modules.storage.parse_multipart("Multipart/Form-Data; charset=utf-8; BOUNDARY=\"XBOUND\"", sample().view_of())?.files.len() == 1u64
+    let empty = app.modules.storage.parse_multipart(KIND, std.bytes.of_str("--XBOUND--\r\n").view_of())?
+    assert empty.files.is_empty()
+}
+
+test "a body cut off anywhere is refused, never stored in part" {
+    let whole = sample()
+    // The last four bytes are the closing dashes and a line break that may be missing.
+    for end in 0..whole.len() - 3u64 {
+        let result: Result<app.modules.storage.Form, app.modules.storage.Error> = try { app.modules.storage.parse_multipart(KIND, whole.view_range(0u64, end))? }
+        assert !refusal(result).is_empty()
+    }
+    assert !refusal(try app.modules.storage.parse_multipart("multipart/form-data", whole.view_of())).is_empty()
+    assert !refusal(try app.modules.storage.parse_multipart("multipart/form-data; boundary=OTHER", whole.view_of())).is_empty()
+    let many: Vec<u8> = []
+    for _i in 0..201u64 { part(mut many, "x", "", "y") }
+    many.push_str("--XBOUND--")
+    assert refusal(try app.modules.storage.parse_multipart(KIND, many.view_of())) == "The form has too many fields."
+}
+
+test "the type comes from the bytes, whatever the name and the browser say" {
+    let spoofed: [str] = [
+        "<html><script>alert(1)</script></html>",
+        "<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"/>",
+        "<svg onload=\"alert(1)\"/>",
+        "  <!DOCTYPE html><p>hi",
+        "GIF89a pretending",
+        "plain words",
+        "%PDF-1.7",
+        "MZ\x00\x01",
+    ]
+    for i in 0..spoofed.len() {
+        assert refusal(try app.modules.storage.check_upload(std.bytes.of_str(spoofed[i]).view_of(), rules())) == "This type of file is not accepted. Use PNG or JPEG."
+    }
+    app.modules.storage.check_upload(png("ok").view_of(), rules())?
+    assert refusal(try app.modules.storage.check_upload(png("x").view_of()[0u64..0u64], rules())) == "The file is empty."
+    let big = png("")
+    for _i in 0..1_000u64 { big.push_byte('x') }
+    let small = rules()
+    small.max_bytes = 2_048u64
+    app.modules.storage.check_upload(big.view_of(), small)?
+    assert refusal(try app.modules.storage.check_upload(big.view_of(), rules())) == "The file is too large. The limit is 1000 bytes."
+}
+
+test "a form shown again keeps the file chosen before, for that person only" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let form = app.modules.storage.parse_multipart(KIND, sample().view_of())?
+        let .Some(first) = app.modules.storage.take_upload(form, "photo", OWNER, rules())? else { assert false; return }
+        assert first.temporary
+        assert first.owner_id == OWNER
+        // The browser sends an empty file field and the hidden id.
+        let body: Vec<u8> = []
+        body.push_str("--XBOUND\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n")
+        part(mut body, "photo_id", "", first.id)
+        body.push_str("--XBOUND--\r\n")
+        let again = app.modules.storage.parse_multipart(KIND, body.view_of())?
+        let .Some(same) = app.modules.storage.take_upload(again, "photo", OWNER, rules())? else { assert false; return }
+        assert same.id == first.id
+        assert refusal(try app.modules.storage.take_upload(again, "photo", OTHER, rules())) == "Choose a file."
+        let optional = rules()
+        optional.required = false
+        assert app.modules.storage.take_upload(again, "photo", OTHER, optional)? is .None
+        // A file that is already part of something else cannot be claimed a second time.
+        app.modules.storage.keep(first.id, OWNER)?
+        assert app.modules.storage.take_upload(again, "photo", OWNER, optional)? is .None
+    }
+}

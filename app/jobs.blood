@@ -154,7 +154,7 @@ pub fn finish(job: Job, result: Result<(), str>, now_ms: i64) needs { sql.Db, st
 }
 
 /// Runs up to `limit` due jobs and returns how many were attempted. Called by the worker.
-pub fn work(limit: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+pub fn work(limit: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
     let done: Result<u64, sql.Error> = try {
         let start = app.identity.now_ms()
         add_recurring(app.modules.recurring_jobs(), start)?

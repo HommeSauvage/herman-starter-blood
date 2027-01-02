@@ -8,6 +8,7 @@ test "note validation enforces title and body limits and re-renders drafts" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -100,6 +101,7 @@ test "note content is HTML-escaped and line breaks render as paragraphs" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {

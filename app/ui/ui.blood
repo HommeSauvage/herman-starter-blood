@@ -1,8 +1,8 @@
 /// UI kit entry point: pages. Everything a feature needs is in `app.ui`, split by file:
 ///
 ///   ui.blood          page, page_with, settings_page, auth_page, error pages, page_header
-///   forms.blood       input, field, textarea, select_field, checkbox, switch_field, submit,
-///                     link_button, hidden, confirm_form
+///   forms.blood       input, field, upload, textarea, select_field, checkbox, switch_field,
+///                     submit, link_button, hidden, confirm_form
 ///   components.blood  card, stat_card, badge, alert, data_table, cell, dialog, tabs, avatar,
 ///                     detail_list, progress, bar_chart, time_ago, empty_state, pagination
 ///   marketing.blood   hero, feature_grid, pricing_table, faq, cta for public pages

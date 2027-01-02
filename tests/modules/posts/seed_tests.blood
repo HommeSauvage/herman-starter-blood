@@ -16,6 +16,7 @@ test "migration 4001 creates the posts schema, defaults, unique slug, and indexe
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -65,6 +66,7 @@ test "posts seed creates two published posts and one draft idempotently" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -129,6 +131,7 @@ test "posts seed honors DEMO_EMAIL and DEMO_PASSWORD overrides" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
         std.sys.Env.Overlay(patch),
@@ -153,6 +156,7 @@ test "registry-order seeding creates posts after auth and stays idempotent" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -195,6 +199,7 @@ test "production seed never creates a demo user without explicit DEMO_PASSWORD" 
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(production_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
         std.sys.Env.Overlay(no_env),

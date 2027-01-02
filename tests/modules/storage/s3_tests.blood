@@ -1,0 +1,73 @@
+/// The S3 disk: AWS's published signature examples, and the requests it sends.
+namespace tests.modules.storage
+
+priv const AWS_KEY: str = "AKIAIOSFODNN7EXAMPLE"
+priv const AWS_SECRET: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+priv const AWS_HOST: str = "examplebucket.s3.amazonaws.com"
+priv const AWS_STAMP: str = "20130524T000000Z"
+priv const NOTHING: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// Examples from "Authenticating Requests: Using the Authorization Header" in the S3 API guide.
+test "signatures match the examples AWS publishes" {
+    let get = app.modules.storage.sign_v4(app.modules.storage.SignedRequest { method: "GET", path: "/test.txt", query: "", headers: [("host", AWS_HOST), ("range", "bytes=0-9"), ("x-amz-content-sha256", NOTHING), ("x-amz-date", AWS_STAMP)], sha256: NOTHING, stamp: AWS_STAMP }, "us-east-1", AWS_KEY, AWS_SECRET)
+    assert get == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    let body = std.enc.hex_32(std.crypto.sha256("Welcome to Amazon S3."))
+    let put = app.modules.storage.sign_v4(app.modules.storage.SignedRequest { method: "PUT", path: app.modules.storage.s3_path("test$$file.text"), query: "", headers: [("date", "Fri, 24 May 2013 00:00:00 GMT"), ("host", AWS_HOST), ("x-amz-content-sha256", body.clone()), ("x-amz-date", AWS_STAMP), ("x-amz-storage-class", "REDUCED_REDUNDANCY")], sha256: body, stamp: AWS_STAMP }, "us-east-1", AWS_KEY, AWS_SECRET)
+    assert put.ends_with("Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd")
+    let lifecycle = app.modules.storage.sign_v4(app.modules.storage.SignedRequest { method: "GET", path: "/", query: "lifecycle=", headers: [("host", AWS_HOST), ("x-amz-content-sha256", NOTHING), ("x-amz-date", AWS_STAMP)], sha256: NOTHING, stamp: AWS_STAMP }, "us-east-1", AWS_KEY, AWS_SECRET)
+    assert lifecycle.ends_with("Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543")
+    let list = app.modules.storage.sign_v4(app.modules.storage.SignedRequest { method: "GET", path: "/", query: "max-keys=2&prefix=J", headers: [("host", AWS_HOST), ("x-amz-content-sha256", NOTHING), ("x-amz-date", AWS_STAMP)], sha256: NOTHING, stamp: AWS_STAMP }, "us-east-1", AWS_KEY, AWS_SECRET)
+    assert list.ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+}
+
+test "the bucket goes in the host or in the path, and the secret is never sent" {
+    for path_style in [true, false] {
+        let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200u16 })
+        provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.Memory, app.config.Live(s3_config("https://s3.example.com", path_style)), http.Client.Stub(move stub) } {
+            app.db.migrate()?
+            let file = app.modules.storage.put(png("a"), app.modules.storage.NewFile { owner_id: OWNER })?
+            let sent = http.ClientStubCtrl.requests()[0u64].clone()
+            let origin = if path_style { "https://s3.example.com/photos" } else { "https://photos.s3.example.com" }
+            assert sent.url == "${origin}/${file.object_key}"
+            assert sent.headers.get("content-type") == .Some("image/png")
+            assert sent.headers.get("x-amz-content-sha256") == .Some(file.sha256)
+            let authorization = sent.headers.get("authorization") ?? ""
+            assert authorization.contains("Credential=AKIAEXAMPLE/")
+            assert authorization.contains("/eu-west-1/s3/aws4_request,SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date,")
+            assert !authorization.contains("made-up-secret")
+        }
+    }
+}
+
+test "answers from S3 become files, missing files, or errors without secrets" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.Memory, app.config.Live(s3_config("https://s3.example.com", true)), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 200u16 }))
+        let file = app.modules.storage.put(png("a"), app.modules.storage.NewFile { owner_id: OWNER })?
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 200u16, body: png("a") }))
+        assert app.modules.storage.get(file.id)? == png("a")
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 200u16, body: png("cut") }))
+        assert refusal(try app.modules.storage.get(file.id)).contains("instead of")
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 404u16 }))
+        assert refusal(try app.modules.storage.get(file.id)) == "not found"
+        assert !app.modules.storage.exists(file.id)?
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 403u16, body: std.bytes.of_str("<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code><Message>no</Message></Error>") }))
+        assert refusal(try app.modules.storage.get(file.id)) == "failed: S3 GET answered 403 AccessDenied"
+        // A deletion that S3 refuses keeps the row for the next try.
+        app.modules.storage.delete(file.id)?
+        assert rows() == 1i64
+    }
+}
+
+test "S3 without its settings, and a disk nobody knows, say what is missing" {
+    let config = s3_config("https://s3.example.com", true)
+    config.storage.secret_access_key = ""
+    config.storage.bucket = ""
+    assert app.config.storage_problem(config.storage) == "STORAGE_DISK=s3 also needs AWS_BUCKET, AWS_SECRET_ACCESS_KEY."
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.Memory, app.config.Live(config), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        assert refusal(try app.modules.storage.put(png("a"), app.modules.storage.NewFile {})).contains("AWS_BUCKET")
+        assert refusal(try app.modules.storage.put(png("a"), app.modules.storage.NewFile { disk: "ftp" })).contains("STORAGE_DISK")
+        assert rows() == 0i64
+    }
+}

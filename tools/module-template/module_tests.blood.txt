@@ -26,6 +26,7 @@ test "__ID__ can be created, edited, and deleted by their owner only" {
     provide {
         std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(app.config.Config { app_name: "Test", env: "local", port: 0u16, host: "127.0.0.1", db_path: ":memory:", app_url: "", root_dir: ".", trust_forwarded: false }),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site, http.Call.Loopback,
     } {
         app.db.migrate()?

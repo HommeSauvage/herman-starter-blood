@@ -8,6 +8,7 @@ test "member permissions are denied server-side without side effects" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -75,6 +76,7 @@ test "admins can rename, invite, revoke, and remove members but not delete or ch
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -146,6 +148,7 @@ test "admins cannot remove another admin and owner-only actions stay protected" 
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -194,6 +197,7 @@ test "owner role cannot be changed and the last owner cannot be removed" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -258,6 +262,7 @@ test "non-members cannot read or mutate teams and cross-team ids are rejected" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -344,6 +349,7 @@ test "mutations require an authenticated session and CSRF protection" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -399,6 +405,7 @@ test "a plain member can leave a team but cannot remove other members" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {

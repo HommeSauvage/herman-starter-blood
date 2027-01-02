@@ -275,6 +275,10 @@ form { margin: 0; }
 .field :is(input, select, textarea)[aria-invalid="true"] { border-color: var(--destructive); }
 .field :is(input, select, textarea):disabled { opacity: 0.5; cursor: not-allowed; }
 .error-text { color: var(--destructive); font-size: 0.8125rem; }
+.field input[type="file"] { padding: 0.3rem; cursor: pointer; }
+.field input[type="file"]::file-selector-button { margin-right: 0.75rem; padding: 0.25rem 0.65rem; border: 0; border-radius: var(--radius-sm); background: var(--secondary); color: var(--secondary-foreground); font: inherit; font-size: 0.8125rem; font-weight: 500; cursor: pointer; }
+.upload-current { display: flex; align-items: center; gap: 0.6rem; color: var(--muted-foreground); font-size: 0.8125rem; overflow-wrap: anywhere; }
+.upload-current img { flex: none; border-radius: var(--radius-md); object-fit: cover; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 1.1rem; }
 .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.75rem; }

@@ -1,0 +1,103 @@
+/// Opening files over HTTP: who may, with which address, and how browsers are told to treat them.
+namespace tests.modules.storage
+
+test "private files open for their owner only, public files for everyone" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs(), sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let owner = add_user(OWNER, 1u8)?
+        let other = add_user(OTHER, 9u8)?
+        let file = app.modules.storage.put(png("secret"), app.modules.storage.NewFile { owner_id: OWNER, name: "Café \"plan\".png" })?
+        let path = app.modules.storage.url(file.id)
+        let mine = open(path, owner)?
+        assert mine.status == 200u16
+        assert mine.body == png("secret")
+        assert mine.headers.get("content-type") == .Some("image/png")
+        assert mine.headers.get("x-content-type-options") == .Some("nosniff")
+        assert mine.headers.get("cache-control") == .Some("private, no-cache")
+        assert mine.headers.get("content-disposition") == .Some("inline; filename=\"Caf__ _plan_.png\"; filename*=UTF-8''Caf%C3%A9%20%22plan%22.png")
+        let missing = open("/storage/nothing", other)?
+        for token in [other, ""] {
+            let refused = open(path, token)?
+            assert refused.status == 404u16
+            assert refused.body == missing.body
+        }
+        let tag = mine.headers.get("etag") ?? ""
+        let cached = http.Call.execute(http.ClientRequest.get("http://app.test${path}").with_header("Cookie", "bw_session=${owner}")?.with_header("If-None-Match", tag)?)?
+        assert cached.status == 304u16
+        // Knowing the content does not open it.
+        assert http.Call.execute(http.ClientRequest.get("http://app.test${path}").with_header("If-None-Match", tag)?)?.status == 404u16
+        app.modules.storage.set_visibility(file.id, true)?
+        assert open(path, "")?.status == 200u16
+        app.modules.storage.delete(file.id)?
+        assert open(path, owner)?.status == 404u16
+    }
+}
+
+test "a file nobody owns is not open to people who are signed out" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs(), sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let file = app.modules.storage.put(png("x"), app.modules.storage.NewFile {})?
+        assert open(app.modules.storage.url(file.id), "")?.status == 404u16
+    }
+}
+
+test "a signed address opens one file until it expires, and cannot be changed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs(), sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let file = app.modules.storage.put(png("x"), app.modules.storage.NewFile { owner_id: OWNER })?
+        let second = app.modules.storage.put(png("y"), app.modules.storage.NewFile { owner_id: OWNER })?
+        let address = app.modules.storage.temporary_url(file.id, 60i64)?
+        assert open(address, "")?.status == 200u16
+        assert open(address.replace(file.id, second.id), "")?.status == 404u16
+        assert open(address.replace("expires=", "expires=9"), "")?.status == 404u16
+        let last = if address.ends_with("0") { "1" } else { "0" }
+        assert open("${address[0u64..address.len() - 1u64]}${last}", "")?.status == 404u16
+        assert open(address[0u64..address.len() - 1u64].clone(), "")?.status == 404u16
+        assert open("${app.modules.storage.url(file.id)}?expires=99999999999", "")?.status == 404u16
+        assert open(app.modules.storage.temporary_url(file.id, -1i64)?, "")?.status == 404u16
+        // The file's own end comes first.
+        let _ = sql"UPDATE stored_files SET expires_at_ms = 5 WHERE id = ${file.id}".exec()?
+        assert open(address, "")?.status == 404u16
+    }
+}
+
+test "only pictures open in the page, and nothing active is served as itself" {
+    for mime in ["text/html", "image/svg+xml", "text/xml", "application/postscript", "application/octet-stream", "something/new"] {
+        assert app.modules.storage.served_type(mime) == "application/octet-stream"
+        assert app.modules.storage.disposition("x", mime).starts_with("attachment;")
+    }
+    assert app.modules.storage.served_type("application/pdf") == "application/pdf"
+    assert app.modules.storage.disposition("", "application/pdf") == "attachment; filename=\"file.pdf\"; filename*=UTF-8''file.pdf"
+    assert app.modules.storage.disposition("a\r\nSet-Cookie: x=1", "image/png").contains("filename=\"a__Set-Cookie: x=1\"; filename*=UTF-8''a%0D%0ASet-Cookie%3A%20x%3D1")
+    for key in ["../x", "/etc/passwd", "files/../../x", "files//x", "", "files/%2e%2e/x", "files\\x"] { assert !app.modules.storage.key_is_safe(key) }
+}
+
+test "the development page uploads, refuses, and deletes, and production does not have it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs(), sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let owner = add_user(OWNER, 1u8)?
+        let body: Vec<u8> = []
+        part(mut body, "file", "../../evil.png", png("x").view_of())
+        body.push_str("--XBOUND--\r\n")
+        assert post_multipart("/dev/storage", owner, body)?.status == 303u16
+        let page = open("/dev/storage", owner)?
+        assert page.text()?.contains("evil.png")
+        assert !page.text()?.contains("../")
+        let bad: Vec<u8> = []
+        part(mut bad, "file", "photo.png", "<svg onload=\"alert(1)\"/>")
+        bad.push_str("--XBOUND--\r\n")
+        let refused = post_multipart("/dev/storage", owner, bad)?
+        assert refused.status == 422u16
+        assert refused.text()?.contains("This type of file is not accepted.")
+        // Beyond twice the limit the server stops reading.
+        let huge: Vec<u8> = Vec.filled(21_100_000u64, 'x')
+        assert post_multipart("/dev/storage", owner, huge)?.status == 413u16
+        assert rows() == 1i64
+    }
+    let production = test_config()
+    production.env = "production"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.MemFs(), sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(production), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert open("/dev/storage", "")?.status == 404u16
+    }
+}

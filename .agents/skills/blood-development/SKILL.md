@@ -50,7 +50,7 @@ Run the compiler through the scripts. They take a lock, because one compile uses
 
 ```blood
 // Module handler: never fails; every error becomes a response.
-pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } { ... }
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } { ... }
 
 // Helper that can fail: name the exact error set.
 priv fn server_error(context: str, e: sql.Error) -> http.Response needs { std.sys.Stdio } {
@@ -64,10 +64,11 @@ priv fn server_error(context: str, e: sql.Error) -> http.Response needs { std.sy
   `app.config.AppConfig`). A function may only call what its `needs` row (or its callers' ambient
   stack) provides; tests and `main` wire layers with `provide { ... } { ... }`.
 - A module's exports have fixed `needs` lists (see `blood-modules`), and its own functions can use
-  only what those provide. `std.sys.Host` and `http.Client.Host` can be provided only in `main` or a
+  only what those provide. `std.sys.Host` and the TLS layers can be provided only in `main` or a
   test. The database cannot be shared with a background task. Services available: `std.sys.Host`,
   `sql.sqlite.Open/Memory`, `web.auth.sql.Store`, `crypto.awslc.Sys`, `crypto.awslc.Live`,
-  `app.config.Live(cfg)`, `app.routes.Site`, plus `http.Client.Host` inside `work()`.
+  `app.config.Live(cfg)`, `http.Client` (HTTPS in the app, `http.Client.Stub` in tests), and
+  `app.routes.Site`. An HTTP call in a handler holds up every other request: prefer a job.
 - Catch specific variants first, then a fallback; never swallow errors silently. `catch` guards
   are pure (no assignment, mutation, `needs` calls, or `fail`).
 - Handlers catch their own failures and return branded HTML:

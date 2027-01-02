@@ -4,7 +4,7 @@ namespace app.tests.auth_verify
 
 test "auth production without mail disables registration and creates no accounts" {
     let seed_env = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
         app.db.migrate()?
         let page = app.tests.auth_support.get("/register", "")?
         assert page.status == 503u16
@@ -26,7 +26,7 @@ test "auth production without mail disables registration and creates no accounts
 }
 
 test "auth production with mail queues verification, hides tokens from HTML, and verifies" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let page = app.tests.auth_support.get("/register", "")?
         assert page.status == 200u16
@@ -85,7 +85,7 @@ test "auth production with mail queues verification, hides tokens from HTML, and
 }
 
 test "auth local without mail keeps the dev verification link and still blocks reset honestly" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.no_mail_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.no_mail_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let made = app.tests.auth_support.register("Local User", "local@example.com", "Violet-Canyon-42")?
         assert made.status == 303u16
@@ -111,7 +111,7 @@ test "auth local without mail keeps the dev verification link and still blocks r
 }
 
 test "auth login sends unverified users to /verify-email and verified users to the dashboard" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let made = app.tests.auth_support.register("New User", "new@example.com", "Violet-Canyon-42")?
         let token = app.tests.auth_support.query_param(app.tests.auth_support.location_of(made), "dev")
@@ -144,7 +144,7 @@ test "auth login sends unverified users to /verify-email and verified users to t
 }
 
 test "auth verification never verifies the wrong signed-in user, is single-use, and expires" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let alice = app.tests.auth_support.register("Alice", "alice@example.com", "Violet-Canyon-42")?
         let alice_cookie = app.tests.auth_support.cookie_of(alice)
@@ -184,7 +184,7 @@ test "auth verification never verifies the wrong signed-in user, is single-use, 
 }
 
 test "auth verification resend requires CSRF, is throttled 60s, and rotates tokens" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let made = app.tests.auth_support.register("Resend User", "resend@example.com", "Violet-Canyon-42")?
         let cookie = app.tests.auth_support.cookie_of(made)
@@ -217,7 +217,7 @@ test "auth verification resend requires CSRF, is throttled 60s, and rotates toke
 }
 
 test "auth email change resets verification, invalidates old tokens, queues new mail, and alerts" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
         let uid = app.tests.auth_support.user_id_of("alice@example.com")
@@ -251,7 +251,7 @@ test "auth email change resets verification, invalidates old tokens, queues new 
 
 test "auth production without mail blocks email changes but allows name changes" {
     let seed_env = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let cookie = app.tests.auth_support.login_cookie("demo@example.com", "password123")?

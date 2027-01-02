@@ -1,0 +1,87 @@
+/// Shared helpers for the storage tests. Files go to an in-memory disk; no test touches a real one.
+namespace tests.modules.storage
+
+priv const OWNER: str = "u_owner"
+priv const OTHER: str = "u_other"
+
+priv fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Storage Test",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+        app_key: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        storage: app.config.StorageConfig { local_dir: "vault" },
+    }
+}
+
+/// An S3 disk with made-up credentials.
+priv fn s3_config(endpoint: str, path_style: bool) -> app.config.Config {
+    let config = test_config()
+    config.storage = app.config.StorageConfig {
+        disk: "s3", local_dir: "vault", bucket: "photos", s3_region: "eu-west-1", endpoint: endpoint.clone(),
+        access_key_id: "AKIAEXAMPLE", secret_access_key: "made-up-secret", path_style, prefix: "my-app",
+    }
+    config
+}
+
+/// The smallest files that are recognised as their type.
+priv fn png(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x89u8, 'P', 'N', 'G', 13u8, 10u8, 0x1au8, 10u8]
+    out.push_str(text)
+    out
+}
+
+priv fn rules() -> app.modules.storage.Rules {
+    app.modules.storage.Rules { max_bytes: 1_000u64, types: ["image/png".clone(), "image/jpeg".clone()] }
+}
+
+priv fn add_user(id: str, seed: u8) -> str needs { sql.Db, web.auth.Store } fails { sql.Error, web.auth.Error } {
+    let now = 1_700_000_000_000i64
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${id}, ${"${id}@example.com"}, 'x', ${now}, ${now})".exec()?
+    let entropy: Vec<u8> = []
+    for i in 0u64..32u64 { entropy.push(seed.wrapping_add(i.to_u8())) }
+    let minted = web.auth.mint_token(entropy)?
+    web.auth.Store.put_session(web.auth.Session { id: "s_${id}", user_id: id.clone(), token_hash: minted.hash_hex.clone(), created_at_ms: now, expires_at_ms: 4_000_000_000_000i64 })?
+    minted.raw
+}
+
+/// GET as a signed-in person, or as a guest when `token` is empty.
+priv fn open(path: str, token: str) -> http.ClientResponse needs { http.Call } fails { http.InvalidHeader, http.ClientError } {
+    let request = http.ClientRequest.get("http://app.test${path}")
+    if !token.is_empty() { request = request.with_header("Cookie", "bw_session=${token}")? }
+    http.Call.execute(request)?
+}
+
+/// One part of a multipart body. An empty `file` makes a text field.
+priv fn part(mut body: Vec<u8>, field: str, file: str, content: [u8]) {
+    body.push_str("--XBOUND\r\nContent-Disposition: form-data; name=\"${field}\"")
+    if !file.is_empty() { body.push_str("; filename=\"${file}\"\r\nContent-Type: image/png") }
+    body.push_str("\r\n\r\n")
+    body.append_copy(content.to_vec())
+    body.push_str("\r\n")
+}
+
+priv fn post_multipart(path: str, token: str, body: Vec<u8>) -> http.ClientResponse needs { http.Call } fails { http.InvalidHeader, http.ClientError } {
+    let request = http.ClientRequest.post("http://app.test${path}")
+        .with_header("Cookie", "bw_session=${token}")?
+        .with_header("Origin", "http://app.test")?
+        .with_header("Content-Type", "multipart/form-data; boundary=XBOUND")?
+    http.Call.execute(request.with_bytes_body(body.clone()))?
+}
+
+priv fn rows() -> i64 needs { sql.Db } { sql"SELECT COUNT(*) FROM stored_files".scalar<i64>() ?? -1i64 }
+
+/// Why a call was refused; "" when it was not.
+priv fn refusal<T>(result: Result<T, app.modules.storage.Error>) -> str {
+    match result {
+        .Err(.Refused { message }) => message.clone(),
+        .Err(.NotFound) => "not found",
+        .Err(.Failed { detail }) => "failed: ${detail}",
+        .Ok(_) => "",
+    }
+}

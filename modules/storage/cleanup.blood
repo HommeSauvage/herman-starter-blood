@@ -1,0 +1,56 @@
+/// Removing expired files. A row is deleted only after its bytes are gone, so a run that stops
+/// half way, or a disk that is down, leaves work for the next run instead of lost files.
+namespace app.modules.storage
+
+pub const CLEANUP: str = "storage.cleanup"
+
+/// After a failed removal, wait this long before trying that file again.
+pub const RETRY_MS: i64 = 3_600_000i64
+/// One run stops starting new work after a minute, so other jobs and mail are not held up.
+priv const RUN_MS: i64 = 60_000i64
+
+@derive(sql.Row)
+priv struct Due {
+    pub id: str
+    pub disk: str
+    pub object_key: str
+}
+
+/// Removes every expired file, and reports the ones it could not. Safe to run at any time.
+priv fn clean_up() -> Result<(), str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let started = app.identity.now_ms()
+    while app.identity.now_ms() - started < RUN_MS {
+        let now = app.identity.now_ms()
+        let rows: Vec<Due> = sql"SELECT id, disk, object_key FROM stored_files WHERE expires_at_ms > 0 AND expires_at_ms <= ${now} AND retry_at_ms <= ${now} ORDER BY expires_at_ms LIMIT 50".query_as<Due>() catch { e => return .Err("${e}") }
+        if rows.is_empty() { break }
+        for i in 0..rows.len() {
+            let problem = purge(rows[i], app.identity.now_ms()) catch { e => return .Err("${e}") }
+            if !problem.is_empty() { std.sys.Stdio.eprintln("storage: could not remove file ${rows[i].id}, trying again in an hour: ${problem}") }
+        }
+    }
+    .Ok(())
+}
+
+priv fn due_where_id(id: str) -> Vec<Due> needs { sql.Db } fails { Error } {
+    sql"SELECT id, disk, object_key FROM stored_files WHERE (id = ${id} OR parent_id = ${id}) AND expires_at_ms = ${DELETED}".query_as<Due>() catch { e => fail database_error(e) }
+}
+
+/// Removes the bytes and then the row; files made from this one become due themselves. Returns why
+/// the disk refused, or an empty text, and fails only when the database does.
+priv fn purge(row: Due, now: i64) -> str needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs, app.config.AppConfig } fails { sql.Error } {
+    let removed: Result<(), Error> = try { disk_delete(row.disk, row.object_key)? }
+    let problem = match removed {
+        .Ok(_) => "",
+        .Err(.Failed { detail }) => detail,
+        .Err(_) => "unexpected answer from the disk",
+    }
+    if !problem.is_empty() {
+        let _ = sql"UPDATE stored_files SET retry_at_ms = ${now + RETRY_MS} WHERE id = ${row.id}".exec()?
+        return problem
+    }
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"UPDATE stored_files SET expires_at_ms = ${DELETED}, name = '' WHERE parent_id = ${row.id}")?
+        let _ = tx.exec(sql"DELETE FROM stored_files WHERE id = ${row.id}")?
+    }?
+    ""
+}

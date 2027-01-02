@@ -1,0 +1,22 @@
+/// Who may open a file: everyone when it is public, otherwise its owner. Everyone else gets the
+/// same 404 as for a file that does not exist.
+namespace app.modules.storage
+
+priv struct FilePolicy {}
+
+impl app.authz.Policy for FilePolicy {
+    fn view(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        if resource.is_public { return app.authz.allow() }
+        if actor.is_authenticated() && actor.id == resource.owner_id { return app.authz.allow() }
+        app.authz.not_found()
+    }
+}
+
+pub fn register_policies(mut gate: app.authz.Gate) {
+    gate.define("storage.file", app.authz.VIEW, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => FilePolicy.view(a, r) })
+}
+
+priv fn may_open(user: Option<app.identity.User>, file: File) -> bool {
+    let resource = app.authz.Resource { kind: "storage.file", id: file.id.clone(), owner_id: file.owner_id.clone(), is_public: file.is_public }
+    app.modules.gate().allows(app.authz.Actor.from_optional(user), app.authz.VIEW, resource)
+}

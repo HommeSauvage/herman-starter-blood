@@ -96,6 +96,8 @@ v.el("form") { v =>
 
 - `field` is the short form. `input` takes a struct and adds `hint`, `placeholder`, `autocomplete`,
   `autofocus`, and `id`. Labels, error text, and ARIA attributes are wired for you.
+- `upload(mut v, app.ui.Upload { label, name, accept, hint, error, ... })` is the file field. Its form
+  needs `enctype="multipart/form-data"`. See `blood-storage`.
 - Also: `textarea`, `checkbox(label, name, value, checked, hint)`, `switch_field(label, name,
   checked, hint)`, `hidden(name, value)`, `submit_as(label, class)`.
 - There is no CSRF field. The guard checks where the POST came from.

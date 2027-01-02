@@ -60,7 +60,7 @@ test "a job is saved, hidden while it runs, retried with growing pauses, and the
 }
 
 test "the worker reports a job nobody runs, and gives up on one that kills it every time" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.MemFs(), std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
         app.db.migrate()?
         app.jobs.add("nobody.task", "x")?
         assert app.jobs.work(10u64) == 1u64

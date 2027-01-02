@@ -2,7 +2,7 @@
 namespace app.tests.auth_settings
 
 test "auth profile settings validate, normalize, enforce uniqueness, and stay owner-scoped" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie_a = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
         let cookie_b = app.tests.auth_support.register_verified_cookie("Bob", "bob@example.com", "Amber-Falcon-77")?
@@ -110,7 +110,7 @@ test "auth profile settings validate, normalize, enforce uniqueness, and stay ow
 }
 
 test "auth security change password checks current password, revokes other sessions, and alerts" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let c1 = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
         let c2 = app.tests.auth_support.login_cookie("alice@example.com", "Violet-Canyon-42")?
@@ -180,7 +180,7 @@ test "auth security change password checks current password, revokes other sessi
 }
 
 test "auth sign-out-all deletes every session for its owner only and logout ends one session" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let ca1 = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
         let ca2 = app.tests.auth_support.login_cookie("alice@example.com", "Violet-Canyon-42")?
@@ -225,7 +225,7 @@ test "auth sign-out-all deletes every session for its owner only and logout ends
 }
 
 test "auth session isolation: tampered cookies fail, expired sessions redirect, mutations stay owner-scoped" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let ca = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
         let cb = app.tests.auth_support.register_verified_cookie("Bob", "bob@example.com", "Amber-Falcon-77")?

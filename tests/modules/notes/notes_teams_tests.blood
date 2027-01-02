@@ -9,6 +9,7 @@ test "team notes are visible to members and denied to non-members" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -142,6 +143,7 @@ test "team create validates membership and edits keep visibility fixed" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -223,6 +225,7 @@ test "orphaned team notes fall back to the author as former team" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -344,6 +347,7 @@ test "delete confirmation requires confirm=delete and CSRF" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {

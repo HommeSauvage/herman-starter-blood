@@ -23,7 +23,7 @@ from it, or from `tests/modules/notes/`.
 
 ```blood
 test "invoices: another user gets 404" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let alice = sign_in("u_alice")?
         ...
@@ -36,6 +36,9 @@ test "invoices: another user gets 404" {
   router and returns `.status`, `.header("location")`, and `.text()?`.
 - A signed-in request needs the header `Cookie: bw_session=<token>`. A POST also needs
   `Origin: http://app.test`.
+- `http.Client.Stub` answers calls to other services. Give it replies with
+  `http.ClientStubCtrl.on_get(path, 200u16, "...")`, and read what was sent with
+  `http.ClientStubCtrl.requests()`. Without a reply, a call fails.
 - Files with the same `namespace` share helpers. Look at the other files in the folder first.
 - Set `mail_transport` in the test config: `"log"` for working email, `"none"` for none.
 - For time, change the stored timestamp or provide `std.sys.Clock.Fixed`. Do not sleep.

@@ -68,7 +68,7 @@ priv fn owner_only(actor: app.authz.Actor, r: app.authz.Resource) -> app.authz.D
     if actor.is_authenticated() && actor.id == r.owner_id { app.authz.allow() } else { app.authz.not_found() }
 }
 
-pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
     match req.route_id() {
         LIST => handle_list(req),
         NEW => handle_new(req),

@@ -1,0 +1,138 @@
+/// The S3 disk: PUT, GET, HEAD, and DELETE of one object, signed with AWS Signature Version 4.
+/// Works with AWS S3, Cloudflare R2, MinIO, and other services that speak the same protocol.
+/// Objects are private: people get them through this app, which checks who is asking.
+///
+/// These calls wait for the network, and the web server answers one request at a time, so a slow
+/// bucket slows every page. The limits below keep that bounded.
+namespace app.modules.storage
+
+priv const S3_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 15_000u64, total_ms: 30_000u64, idle_ms: 10_000u64 }
+/// sha256 of an empty body.
+priv const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+priv fn s3_put(key: str, move bytes: Vec<u8>, mime: str, sha256: str) needs { http.Client, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    let request = s3_request(.Put, key, [("content-type".clone(), mime.clone())], sha256)?
+    let response = s3_send(request.with_bytes_body(move bytes))?
+    if response.status != 200u16 { fail s3_error("PUT", response) }
+}
+
+priv fn s3_get(key: str, size: u64) -> Vec<u8> needs { http.Client, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    let request = s3_request(.Get, key, [], EMPTY_SHA256)?
+    // Room for an XML error when the file is small.
+    let response = s3_send(request.with_max_response_bytes(size + 65_536u64))?
+    if response.status == 404u16 { fail .NotFound }
+    if response.status != 200u16 { fail s3_error("GET", response) }
+    if response.body.len() != size { fail .Failed { detail: "S3 GET returned ${response.body.len()} bytes instead of ${size}" } }
+    response.body
+}
+
+priv fn s3_exists(key: str) -> bool needs { http.Client, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    let response = s3_send(s3_request(.Head, key, [], EMPTY_SHA256)?)?
+    if response.status == 404u16 { return false }
+    if response.status != 200u16 { fail s3_error("HEAD", response) }
+    true
+}
+
+/// S3 answers 204 whether or not the object existed.
+priv fn s3_delete(key: str) needs { http.Client, std.sys.Clock, app.config.AppConfig } fails { Error } {
+    let response = s3_send(s3_request(.Delete, key, [], EMPTY_SHA256)?)?
+    if response.status != 204u16 && response.status != 200u16 && response.status != 404u16 { fail s3_error("DELETE", response) }
+}
+
+priv fn s3_send(move request: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { Error } {
+    http.Client.execute(request.with_timeout(S3_TIMEOUT)) catch { e => fail .Failed { detail: "S3 request failed: ${e.describe()}" } }
+}
+
+/// Only the status and the service's own error code, such as AccessDenied, reach the log.
+priv fn s3_error(method: str, response: http.ClientResponse) -> Error {
+    let body = std.text.from_utf8_lossy(response.body.view_of())
+    let start = body.find("<Code>") catch { _ => return .Failed { detail: "S3 ${method} answered ${response.status}" } }
+    let end = body.find("</Code>") catch { _ => return .Failed { detail: "S3 ${method} answered ${response.status}" } }
+    let code = if end > start + 6u64 && end < start + 70u64 { body[start + 6u64..end].clone() } else { "" }
+    .Failed { detail: "S3 ${method} answered ${response.status} ${code}" }
+}
+
+priv fn s3_request(method: http.Method, key: str, extra: Vec<(str, str)>, sha256: str) -> http.ClientRequest needs { std.sys.Clock, app.config.AppConfig } fails { Error } {
+    let settings = app.config.AppConfig.storage()
+    settings.disk = "s3"
+    let problem = app.config.storage_problem(settings)
+    if !problem.is_empty() { fail .Failed { detail: problem } }
+    // storage_problem has checked that the endpoint starts with http:// or https://.
+    let scheme = if settings.endpoint.starts_with("https://") { "https" } else { "http" }
+    let authority = settings.endpoint[scheme.len() + 3u64..].clone().trim_matches("/").clone()
+    let host = if settings.path_style { authority } else { "${settings.bucket}.${authority}" }
+    let path = if settings.path_style { s3_path("${settings.bucket}/${key}") } else { s3_path(key) }
+    let stamp = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%dT%H%M%SZ")
+    let headers = extra.clone()
+    headers.push(("host", host.clone()))
+    headers.push(("x-amz-content-sha256", sha256.clone()))
+    headers.push(("x-amz-date", stamp.clone()))
+    let authorization = sign_v4(SignedRequest { method: method_name(method), path: path.clone(), query: "", headers: headers.clone(), sha256: sha256.clone(), stamp }, settings.s3_region, settings.access_key_id, settings.secret_access_key)
+    let built: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let request = http.ClientRequest.new(method, "${scheme}://${host}${path}")
+        for i in 0..headers.len() {
+            // The client writes Host itself, from the address.
+            if headers[i].0 != "host" { request = request.with_header(headers[i].0, headers[i].1)? }
+        }
+        request.with_header("authorization", authorization)?
+    }
+    match built {
+        .Ok(request) => request,
+        .Err(_) => fail .Failed { detail: "the S3 settings hold a character that a header cannot" },
+    }
+}
+
+priv fn method_name(method: http.Method) -> str {
+    match method {
+        .Put => "PUT",
+        .Head => "HEAD",
+        .Delete => "DELETE",
+        _ => "GET",
+    }.clone()
+}
+
+/// A path the way the signature wants it: each part percent-encoded, slashes kept.
+pub fn s3_path(key: str) -> str {
+    let out = ""
+    let parts = key.split("/")
+    for i in 0..parts.len() {
+        out.push("/")
+        std.url.encode_component(mut out, parts[i])
+    }
+    out
+}
+
+pub struct SignedRequest {
+    pub method: str
+    /// Already encoded, as s3_path returns it.
+    pub path: str
+    /// Already encoded, with its parameters in alphabetical order.
+    pub query: str
+    /// Lowercase names, in alphabetical order.
+    pub headers: Vec<(str, str)>
+    pub sha256: str
+    /// The time, as 20130524T000000Z.
+    pub stamp: str
+}
+
+/// The Authorization header for a request (AWS Signature Version 4, header form).
+pub fn sign_v4(request: SignedRequest, aws_region: str, access_key_id: str, secret_access_key: str) -> str {
+    let header_lines = ""
+    let names = ""
+    for i in 0..request.headers.len() {
+        let (name, value) = request.headers[i]
+        header_lines.push("${name}:${value.trim()}\n")
+        if i > 0u64 { names.push(";") }
+        names.push(name)
+    }
+    let canonical = "${request.method}\n${request.path}\n${request.query}\n${header_lines}\n${names}\n${request.sha256}"
+    let day = request.stamp[0u64..8u64].clone()
+    let scope_text = "${day}/${aws_region}/s3/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n${request.stamp}\n${scope_text}\n${std.enc.hex_32(std.crypto.sha256(canonical))}"
+    let day_key = std.crypto.hmac_sha256("AWS4${secret_access_key}", day)
+    let region_key = std.crypto.hmac_sha256(day_key, aws_region)
+    let service_key = std.crypto.hmac_sha256(region_key, "s3")
+    let signing_key = std.crypto.hmac_sha256(service_key, "aws4_request")
+    let signature = std.enc.hex_32(std.crypto.hmac_sha256(signing_key, to_sign))
+    "AWS4-HMAC-SHA256 Credential=${access_key_id}/${scope_text},SignedHeaders=${names},Signature=${signature}"
+}

@@ -4,7 +4,7 @@ namespace app.tests.auth_next
 const ALICE_PW: str = "Violet-Canyon-42"
 
 test "auth login honors safe local next paths and rejects off-site targets" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let page = app.tests.auth_support.get("/login?next=%2Fsettings%2Fprofile", "")?
@@ -34,7 +34,7 @@ test "auth login honors safe local next paths and rejects off-site targets" {
 }
 
 test "auth next survives registration, unverified login, and resend/verification" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let made = app.tests.auth_support.post("/register", app.tests.auth_support.form_of_register_next("Invitee", "invitee@example.com", ALICE_PW, "/invitations/abc-123"), "")?
         assert made.status == 303u16
@@ -74,7 +74,7 @@ test "auth next survives registration, unverified login, and resend/verification
 }
 
 test "auth next survives the two-factor challenge" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", ALICE_PW)?
         let fixture = app.tests.auth_support.enable_two_factor_for(cookie, ALICE_PW)?

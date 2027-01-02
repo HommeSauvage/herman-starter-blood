@@ -48,6 +48,50 @@ pub fn input(mut v: web.View<()>, f: Input) {
     }
 }
 
+/// A file field. Its form needs method="post" and enctype="multipart/form-data":
+///   upload(mut v, app.ui.Upload { label: "Photo", name: "photo", accept: "image/jpeg,image/png" })
+pub struct Upload {
+    pub label: str
+    pub name: str
+    /// Types the file picker offers, separated by commas. The server must check the file itself.
+    pub accept: str = ""
+    pub hint: str = ""
+    pub error: str = ""
+    pub required: bool = false
+    /// A file that is already stored: it is sent back as `<name>_id`, so a form that is shown again
+    /// with errors keeps the file somebody chose.
+    pub file_id: str = ""
+    pub file_name: str = ""
+    /// Shows the stored file when it is a picture.
+    pub preview_url: str = ""
+}
+
+pub fn upload(mut v: web.View<()>, f: Upload) {
+    let current = if f.file_name.is_empty() { "A file" } else { f.file_name.clone() }
+    v.el("div") { v =>
+        v.attr("class", "field")
+        draw_label(mut v, f.label, f.name)
+        if !f.file_id.is_empty() {
+            v.el("div") { v =>
+                v.attr("class", "upload-current")
+                if !f.preview_url.is_empty() {
+                    v.el("img") { v => v.attr("src", f.preview_url.clone()); v.attr("alt", ""); v.attr("width", "48"); v.attr("height", "48") }
+                }
+                v.el("span") { v => v.text("${current} is attached. Choose another to replace it.") }
+            }
+            hidden(mut v, "${f.name}_id", f.file_id)
+        }
+        v.el("input") { v =>
+            v.attr("id", f.name.clone())
+            v.attr("name", f.name.clone())
+            v.attr("type", "file")
+            if !f.accept.is_empty() { v.attr("accept", f.accept.clone()) }
+            control_attrs(mut v, f.name, f.hint, f.error, f.required && f.file_id.is_empty())
+        }
+        draw_help(mut v, f.name, f.hint, f.error)
+    }
+}
+
 /// Positional shorthand for `input`.
 pub fn field(mut v: web.View<()>, label: str, name: str, kind: str, value: str, error: str, required: bool) {
     input(mut v, Input { label: label.clone(), name: name.clone(), kind: kind.clone(), value: value.clone(), error: error.clone(), required })

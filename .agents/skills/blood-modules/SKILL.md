@@ -89,7 +89,8 @@ when a module is there, use `app.modules.installed("passkeys")`.
 | `validate` | Checks the lock, the registry, dependencies, and route ids |
 | `remove <id> --yes` | Deletes a module's files. Add `--force` if you changed them since the last `lock`. Tables and rows stay |
 
-Remove `notes` before `teams`. `auth`, `mail`, and `notifications` support the others, so keep them
+Remove `notes` before `teams`. Remove `storage` when the app handles no files; files already stored
+stay where they are. `auth`, `mail`, and `notifications` support the others, so keep them
 unless the app has no accounts.
 
 Never edit `app/modules.blood` or `modules.lock.json` by hand.

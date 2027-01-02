@@ -8,6 +8,7 @@ test "team deletion requires the typed team name and leaves non-team rows intact
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -102,6 +103,7 @@ test "delete confirmation matches the current team name after a rename" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -132,6 +134,7 @@ test "member removal and self-leave require explicit confirmation" {
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {
@@ -216,6 +219,7 @@ test "invitation revocation requires explicit confirmation and stays team-scoped
         web.auth.sql.Store,
         crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
         app.routes.Site,
         http.Call.Loopback,
     } {

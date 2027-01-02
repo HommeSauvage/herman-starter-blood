@@ -1,0 +1,117 @@
+/// Sending files to browsers, and the addresses that lead to them.
+namespace app.modules.storage
+
+/// The address of a file. A public file opens for everyone, a private one only for its owner.
+pub fn url(id: str) -> str { "/storage/${id}" }
+
+/// An address that opens the file for anyone who has it, for `seconds` from now. Use it for a link
+/// in an email, or to show a private file to somebody the app has already checked.
+pub fn temporary_url(id: str, seconds: i64) -> str needs { std.sys.Clock, app.config.AppConfig } fails { Error } {
+    let expires_at = app.identity.now_ms() / 1_000i64 + seconds
+    "${url(id)}?expires=${expires_at}&signature=${url_signature(id, expires_at)?}"
+}
+
+/// GET /storage/{id}.
+priv fn handle_file(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let id = req.param(0u64) ?? ""
+    let file = find(id) catch { e => return error_response("open ${id}", e) }
+    if !has_valid_signature(req, id) && !may_open(app.identity.current_user(req), file) { return not_found_page() }
+    send(req, file)
+}
+
+/// Answers a request with a file, for a feature with rules of its own, such as files shared with a
+/// team. It does not check who is asking: do that first.
+pub fn respond(req: http.Request, id: str) -> http.Response needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let file = find(id) catch { e => return error_response("open ${id}", e) }
+    send(req, file)
+}
+
+priv fn send(req: http.Request, file: File) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let tag = "\"${file.sha256}\""
+    // no-cache keeps a copy but asks every time, so a deleted or expired file is gone at once.
+    let cache = if file.is_public { "public, no-cache" } else { "private, no-cache" }
+    let known = req.header("If-None-Match") ?? ""
+    if known.contains(tag) { return http.Response.empty(304u16).with_header("ETag", tag).with_header("Cache-Control", cache) }
+    let bytes = read(file) catch { e => return error_response("read ${file.id}", e) }
+    http.Response.bytes(200u16, move bytes)
+        .with_content_type(served_type(file.mime))
+        .with_header("Content-Disposition", disposition(file.name, file.mime))
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        .with_header("ETag", tag)
+        .with_header("Cache-Control", cache)
+}
+
+/// The Content-Type to send. Anything a browser could run as part of this site (HTML, SVG, XML) or
+/// does not know is sent as plain bytes.
+pub fn served_type(mime: str) -> str {
+    if opens_in_page(mime) || mime == "application/pdf" || mime == "application/zip" || mime.starts_with("audio/") || mime.starts_with("video/") { return mime.clone() }
+    if mime == "text/plain" { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+/// Pictures open in the page; everything else is a download.
+priv fn opens_in_page(mime: str) -> bool {
+    mime == "image/jpeg" || mime == "image/png" || mime == "image/gif" || mime == "image/webp" || mime == "image/avif"
+}
+
+/// Content-Disposition with the original name twice: an ASCII version for old programs, and the
+/// real one percent-encoded, so no name can add a header or end the quotes.
+pub fn disposition(name: str, mime: str) -> str {
+    let kind = if opens_in_page(mime) { "inline" } else { "attachment" }
+    let shown = if name.is_empty() { "file${extension(mime)}" } else { name.clone() }
+    let plain: Vec<u8> = []
+    for i in 0..shown.len() {
+        let b = shown.byte(i)
+        plain.push_byte(if b < 32u8 || b > 126u8 || b == '"' || b == '\\' || b == '%' { '_' } else { b })
+    }
+    let encoded = ""
+    std.url.encode_component(mut encoded, shown)
+    "${kind}; filename=\"${std.text.from_utf8_lossy(plain.view_of())}\"; filename*=UTF-8''${encoded}"
+}
+
+// --- signed addresses ----------------------------------------------------------------
+
+priv fn url_signature(id: str, expires_at: i64) -> str needs { app.config.AppConfig } fails { Error } {
+    let app_key = app.config.AppConfig.app_key()
+    if app_key.is_empty() { fail .Failed { detail: "APP_KEY is needed to sign addresses" } }
+    // A key of its own, so a signature can never stand for something else APP_KEY protects.
+    let key = std.crypto.hmac_sha256(app_key, "storage temporary url")
+    std.enc.hex_32(std.crypto.hmac_sha256(key, "${id}\n${expires_at}"))
+}
+
+priv fn has_valid_signature(req: http.Request, id: str) -> bool needs { std.sys.Clock, app.config.AppConfig } {
+    let query = http.Form.parse(std.text.from_utf8_lossy(req.query()))
+    let given = http.Form.get_cloned(query, "signature") ?? ""
+    let expires_at = std.num.parse_i64(http.Form.get_cloned(query, "expires") ?? "") ?? 0i64
+    if given.len() != 64u64 || expires_at <= app.identity.now_ms() / 1_000i64 { return false }
+    let expected = url_signature(id, expires_at) catch { _ => return false }
+    std.crypto.ct_eq(given, expected)
+}
+
+// --- errors --------------------------------------------------------------------------
+
+/// What to tell a person about a failed call, for a form's error text. The detail of a failure
+/// goes to the log instead.
+pub fn problem(error: Error) -> str needs { std.sys.Stdio } {
+    match error {
+        .Refused { message } => message.clone(),
+        .NotFound => "The file is no longer available. Choose it again.",
+        .Failed { detail } => {
+            std.sys.Stdio.eprintln("storage: ${detail}")
+            "The file could not be saved. Please try again."
+        },
+    }
+}
+
+priv fn not_found_page() -> http.Response { app.ui.error_page(404u16, "Not found", "The file does not exist.") }
+
+priv fn error_response(action: str, error: Error) -> http.Response needs { std.sys.Stdio } {
+    match error {
+        .Failed { detail } => {
+            std.sys.Stdio.eprintln("storage: ${action}: ${detail}")
+            app.ui.error_page(500u16, "Something went wrong", "The file could not be opened. Please try again.")
+        },
+        _ => not_found_page(),
+    }
+}

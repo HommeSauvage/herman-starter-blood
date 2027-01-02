@@ -3,7 +3,7 @@
 namespace app.tests.auth_reset
 
 test "auth forgot password local+mail: generic dev link, hashed single-use token, 60s throttle" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let resp = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("DEMO@Example.com"), "")?
@@ -80,7 +80,7 @@ test "auth forgot password local+mail: generic dev link, hashed single-use token
 
 test "auth production reset with mail: generic response, no token leak, queued absolute link, reset works" {
     let seed_env = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         assert app.tests.auth_support.outbox_count() == 0i64
@@ -161,7 +161,7 @@ test "auth production reset with mail: generic response, no token leak, queued a
 
 test "auth forgot password without mail (production and local) is honestly unavailable and creates nothing" {
     let seed_env = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let page = app.tests.auth_support.get("/forgot-password", "")?
@@ -189,7 +189,7 @@ test "auth forgot password without mail (production and local) is honestly unava
 }
 
 test "auth forgot password local dev without mail shows unavailable and creates no tokens" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.no_mail_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.no_mail_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let page = app.tests.auth_support.get("/forgot-password", "")?
@@ -206,7 +206,7 @@ test "auth forgot password local dev without mail shows unavailable and creates 
 }
 
 test "auth reset link changes the password once, revokes sessions, and expires" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let old_cookie = app.tests.auth_support.login_cookie("demo@example.com", "password123")?

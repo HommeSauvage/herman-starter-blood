@@ -9,12 +9,12 @@ priv const IDLE_SECONDS: i64 = 1i64
 priv const RESTART_SECONDS: i64 = 3i64
 
 /// One pass: due mail first, then due jobs.
-pub fn pass(limit: u64, job_limit: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+pub fn pass(limit: u64, job_limit: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
     app.modules.work(limit) + app.jobs.work(job_limit)
 }
 
 /// Passes forever. One job per pass, so a queue of slow jobs cannot hold up mail for long.
-pub fn watch() needs { sql.Db, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+pub fn watch() needs { sql.Db, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
     while true {
         if pass(20u64, 1u64) == 0u64 {
             std.tasks.sleep(std.time.seconds(IDLE_SECONDS)) catch { _ => return }

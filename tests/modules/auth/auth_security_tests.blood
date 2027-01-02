@@ -27,7 +27,7 @@ priv fn stat_mode_or_neg(path: str) -> i64 needs { std.sys.Fs } {
 }
 
 test "auth security: APP_KEY encrypts TOTP secrets at rest and fails closed without a key" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.encryption_available()
         // Authenticated encryption binds the secret to its user id.
@@ -62,7 +62,7 @@ test "auth security: APP_KEY encrypts TOTP secrets at rest and fails closed with
         }
     }
     // Without APP_KEY, encryption is unavailable and 2FA enrollment refuses to store plaintext.
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.config.Config { app_name: "No Key", env: "local", port: 18080u16, host: "127.0.0.1", db_path: ":memory:", app_url: "", root_dir: ".", trust_forwarded: false, mail_transport: "log" }), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.config.Config { app_name: "No Key", env: "local", port: 18080u16, host: "127.0.0.1", db_path: ":memory:", app_url: "", root_dir: ".", trust_forwarded: false, mail_transport: "log" }), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert !app.modules.auth.encryption_available()
         assert app.modules.auth.encrypt_totp_secret("u", "SECRET") is .None
@@ -93,7 +93,7 @@ test "auth security: APP_KEY decoding and key-file path rules" {
 }
 
 test "auth security: sessions record trusted-proxy metadata, list, rotate, and revoke individually with ownership" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.forwarded_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.forwarded_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let alice = app.tests.auth_support.register_verified_rich("Alice", "alice@example.com", "Violet-Canyon-42", "203.0.113.10", "TestBrowser/1.0")?
         let uid = app.tests.auth_support.user_id_of("alice@example.com")
@@ -153,7 +153,7 @@ test "auth security: sessions record trusted-proxy metadata, list, rotate, and r
         assert app.tests.auth_support.auth_sessions_for("alice@example.com") == 1i64
     }
     // Without a trusted proxy, X-Forwarded-For must not be recorded as the client IP.
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_rich("Carol", "carol@example.com", "Cedar-Harbor-58", "203.0.113.99", "SpoofBrowser/1.0")?
         let uid = app.tests.auth_support.user_id_of("carol@example.com")
@@ -166,7 +166,7 @@ test "auth security: sessions record trusted-proxy metadata, list, rotate, and r
 }
 
 test "auth security: idle sessions slide, absolute TTL caps expiry, and expired sessions are rejected" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
         let uid = app.tests.auth_support.user_id_of("alice@example.com")
@@ -192,7 +192,7 @@ test "auth security: idle sessions slide, absolute TTL caps expiry, and expired 
 }
 
 test "auth security: IP rate limits apply only through a trusted proxy and return generic 429s" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.forwarded_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.forwarded_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         // Per-IP login failure cap (30/10min) across many emails blocks the valid account too.
@@ -238,7 +238,7 @@ test "auth security: IP rate limits apply only through a trusted proxy and retur
         assert reset_blocked.status == 429u16
     }
     // Without TRUST_FORWARDED_HOST, X-Forwarded-For is ignored: the same IP string cannot trip limits.
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         for i in 0..21u64 {
@@ -251,7 +251,7 @@ test "auth security: IP rate limits apply only through a trusted proxy and retur
 }
 
 test "auth security: password policy rejects weak, common, personal, and reused passwords" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let long_pw: Vec<u8> = []
         for _ in 0..260u64 { long_pw.push_byte('a') }
@@ -303,7 +303,7 @@ test "auth security: password policy rejects weak, common, personal, and reused 
 }
 
 test "auth security: audit log hashes client metadata, never stores secrets, and alerts fire" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.forwarded_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.forwarded_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let alice = app.tests.auth_support.register_verified_rich("Alice", "alice@example.com", "Violet-Canyon-42", "203.0.113.20", "AuditBrowser/9.9")?
         assert app.tests.auth_support.audit_count_for_user("alice@example.com", "register") == 1i64
@@ -357,7 +357,7 @@ test "auth security: audit log hashes client metadata, never stores secrets, and
 }
 
 test "auth security: safe next redirects, APP_URL-aware CSRF, and fail-closed production links" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         for target in ["//evil.test/x", "https://evil.test/x", "/\\\\evil.test", "javascript:alert(1)", "/login", "/two-factor-challenge", "/verify-email"] {
@@ -371,7 +371,7 @@ test "auth security: safe next redirects, APP_URL-aware CSRF, and fail-closed pr
     }
     // APP_URL origin is accepted for guest CSRF checks even when Host is the test host; other origins fail.
     let seed_env = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let ok = app.tests.auth_support.send(.Post, "/forgot-password", app.tests.auth_support.form_of_email("ghost@example.com"), "", "https://app.example")?
@@ -390,7 +390,7 @@ test "auth security: safe next redirects, APP_URL-aware CSRF, and fail-closed pr
     }
     // Production with mail but no APP_URL fails closed: no reset links, no email registration.
     let seed_env2 = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(prod_no_app_url_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env2) } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(prod_no_app_url_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env2) } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let forgot = app.tests.auth_support.get("/forgot-password", "")?
@@ -409,7 +409,7 @@ test "auth security: safe next redirects, APP_URL-aware CSRF, and fail-closed pr
 
 test "auth security: production seed skips the demo account unless DEMO_PASSWORD is explicit" {
     let no_env = std.sys.EnvPatch.new().unset("DEMO_PASSWORD")
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(no_env) } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(no_env) } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 0u64
         let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
@@ -419,7 +419,7 @@ test "auth security: production seed skips the demo account unless DEMO_PASSWORD
         assert app.tests.auth_support.body_text(login).contains("Invalid email or password")
     }
     let explicit = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(explicit) } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(explicit) } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         assert app.modules.auth.seed() == 0u64
@@ -427,14 +427,14 @@ test "auth security: production seed skips the demo account unless DEMO_PASSWORD
         assert login.status == 303u16
     }
     // Local/preview default demo seed still works for onboarding and tests.
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
     }
 }
 
 test "auth security: logout, sign-out-all, and password change clear cookies and revoke every session" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let c1 = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
         let c2 = app.tests.auth_support.login_cookie("alice@example.com", "Violet-Canyon-42")?

@@ -11,7 +11,7 @@
 /// which module; app/modules.blood is generated from it. Nothing here touches the database.
 namespace tools.modules
 
-const WORKER_NEEDS: str = "{ sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig }"
+const WORKER_NEEDS: str = "{ sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, app.config.AppConfig }"
 
 // ---------------------------------------------------------------- lockfile schema
 
@@ -541,7 +541,7 @@ fn empty_registry() -> str {
     out.push("pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { let _ = b }\n\n")
     out.push("pub fn migrations() -> Vec<sql.Migration> { [] }\n\n")
     out.push("pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } { 0u64 }\n\n")
-    out.push("pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {\n")
+    out.push("pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {\n")
     out.push("    app.ui.error_page(404u16, \"Not found\", \"The page does not exist.\")\n")
     out.push("}\n")
     out
@@ -682,7 +682,7 @@ fn render_registry(lock: ModulesLock) -> str {
     out.push("    let n: u64 = 0u64\n")
     for i in 0..ids.len() { out.push("    n += app.modules.${ids[i]}.seed()\n") }
     out.push("    n\n}\n\n")
-    out.push("pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {\n")
+    out.push("pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {\n")
     out.push("    let rid = req.route_id()\n")
     for i in 0..ids.len() {
         match lock.modules.get_view(ids[i]) {

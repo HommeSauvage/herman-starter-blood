@@ -3,7 +3,7 @@
 #
 # Read-only snapshot for wizard agents: toolchain, effective env, installed
 # modules, route/test counts, mail configuration and worker status (never
-# secrets), APP_KEY source, uploads directory, public assets, and whether
+# secrets), APP_KEY source, file storage, public assets, and whether
 # target/app is built/stale. Module listing goes through scripts/modules.sh
 # when present (falling back to reading modules.lock.json only if it is absent);
 # validation/removal belong to that manager, not this script.
@@ -25,7 +25,7 @@ Prints one JSON line describing the starter environment:
   DATABASE_PATH, host/port, ...), modules, authEnabled, modulesSource, routes,
   tests, mail (module/transport/available/from/devMailbox/worker; no secret
   values), auth.appKey (source only), passkeys (module/client/rpConfigured),
-  uploads, assets, executable (target/app exists, bytes, stale), localManager.
+  storage (module/disk/dir), assets, executable (target/app exists, bytes, stale), localManager.
 
 Read-only and fast: no build, no network. Exit code 0 when the snapshot is
 printed.
@@ -329,30 +329,16 @@ if [ "$passkeys_module" = "1" ]; then passkeys_client="/passkeys/client.js"; fi
 rp_configured=0
 if [ -n "$app_url" ] || [ "$app_env" != "production" ]; then rp_configured=1; fi
 
-# --- uploads ----------------------------------------------------------------
-uploads_override="$(env_value UPLOADS_DIR '')"
-if [ -n "$uploads_override" ]; then
-    uploads_dir="$uploads_override"
-else
-    case "$db_path" in
-        :memory:|'') uploads_dir="data/uploads" ;;
-        *)
-            db_parent="$(dirname "$db_path")"
-            if [ "$db_parent" = "." ]; then uploads_dir="data/uploads"; else uploads_dir="${db_parent}/uploads"; fi
-            ;;
-    esac
-fi
-uploads_abs="$(abs_path "$uploads_dir")"
-uploads_exists=0
-uploads_writable=0
-if [ -d "$uploads_abs" ]; then
-    uploads_exists=1
-    if [ -w "$uploads_abs" ]; then uploads_writable=1; fi
-elif writable_or_creatable "$uploads_abs"; then
-    uploads_writable=1
-fi
-uploads_module=0
-if has_module uploads; then uploads_module=1; fi
+# --- file storage -----------------------------------------------------------
+storage_module=0
+if has_module storage; then storage_module=1; fi
+storage_disk="$(env_value STORAGE_DISK local)"
+[ -n "$storage_disk" ] || storage_disk=local
+case "$db_path" in
+    :memory:|'') storage_dir="data/storage" ;;
+    */*) storage_dir="$(dirname "$db_path")/storage" ;;
+    *) storage_dir="storage" ;;
+esac
 
 # --- assets & executable ----------------------------------------------------
 assets_json=""
@@ -392,7 +378,7 @@ mail_from_name_out="$(env_value MAIL_FROM_NAME '')"
 [ -n "$mail_from_name_out" ] || mail_from_name_out="$app_name"
 json="${json},\"mail\":{\"module\":$(json_bool "$mail_module"),\"transport\":$(json_str "$mail_transport"),\"available\":$(json_bool "$mail_available"),\"from\":$(json_str "$mail_from_out"),\"fromName\":$(json_str "$mail_from_name_out"),\"resendKeySet\":$(json_bool "$resend_key"),\"devMailbox\":$(json_str_or_null "$dev_mailbox"),\"worker\":{\"command\":\"./target/app work --watch\",\"script\":$(json_str_or_null "$worker_script"),\"enabled\":$(json_bool "$worker_enabled"),\"modules\":[${worker_modules_json}]}}"
 json="${json},\"passkeys\":{\"module\":$(json_bool "$passkeys_module"),\"client\":$(json_str_or_null "$passkeys_client"),\"rpConfigured\":$(json_bool "$rp_configured")}"
-json="${json},\"uploads\":{\"module\":$(json_bool "$uploads_module"),\"dir\":$(json_str "$uploads_dir"),\"exists\":$(json_bool "$uploads_exists"),\"writable\":$(json_bool "$uploads_writable")}"
+json="${json},\"storage\":{\"module\":$(json_bool "$storage_module"),\"disk\":$(json_str "$storage_disk"),\"dir\":$(json_str "$storage_dir")}"
 json="${json},\"assets\":[${assets_json}]"
 json="${json},\"executable\":{\"exists\":$(json_bool "$exe_exists"),\"bytes\":${exe_bytes},\"stale\":$(json_bool "$exe_stale")}"
 json="${json},\"localManager\":{\"available\":$(json_bool "$manager_script"),\"tool\":$(json_bool "$manager_tool"),\"script\":$(json_bool "$manager_script")}}"

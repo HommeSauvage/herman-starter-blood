@@ -1,0 +1,74 @@
+/// The cleanup job: what it removes, what it leaves, and what it does when a disk says no.
+namespace tests.modules.storage
+
+priv fn clean() -> bool needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    app.modules.storage.run_job(app.modules.storage.CLEANUP, "") is .Ok(_)
+}
+
+test "cleanup removes expired files and everything made from them, and nothing else" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.MemFs(), std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let forgotten = app.modules.storage.put(png("a"), app.modules.storage.NewFile { owner_id: OWNER })?
+        let waiting = app.modules.storage.put(png("b"), app.modules.storage.NewFile { owner_id: OWNER })?
+        let kept = app.modules.storage.put(png("c"), app.modules.storage.NewFile { owner_id: OWNER, permanent: true })?
+        let report = app.modules.storage.put(png("d"), app.modules.storage.NewFile { owner_id: OWNER, permanent: true, expires_at_ms: app.identity.now_ms() + 60_000i64 })?
+        let page = app.modules.storage.put(png("e"), app.modules.storage.NewFile { parent_id: report.id.clone(), permanent: true })?
+        assert clean()
+        assert rows() == 5i64
+        let _ = sql"UPDATE stored_files SET expires_at_ms = ${app.identity.now_ms() - 1i64} WHERE id IN (${forgotten.id}, ${report.id})".exec()?
+        // Before cleanup runs, an expired file and what was made from it are already closed.
+        assert refusal(try app.modules.storage.get(report.id)) == "not found"
+        assert refusal(try app.modules.storage.get(page.id)) == "not found"
+        assert clean()
+        assert rows() == 2i64
+        assert !std.sys.Fs.exists("vault/${page.object_key}")?
+        assert app.modules.storage.exists(waiting.id)?
+        assert app.modules.storage.exists(kept.id)?
+        assert clean()
+        assert rows() == 2i64
+    }
+}
+
+test "a file whose bytes cannot be removed is tried again later, not forgotten" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.MemFs(), std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let stuck = app.modules.storage.put(png("a"), app.modules.storage.NewFile { owner_id: OWNER })?
+        let fine = app.modules.storage.put(png("b"), app.modules.storage.NewFile { owner_id: OWNER })?
+        // A folder that is not empty stands where the file was, so removing it fails.
+        std.sys.Fs.remove("vault/${stuck.object_key}")?
+        std.sys.Fs.make_dir_all("vault/${stuck.object_key}/in-the-way")?
+        let _ = sql"UPDATE stored_files SET expires_at_ms = 5".exec()?
+        assert clean()
+        assert refusal(try app.modules.storage.find(stuck.id)) == "not found"
+        assert (sql"SELECT id FROM stored_files".scalar<str>()?) == stuck.id
+        assert !std.sys.Fs.exists("vault/${fine.object_key}")?
+        let retry_at: i64 = sql"SELECT retry_at_ms FROM stored_files".scalar<i64>()?
+        assert retry_at > app.identity.now_ms() + app.modules.storage.RETRY_MS - 60_000i64
+        // Once the disk works again and the pause is over, the row goes too.
+        std.sys.Fs.remove_tree("vault/${stuck.object_key}")?
+        assert clean()
+        assert rows() == 1i64
+        let _ = sql"UPDATE stored_files SET retry_at_ms = 0".exec()?
+        assert clean()
+        assert rows() == 0i64
+    }
+}
+
+test "a file whose bytes were never written disappears instead of half existing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.MemFs(), std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(s3_config("https://s3.example.com", false)), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        // No route in the stub, so every request fails like a service that is down.
+        assert refusal(try app.modules.storage.put(png("a"), app.modules.storage.NewFile { owner_id: OWNER })).starts_with("failed: S3 request failed")
+        assert rows() == 1i64
+        assert clean()
+        assert rows() == 1i64
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 204u16 }))
+        let _ = sql"UPDATE stored_files SET retry_at_ms = 0".exec()?
+        assert clean()
+        assert rows() == 0i64
+    }
+}
+
+test "cleanup is a recurring job" {
+    assert app.modules.storage.recurring_jobs()[0u64].kind == app.modules.storage.CLEANUP
+}

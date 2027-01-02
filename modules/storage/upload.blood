@@ -1,0 +1,193 @@
+/// Reading an upload: a multipart form, the file somebody chose in it, and the checks that file
+/// must pass. Nothing the browser says about a file is believed except its name, which is only
+/// ever displayed.
+namespace app.modules.storage
+
+priv const MAX_PARTS: u64 = 200u64
+priv const MAX_PART_HEADERS: u64 = 4_096u64
+priv const CUT_SHORT: str = "The upload did not arrive completely. Please try again."
+
+/// A submitted form, with or without files.
+pub struct Form {
+    pub fields: Vec<(str, str)>
+    pub files: Vec<FormFile>
+}
+
+pub struct FormFile {
+    pub field: str
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+/// What a form accepts in one file field.
+pub struct Rules {
+    pub max_bytes: u64
+    /// Types as `detect` names them, such as "image/png". Keep HTML and SVG out.
+    pub types: Vec<str>
+    pub required: bool = true
+    pub is_public: bool = false
+}
+
+/// The route policy for a form that accepts a file of `max_file_bytes`. Without it the server
+/// refuses every request above 1 MiB. Up to twice the limit is let in, so that somebody whose file
+/// is too large gets the form back with a message; beyond that the server answers a bare 413.
+pub fn upload_policy(max_file_bytes: u64) -> http.RoutePolicy {
+    http.RoutePolicy { max_body: .Some(max_file_bytes * 2u64 + 65_536u64) }
+}
+
+/// Reads the body of a form POST, whichever way the browser encoded it.
+pub fn read_form(req: http.Request) -> Form fails { Error } {
+    let content_type = req.header("Content-Type") ?? ""
+    let kind = std.text.ascii_lower_str(content_type)
+    if kind.starts_with("multipart/form-data") { return parse_multipart(content_type, req.body_bytes())? }
+    if kind.starts_with("application/x-www-form-urlencoded") {
+        return Form { fields: http.Form.parse(std.text.from_utf8_lossy(req.body_bytes())), files: [] }
+    }
+    fail .Refused { message: "The form could not be read." }
+}
+
+/// A text field, or "" when it is missing.
+pub fn Form.text(form: Form, name: str) -> str {
+    for i in 0..form.fields.len() {
+        if form.fields[i].0 == name { return form.fields[i].1.clone() }
+    }
+    ""
+}
+
+/// Stores the file chosen in `field` as a temporary file of this person; call `keep_in` or `keep`
+/// when the rest of the form is saved. When nothing was chosen, it returns the file that the same
+/// person uploaded with an earlier, rejected version of this form (app.ui.Upload sends its id
+/// back), or .None when the field is not required.
+pub fn take_upload(form: Form, field: str, owner_id: str, rules: Rules) -> Option<File> needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, app.config.AppConfig } fails { Error } {
+    for i in 0..form.files.len() {
+        if form.files[i].field != field { continue }
+        // A file field left empty still arrives, without a name.
+        if form.files[i].name.is_empty() && form.files[i].bytes.is_empty() { continue }
+        check_upload(form.files[i].bytes.view_of(), rules)?
+        let details = NewFile { owner_id: owner_id.clone(), name: form.files[i].name.clone(), is_public: rules.is_public }
+        return .Some(put(form.files[i].bytes.clone(), details)?)
+    }
+    let earlier = form.text("${field}_id")
+    if !earlier.is_empty() {
+        let found: Result<File, Error> = try { find(earlier)? }
+        match found {
+            .Ok(file) => if file.temporary && file.owner_id == owner_id && rules.types.contains(file.mime) { return .Some(file.clone()) },
+            .Err(.NotFound) => (),
+            .Err(e) => fail e.clone(),
+        }
+    }
+    if rules.required { fail .Refused { message: "Choose a file." } }
+    .None
+}
+
+/// The checks of take_upload, for a file that came another way.
+pub fn check_upload(bytes: [u8], rules: Rules) fails { Error } {
+    if bytes.len() == 0u64 { fail .Refused { message: "The file is empty." } }
+    if bytes.len() > rules.max_bytes { fail .Refused { message: "The file is too large. The limit is ${size_text(rules.max_bytes)}." } }
+    if !rules.types.contains(detect(bytes)) { fail .Refused { message: "This type of file is not accepted. Use ${types_text(rules.types)}." } }
+}
+
+/// "5 MB", rounded down so a stated limit is never more than what is accepted.
+pub fn size_text(bytes: u64) -> str {
+    if bytes >= 1_048_576u64 { return "${bytes / 1_048_576u64} MB" }
+    if bytes >= 1_024u64 { return "${bytes / 1_024u64} KB" }
+    "${bytes} bytes"
+}
+
+priv fn types_text(types: Vec<str>) -> str {
+    let out = ""
+    for i in 0..types.len() {
+        if i > 0u64 { out.push(if i + 1u64 == types.len() { " or " } else { ", " }) }
+        out.push(match types[i] {
+            "image/jpeg" => "JPEG",
+            "image/png" => "PNG",
+            "image/gif" => "GIF",
+            "image/webp" => "WebP",
+            "application/pdf" => "PDF",
+            "text/plain" => "a text file",
+            "application/zip" => "ZIP",
+            _ => types[i],
+        })
+    }
+    out
+}
+
+// --- multipart/form-data -------------------------------------------------------------
+
+/// Splits a multipart body (RFC 7578). Public for tests; handlers call read_form.
+pub fn parse_multipart(content_type: str, body: [u8]) -> Form fails { Error } {
+    let boundary = header_parameter(content_type, "boundary")
+    if boundary.is_empty() || boundary.len() > 70u64 { fail .Refused { message: "The form could not be read." } }
+    let form = Form { fields: [], files: [] }
+    let first = std.bytes.of_str("--${boundary}")
+    let between = std.bytes.of_str("\r\n--${boundary}")
+    let blank_line = std.bytes.of_str("\r\n\r\n")
+    let at = first.len()
+    if body.len() < at || !std.crypto.ct_eq(body[0u64..at], first) { fail .Refused { message: CUT_SHORT } }
+    while true {
+        // After a boundary: "--" ends the form, a line break starts a part.
+        if at + 2u64 > body.len() { fail .Refused { message: CUT_SHORT } }
+        if body[at] == '-' && body[at + 1u64] == '-' { return form }
+        if body[at] != 13u8 || body[at + 1u64] != 10u8 { fail .Refused { message: "The form could not be read." } }
+        if form.fields.len() + form.files.len() == MAX_PARTS { fail .Refused { message: "The form has too many fields." } }
+        let head_start = at + 2u64
+        let head_end = std.bytes.find(body, head_start, body.len(), blank_line)
+        if head_end == body.len() { fail .Refused { message: CUT_SHORT } }
+        if head_end - head_start > MAX_PART_HEADERS { fail .Refused { message: "The form could not be read." } }
+        let content = head_end + 4u64
+        let end = std.bytes.find(body, content, body.len(), between)
+        if end == body.len() { fail .Refused { message: CUT_SHORT } }
+        add_part(mut form, std.text.from_utf8_lossy(body[head_start..head_end]), body[content..end])
+        at = end + between.len()
+    }
+    form
+}
+
+priv fn add_part(mut form: Form, head: str, content: [u8]) {
+    let lines = head.split("\r\n")
+    for i in 0..lines.len() {
+        if !std.text.ascii_lower_str(lines[i]).starts_with("content-disposition:") { continue }
+        let field = header_parameter(lines[i], "name")
+        if std.text.ascii_lower_str(lines[i]).contains("filename=") {
+            form.files.push(FormFile { field, name: header_parameter(lines[i], "filename"), bytes: content.to_vec() })
+        } else {
+            form.fields.push((field, std.text.from_utf8_lossy(content)))
+        }
+        return
+    }
+}
+
+/// The value of `; name=value` or `; name="value"` in a header line. Browsers write a quote inside
+/// a value as %22, and some programs as \".
+priv fn header_parameter(line: str, name: str) -> str {
+    let i = 0u64
+    let quoted = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if quoted && b == '\\' { i += 2u64; continue }
+        if b == '"' { quoted = !quoted }
+        i += 1u64
+        if b != ';' || quoted { continue }
+        while i < line.len() && line.byte(i) == ' ' { i += 1u64 }
+        let value = i + name.len() + 1u64
+        if value > line.len() || line.byte(value - 1u64) != '=' { continue }
+        if std.text.ascii_lower_str(line[i..value - 1u64].clone()) != name { continue }
+        return parameter_value(line, value)
+    }
+    ""
+}
+
+priv fn parameter_value(line: str, start: u64) -> str {
+    let out: Vec<u8> = []
+    let quoted = start < line.len() && line.byte(start) == '"'
+    let i = if quoted { start + 1u64 } else { start }
+    while i < line.len() {
+        let b = line.byte(i)
+        if quoted && b == '"' { break }
+        if !quoted && (b == ';' || b == ' ') { break }
+        if quoted && b == '\\' && i + 1u64 < line.len() && line.byte(i + 1u64) == '"' { i += 1u64 }
+        out.push_byte(line.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of()).replace("%22", "\"")
+}

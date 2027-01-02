@@ -5,7 +5,7 @@ namespace app.tests.auth_totp
 const STRONG: str = "Violet-Canyon-42"
 
 test "auth two-factor enable: setup key, recovery codes shown once, hashes only, alert" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
         let sec = app.tests.auth_support.get("/settings/security", cookie)?
@@ -71,7 +71,7 @@ test "auth two-factor enable: setup key, recovery codes shown once, hashes only,
 }
 
 test "auth 2FA login challenge: HttpOnly bw_2fa cookie, TOTP verify, replay rejected" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
         let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
@@ -131,7 +131,7 @@ test "auth 2FA login challenge: HttpOnly bw_2fa cookie, TOTP verify, replay reje
 }
 
 test "auth 2FA recovery codes are single-use and accepted instead of TOTP" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
         let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
@@ -162,7 +162,7 @@ test "auth 2FA recovery codes are single-use and accepted instead of TOTP" {
 }
 
 test "auth 2FA challenge expiry, max five attempts, cancel, and CSRF" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
         let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
@@ -217,7 +217,7 @@ test "auth 2FA challenge expiry, max five attempts, cancel, and CSRF" {
 }
 
 test "auth 2FA disable requires password and code, disables the second factor, and alerts" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
         let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
@@ -253,7 +253,7 @@ test "auth 2FA disable requires password and code, disables the second factor, a
 }
 
 test "auth recovery-code regeneration replaces old codes and alerts" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
         let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
@@ -287,7 +287,7 @@ test "auth recovery-code regeneration replaces old codes and alerts" {
 }
 
 test "auth 2FA management failures throttle after ten attempts" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
         let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
@@ -309,7 +309,7 @@ test "auth 2FA management failures throttle after ten attempts" {
 
 test "auth production 2FA challenge uses __Host-bw_2fa Secure cookie" {
     let seed_env = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let login = app.tests.auth_support.login("demo@example.com", "password123")?

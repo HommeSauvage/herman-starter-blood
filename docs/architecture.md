@@ -23,6 +23,17 @@ migrations, seeds, policies, background work, and account-deletion functions.
 file only that container can see. It is a separate process so that a crashing job cannot stop the
 site: the server starts it again after 3 seconds. It ends when the server ends.
 
+## Files
+
+`modules/storage` keeps one row per file in `stored_files` and the bytes on a disk: a folder beside the
+database, or an S3 bucket. The row is written first and deleted last, so a crash leaves a row that the
+cleanup job can follow and never bytes that nobody knows about. Deleting, expiring, and closing an
+account all set the row's end date. From then on the file does not open, and the job removes the bytes
+and then the row, as often as it takes.
+
+Every file goes through the app, also from S3. The app decides who may open it, and the page policy
+does not have to allow another host. The price is that the bytes pass through its memory.
+
 ## Data
 
 | Owner | Tables |
@@ -34,6 +45,7 @@ site: the server starts it again after 3 seconds. It ends when the server ends.
 | `teams` | `teams`, `team_members`, `team_invitations` |
 | `notifications` | `notifications`, `notification_preferences` |
 | `mail` | `mail_outbox` |
+| `storage` | `stored_files` |
 | `notes`, `posts`, `passkeys` | Their own |
 
 Migrations run once, in version order, and only forward. The first modules used short numbers. New

@@ -2,7 +2,7 @@
 namespace app.tests.notifications
 
 test "notification delivery honors preferences, mandatory security, and validation" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.tests.notifications_support.create_user("u1", "alice@example.com", "Violet-Ledger-2741!", true)
         assert app.tests.notifications_support.create_user("u2", "bob@example.com", "Violet-Ledger-2741!", true)
@@ -60,7 +60,7 @@ test "notification delivery honors preferences, mandatory security, and validati
 }
 
 test "notify_invite emails non-users and existing users, ignoring opt-outs" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.tests.notifications_support.create_user("u1", "alice@example.com", "Violet-Ledger-2741!", true)
         let base = "http://app.test"
@@ -91,7 +91,7 @@ test "notify_invite emails non-users and existing users, ignoring opt-outs" {
 }
 
 test "inbox, read, open, preferences, CSRF, ownership, and pagination" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.tests.notifications_support.create_user("u1", "alice@example.com", "Violet-Ledger-2741!", true)
         assert app.tests.notifications_support.create_user("u2", "bob@example.com", "Violet-Ledger-2741!", true)
@@ -182,7 +182,7 @@ test "inbox, read, open, preferences, CSRF, ownership, and pagination" {
 }
 
 test "notifications seed creates one welcome for the demo user idempotently" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         // No demo user yet: seed is a no-op.
         assert app.modules.notifications.seed() == 0u64

@@ -1,6 +1,6 @@
 ---
 name: blood-deploy
-description: Build and deploy the app. Covers the Dockerfile, herman.yaml, production environment variables, the background worker, the /data volume, and a local smoke test of the image. Use before changing Dockerfile or herman.yaml, deploying, or debugging production.
+description: Build and deploy the app. Covers the Dockerfile, herman.yaml, production environment variables, the background worker, the /data volume, where uploaded files go and whether they are backed up, and a local smoke test of the image. Use before changing Dockerfile or herman.yaml, deploying, or debugging production.
 ---
 
 # Deploy
@@ -21,6 +21,12 @@ Hosting how to build it, check it, and migrate it.
 | `APP_KEY` | 32 bytes, hex or base64 | Optional. If unset, `app.key` is created beside the database |
 | `DEMO_PASSWORD` | unset | Setting it creates a demo account |
 | `QUEUE_WORKER_ENABLED` | `true` | `false` stops the server from starting the worker |
+| `STORAGE_DISK` | `local` or `s3` | Where new files go. See "Files" below |
+| `AWS_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | your values | Required for `s3` |
+| `AWS_REGION` | `us-east-1` by default | `auto` for Cloudflare R2 |
+| `AWS_ENDPOINT_URL_S3` | unset for AWS | The service's address for R2, MinIO, and others |
+| `AWS_USE_PATH_STYLE_ENDPOINT` | unset | Defaults to `true` with an endpoint, `false` for AWS |
+| `STORAGE_PREFIX` | unset | Put in front of every key in a shared bucket |
 | `HOST`, `PORT`, `APP_ROOT` | set by the image | |
 
 A malformed `APP_KEY` or an unreadable key file stops the app at startup. Check with
@@ -38,9 +44,26 @@ Use only `build`, `runtime`, and `databases`.
 
 ## State
 
-Everything that lasts is in `/data`: the database, `app.key`, and uploads if there are any. SQLite
+Everything that lasts is in `/data`: the database, `app.key`, and the `storage` folder. SQLite
 means one running instance. Restoring a database without its key turns existing two-factor setups into
 recovery-code sign-ins.
+
+## Files
+
+With `STORAGE_DISK=local`, uploaded files are in `/data/storage`, on the same volume as the database, so
+they survive a deploy and a restart.
+
+**The platform's database backup does not include them.** Herman Hosting copies the SQLite file and
+nothing else in `/data`. After a restore or the loss of the volume, the rows are back and the files
+are not. The same is true of `app.key`. If the files matter, use `STORAGE_DISK=s3` with a bucket that
+keeps versions, or copy `/data/storage` yourself.
+
+Use an `https://` endpoint in production. Outgoing requests are limited to HTTPS and public addresses,
+and an `http://` endpoint lifts that for the whole app.
+
+To switch a running app to S3, set the variables and deploy. New files go to the bucket, and old ones
+keep working from the volume. `app.modules.storage.move_to(id, "s3")` moves one; do it in a job. When
+the bucket is the only copy of a file, do not empty it or change `AWS_BUCKET`.
 
 ## Try the image
 

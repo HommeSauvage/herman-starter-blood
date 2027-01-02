@@ -1,0 +1,85 @@
+/// Storage module: files on a disk (this machine, or an S3-compatible service), each with a row in
+/// `stored_files`. Other modules call the functions in files.blood, upload.blood, and serve.blood;
+/// the .agents/skills/blood-storage skill shows a whole upload from form to page.
+///
+///   files.blood    put, find, get, exists, copy, move_to, delete, keep, visibility, expiry
+///   upload.blood   reads a multipart form, checks a chosen file, and stores it
+///   serve.blood    GET /storage/{id}, url, temporary_url, respond
+///   disks.blood    the local disk, and the choice between disks
+///   s3.blood       the S3 disk: requests and their signature
+///   cleanup.blood  the job that removes expired files
+///   policy.blood   who may open a file
+///   dev_page.blood /dev/storage, for trying the module by hand
+namespace app.modules.storage
+
+pub const ROUTE_BASE: u32 = 600u32
+pub const ROUTE_LIMIT: u32 = 100u32
+
+// Route ids owned by this module (600..699). Keep in sync with ROUTE_BASE/ROUTE_LIMIT.
+priv const R_FILE: u32 = 600u32
+priv const R_DEV: u32 = 601u32
+priv const R_DEV_UPLOAD: u32 = 602u32
+priv const R_DEV_ACTION: u32 = 603u32
+
+pub enum Error {
+    /// No such file, or it has expired.
+    NotFound,
+    /// The upload is not acceptable. `message` is written for the person who sent it.
+    Refused { message: str },
+    /// Storing or reading failed. `detail` is for the log, and never holds a secret.
+    Failed { detail: str },
+}
+
+/// Files have no page of their own, so there is nothing to link to.
+pub fn nav(_signed_in: bool) -> Vec<app.ui.NavItem> { [] }
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/storage/{id}", R_FILE)?
+    b.add(.Get, "/dev/storage", R_DEV)?
+    b.add(.Post, "/dev/storage", R_DEV_UPLOAD, upload_policy(DEV_MAX_BYTES))?
+    b.add(.Post, "/dev/storage/{id}", R_DEV_ACTION)?
+}
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 20270102180000i64,
+            name: "create_stored_files",
+            // expires_at_ms: 0 is never. 1 marks a deleted file whose bytes are still to be removed.
+            up: "CREATE TABLE stored_files (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, disk TEXT NOT NULL, object_key TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size BIGINT NOT NULL, sha256 TEXT NOT NULL, is_public BIGINT NOT NULL DEFAULT 0, temporary BIGINT NOT NULL DEFAULT 1, expires_at_ms BIGINT NOT NULL DEFAULT 0, retry_at_ms BIGINT NOT NULL DEFAULT 0, parent_id TEXT, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL); CREATE INDEX idx_stored_files_owner ON stored_files (owner_id); CREATE INDEX idx_stored_files_parent ON stored_files (parent_id) WHERE parent_id IS NOT NULL; CREATE INDEX idx_stored_files_expiry ON stored_files (expires_at_ms) WHERE expires_at_ms > 0",
+        },
+    ]
+}
+
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    0u64
+}
+
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    match req.route_id() {
+        R_FILE => handle_file(req),
+        R_DEV => handle_dev(req),
+        R_DEV_UPLOAD => handle_dev_upload(req),
+        R_DEV_ACTION => handle_dev_action(req),
+        _ => not_found_page(),
+    }
+}
+
+// --- jobs and account deletion ---------------------------------------------------------
+
+pub fn run_job(kind: str, _payload: str) -> Result<(), str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    if kind == CLEANUP { return clean_up() }
+    .Err("unknown job kind")
+}
+
+pub fn recurring_jobs() -> Vec<app.jobs.Recurring> {
+    [app.jobs.every_minutes(CLEANUP, 5i64)]
+}
+
+/// Files never stop an account from being deleted.
+pub fn account_deletion_problem(_user_id: str) -> str needs { sql.Db } { "" }
+
+/// The person's files stop opening at once. The cleanup job removes the bytes and the rows.
+pub fn delete_account_data(user_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE stored_files SET expires_at_ms = 1, name = '' WHERE owner_id = ${user_id} AND owner_id != ''".exec()?
+}

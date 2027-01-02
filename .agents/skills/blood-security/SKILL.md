@@ -64,11 +64,11 @@ proxy, sign-in failures count per account, so an attacker can lock a user out fo
 
 ## Secrets
 
-- `APP_KEY` encrypts two-factor secrets. When it is not set, a key file is created next to the
+- `APP_KEY` encrypts two-factor secrets and signs temporary file links. When it is not set, a key file is created next to the
   database. Back the two up together. If the key is lost, people sign in with a recovery code and
   set two-factor up again.
 - If a stored secret cannot be read, refuse. Never treat "cannot check" as "passed".
-- Never log or show `APP_KEY`, `RESEND_API_KEY`, cookies, tokens, or codes.
+- Never log or show `APP_KEY`, `RESEND_API_KEY`, `AWS_SECRET_ACCESS_KEY`, cookies, tokens, or codes.
 - Encrypt other values that must be read back, such as a customer's API key, with the same
   functions: see `encrypt_totp_secret` in `modules/auth/security.blood`.
 
@@ -79,13 +79,21 @@ allows scripts from this app only. Do not loosen it further.
 
 ## Uploads
 
-Follow `docs/recipes/uploads.md`. In short: check the content and not the name, store under a random
-name beside the database, and never serve HTML or SVG that a user uploaded.
+Use `app.modules.storage` (`blood-storage`), never `std.sys.Fs` or a parser of your own. It checks the
+type from the content, limits the size, stores under a random key, answers 404 to everyone but the
+owner, and never serves HTML or SVG as such. What is left to you:
+
+- Accept only the types the feature needs, and never `text/html` or `image/svg+xml`.
+- Leave files private. Make one public only when the page that shows it is public.
+- `respond(req, id)` does not check who is asking. Ask the gate first.
+- `temporary_url` works for anyone who has it, until it expires. Keep the time short, and keep the
+  address out of logs.
+- Limit how often somebody may upload, with `rate_hit`, when uploads are open to everybody.
 
 ## Production
 
-- `APP_ENV=production` turns on secure cookies and turns off `/dev/mailbox`, `/dev/ui`, and links
-  shown on the page.
+- `APP_ENV=production` turns on secure cookies and turns off `/dev/mailbox`, `/dev/storage`, `/dev/ui`, and
+  links shown on the page.
 - `APP_URL` is required. Without it or without email, sign-up, resets, and email changes are
   refused, and no account or token is created.
 - Seeding creates the demo user only when `DEMO_PASSWORD` is set. Leave it unset.

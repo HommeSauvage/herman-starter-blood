@@ -1,0 +1,121 @@
+/// /dev/storage: upload, keep, share, and delete files by hand. Local development only.
+namespace app.modules.storage
+
+priv const DEV_MAX_BYTES: u64 = 10_485_760u64
+
+/// The signed-in user, or the response that ends the request. Production answers 404.
+priv fn dev_guard(req: http.Request) -> Result<app.identity.User, http.Response> needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    if !app.config.AppConfig.dev_mode() { return .Err(not_found_page()) }
+    app.identity.guard(req)
+}
+
+priv fn handle_dev(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match dev_guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    dev_page(user, "")
+}
+
+priv fn handle_dev_upload(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let user = match dev_guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let rules = Rules { max_bytes: DEV_MAX_BYTES, types: ["image/jpeg".clone(), "image/png".clone(), "image/gif".clone(), "image/webp".clone(), "application/pdf".clone(), "text/plain".clone(), "application/zip".clone()] }
+    let stored: Result<Option<File>, Error> = try { take_upload(read_form(req)?, "file", user.id, rules)? }
+    match stored {
+        .Ok(_) => web.http.see_other("/dev/storage"),
+        .Err(.Refused { message }) => {
+            let response = dev_page(user, message)
+            response.status = 422u16
+            response
+        },
+        .Err(e) => error_response("store an upload", e),
+    }
+}
+
+priv fn handle_dev_action(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let user = match dev_guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let id = req.param(0u64) ?? ""
+    let done: Result<(), Error> = try {
+        if find(id)?.owner_id != user.id { fail Error.NotFound }
+        match read_form(req)?.text("action") {
+            "keep" => keep(id, user.id)?,
+            "public" => set_visibility(id, true)?,
+            "private" => set_visibility(id, false)?,
+            "delete" => delete(id)?,
+            _ => (),
+        }
+    }
+    match done {
+        .Ok(_) => web.http.see_other("/dev/storage"),
+        .Err(e) => error_response("change ${id}", e),
+    }
+}
+
+@derive(sql.Row)
+priv struct DevRow {
+    pub id: str
+}
+
+priv fn dev_page(user: app.identity.User, error: str) -> http.Response needs { sql.Db, std.sys.Clock, app.config.AppConfig } {
+    let now = app.identity.now_ms()
+    let rows: Vec<DevRow> = sql"SELECT id FROM stored_files WHERE owner_id = ${user.id} ORDER BY created_at_ms DESC LIMIT 50".query_as<DevRow>() catch { _ => [] }
+    let files: Vec<File> = []
+    let links: Vec<str> = []
+    for i in 0..rows.len() {
+        let file = find(rows[i].id) catch { _ => continue }
+        links.push(temporary_url(file.id, 300i64) catch { _ => "" })
+        files.push(file)
+    }
+    app.ui.page("Dev storage", .Some(user.clone()), "", { v =>
+        app.ui.page_header(mut v, "Development storage", "Your stored files on the ${app.config.AppConfig.storage().disk} disk.") { _v => }
+        app.ui.alert(mut v, "warning", "Local development only. In production this page is a 404.")
+        app.ui.card(mut v, "Upload", "") { v =>
+            v.el("form") { v =>
+                v.attr("method", "post")
+                v.attr("action", "/dev/storage")
+                v.attr("enctype", "multipart/form-data")
+                app.ui.upload(mut v, app.ui.Upload { label: "File", name: "file", hint: "An image, PDF, text, or ZIP file up to ${size_text(DEV_MAX_BYTES)}.", error: error.clone(), required: true })
+                v.el("div") { v => v.attr("class", "form-actions"); app.ui.submit(mut v, "Upload") }
+            }
+        }
+        for i in 0..files.len() { dev_file(mut v, files[i], links[i], now) }
+    })
+}
+
+priv fn dev_file(mut v: web.View<()>, file: File, signed_link: str, now: i64) {
+    app.ui.card(mut v, if file.name.is_empty() { file.id } else { file.name }, "${file.mime}, ${size_text(file.size.to_u64())}") { v =>
+        v.el("div") { v =>
+            v.attr("class", "row")
+            app.ui.badge(mut v, file.disk, "")
+            app.ui.badge(mut v, if file.is_public { "public" } else { "private" }, if file.is_public { "warning" } else { "" })
+            app.ui.badge(mut v, if file.temporary { "temporary" } else { "permanent" }, if file.temporary { "" } else { "success" })
+            app.ui.time_ago(mut v, file.created_at_ms, now)
+            app.ui.link_button(mut v, url(file.id), "Open", "btn btn-sm btn-ghost")
+            app.ui.link_button(mut v, signed_link, "Open with a 5-minute link", "btn btn-sm btn-ghost")
+        }
+        v.el("form") { v =>
+            v.attr("method", "post")
+            v.attr("action", "/dev/storage/${file.id}")
+            v.attr("class", "row")
+            if file.temporary { dev_button(mut v, "keep", "Keep") }
+            if file.parent_id.is_empty() { dev_button(mut v, if file.is_public { "private" } else { "public" }, if file.is_public { "Make private" } else { "Make public" }) }
+            dev_button(mut v, "delete", "Delete")
+        }
+    }
+}
+
+priv fn dev_button(mut v: web.View<()>, action: str, label: str) {
+    v.el("button") { v =>
+        v.attr("type", "submit")
+        v.attr("name", "action")
+        v.attr("value", action)
+        v.attr("class", "btn btn-sm btn-secondary")
+        v.text(label)
+    }
+}
