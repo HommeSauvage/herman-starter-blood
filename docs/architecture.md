@@ -1,6 +1,7 @@
 # Architecture
 
-One process serves pages and stores data in SQLite. A second, started every minute, sends email.
+One process serves pages and stores data in SQLite. It starts a second one, the worker, which sends
+email and runs background jobs.
 
 ## A request
 
@@ -16,11 +17,18 @@ Handlers do not fail: every error becomes a page, with the detail in the server 
 `app/modules.blood` is generated from the modules on disk. It joins their navigation, routes,
 migrations, seeds, policies, background work, and account-deletion functions.
 
+## Background work
+
+`app/worker.blood` runs the same binary as `work --watch`, in the same container, because SQLite is a
+file only that container can see. It is a separate process so that a crashing job cannot stop the
+site: the server starts it again after 3 seconds. It ends when the server ends.
+
 ## Data
 
 | Owner | Tables |
 |---|---|
 | `app/db.blood` | `users`, `auth_session_meta` |
+| `app/jobs.blood` | `jobs`, `job_schedules` |
 | blood-web | `auth_sessions`, `auth_tokens`, `auth_passkeys`, `auth_passkey_challenges` |
 | `auth` | Login attempts, throttles, reset and verification tokens, two-factor secrets and challenges, recovery codes, `auth_audit_log` |
 | `teams` | `teams`, `team_members`, `team_invitations` |

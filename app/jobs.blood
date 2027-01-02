@@ -1,0 +1,187 @@
+/// Background jobs: work that runs outside a web request. `add` saves a job in the app's own
+/// database, and the worker (see app/worker.blood) hands it to the module that owns it. A job can
+/// run twice, for example when the server stops before the result is saved, so write handlers that
+/// are safe to repeat.
+namespace app.jobs
+
+/// Attempts before a job is marked failed.
+pub const MAX_ATTEMPTS: i64 = 5i64
+/// A claimed job is hidden this long. A handler must finish well within it.
+pub const CLAIM_MS: i64 = 600_000i64
+/// Failed jobs are deleted after 30 days. Finished jobs are deleted at once.
+pub const KEEP_MS: i64 = 2_592_000_000i64
+
+priv const MINUTE_MS: i64 = 60_000i64
+priv const HOUR_MS: i64 = 3_600_000i64
+priv const DAY_MS: i64 = 86_400_000i64
+
+@derive(sql.Row)
+pub struct Job {
+    pub id: str
+    pub kind: str
+    pub payload: str
+    pub status: str
+    pub attempts: i64
+    pub last_error: str
+    pub run_at_ms: i64
+}
+
+@derive(sql.Row)
+priv struct Seen {
+    pub slot: i64
+}
+
+/// A job that repeats: it runs once per `every_ms`, `at_ms` after the start of each period (UTC).
+pub struct Recurring {
+    pub kind: str
+    pub every_ms: i64
+    pub at_ms: i64
+}
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 20270102120000i64,
+            name: "create_jobs",
+            up: "CREATE TABLE jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', attempts BIGINT NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', run_at_ms BIGINT NOT NULL, created_at_ms BIGINT NOT NULL); CREATE INDEX idx_jobs_due ON jobs (status, run_at_ms); CREATE TABLE job_schedules (kind TEXT PRIMARY KEY, slot BIGINT NOT NULL)",
+        },
+    ]
+}
+
+// --- adding jobs ---------------------------------------------------------------------
+
+/// Saves a job to run as soon as possible. `kind` is "<module id>.<name>", and `payload` is any
+/// text, usually a record id.
+pub fn add(kind: str, payload: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    add_at(kind, payload, app.identity.now_ms())?
+}
+
+/// Like add, inside `sql.tx_write { mut tx => ... }`: the job exists only if the rest is saved.
+pub fn add_in(mut tx: sql.Tx, kind: str, payload: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = app.identity.now_ms()
+    let _ = tx.exec(sql"INSERT INTO jobs (id, kind, payload, run_at_ms, created_at_ms) VALUES (lower(hex(randomblob(16))), ${kind}, ${payload}, ${now}, ${now})")?
+}
+
+/// Saves a job to run at `run_at_ms`, or soon after.
+pub fn add_at(kind: str, payload: str, run_at_ms: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = app.identity.now_ms()
+    let _ = sql"INSERT INTO jobs (id, kind, payload, run_at_ms, created_at_ms) VALUES (lower(hex(randomblob(16))), ${kind}, ${payload}, ${run_at_ms}, ${now})".exec()?
+}
+
+/// Like add_at with an id you choose, such as "reminder:<booking id>". While a job with that id is
+/// waiting, another call changes nothing. Use the same id to `cancel` it.
+pub fn add_once(id: str, kind: str, payload: str, run_at_ms: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = app.identity.now_ms()
+    let _ = sql"INSERT INTO jobs (id, kind, payload, run_at_ms, created_at_ms) VALUES (${id}, ${kind}, ${payload}, ${run_at_ms}, ${now}) ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, payload = excluded.payload, run_at_ms = excluded.run_at_ms, created_at_ms = excluded.created_at_ms, status = 'queued', attempts = 0, last_error = '' WHERE jobs.status = 'failed'".exec()?
+}
+
+/// Removes a job added with add_once. Does nothing when it has already run.
+pub fn cancel(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM jobs WHERE id = ${id}".exec()?
+}
+
+// --- recurring jobs ------------------------------------------------------------------
+
+pub fn every_minutes(kind: str, minutes: i64) -> Recurring {
+    Recurring { kind: kind.clone(), every_ms: (if minutes < 1i64 { 1i64 } else { minutes }) * MINUTE_MS, at_ms: 0i64 }
+}
+
+pub fn hourly(kind: str) -> Recurring {
+    Recurring { kind: kind.clone(), every_ms: HOUR_MS, at_ms: 0i64 }
+}
+
+/// Every day at hour:minute UTC.
+pub fn daily_at(kind: str, hour: i64, minute: i64) -> Recurring {
+    Recurring { kind: kind.clone(), every_ms: DAY_MS, at_ms: hour * HOUR_MS + minute * MINUTE_MS }
+}
+
+/// Adds a job for each recurring kind whose next period has started. A kind seen for the first
+/// time waits for its next period. Periods missed while the app was off run once, not once each.
+pub fn add_recurring(list: Vec<Recurring>, now_ms: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for i in 0..list.len() {
+        let item = list[i].clone()
+        let slot = (now_ms - item.at_ms) / item.every_ms
+        let seen: Option<Seen> = sql"SELECT slot FROM job_schedules WHERE kind = ${item.kind}".query_opt<Seen>()?
+        match seen {
+            .None => {
+                let _ = sql"INSERT INTO job_schedules (kind, slot) VALUES (${item.kind}, ${slot}) ON CONFLICT (kind) DO NOTHING".exec()?
+            },
+            .Some(last) => {
+                if slot == last.slot { continue }
+                // A changed interval can make the slot smaller; record it without running.
+                if slot > last.slot { add_once("recurring:${item.kind}", item.kind, "", now_ms)? }
+                let _ = sql"UPDATE job_schedules SET slot = ${slot} WHERE kind = ${item.kind}".exec()?
+            },
+        }
+    }
+}
+
+// --- running jobs --------------------------------------------------------------------
+
+/// Delay before the next attempt after `failed_attempts` failures: 1m, 5m, 15m, 1h.
+pub fn retry_delay_ms(failed_attempts: i64) -> i64 {
+    if failed_attempts <= 1i64 { return MINUTE_MS }
+    if failed_attempts == 2i64 { return 5i64 * MINUTE_MS }
+    if failed_attempts == 3i64 { return 15i64 * MINUTE_MS }
+    HOUR_MS
+}
+
+/// Queued jobs that may run at `now_ms`, oldest first.
+pub fn due(now_ms: i64, limit: u64) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    let lim = (if limit > 100u64 { 100u64 } else { limit }).to_i64()
+    sql"SELECT id, kind, payload, status, attempts, last_error, run_at_ms FROM jobs WHERE status = 'queued' AND run_at_ms <= ${now_ms} ORDER BY run_at_ms ASC, id ASC LIMIT ${lim}".query_as<Job>()?
+}
+
+/// Takes a job for this worker by counting the attempt and hiding the job for CLAIM_MS. If the
+/// worker dies, the job becomes due again.
+pub fn claim(job: Job, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed: i64 = sql"UPDATE jobs SET attempts = attempts + 1, run_at_ms = ${now_ms + CLAIM_MS} WHERE id = ${job.id} AND status = 'queued' AND attempts = ${job.attempts} AND run_at_ms = ${job.run_at_ms}".exec()?
+    changed > 0i64
+}
+
+/// Deletes a finished job, or records the failure and plans the next attempt.
+pub fn finish(job: Job, result: Result<(), str>, now_ms: i64) needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    match result {
+        .Ok(_) => { let _ = sql"DELETE FROM jobs WHERE id = ${job.id}".exec()? },
+        .Err(error) => {
+            let attempt = if job.attempts >= MAX_ATTEMPTS { MAX_ATTEMPTS } else { job.attempts + 1i64 }
+            let status = if attempt >= MAX_ATTEMPTS { "failed" } else { "queued" }
+            let short = if error.len() > 400u64 { error[0u64..std.text.floor_char_boundary(error, 400u64)].clone() } else { error.clone() }
+            let _ = sql"UPDATE jobs SET status = ${status}, last_error = ${short}, run_at_ms = ${now_ms + retry_delay_ms(attempt)} WHERE id = ${job.id}".exec()?
+            std.sys.Stdio.eprintln("jobs: ${job.kind} ${job.id} attempt ${attempt}/${MAX_ATTEMPTS} failed: ${short}")
+        },
+    }
+}
+
+/// Runs up to `limit` due jobs and returns how many were attempted. Called by the worker.
+pub fn work(limit: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    let done: Result<u64, sql.Error> = try {
+        let start = app.identity.now_ms()
+        add_recurring(app.modules.recurring_jobs(), start)?
+        let jobs = due(start, limit)?
+        let attempted = 0u64
+        for i in 0..jobs.len() {
+            let job = jobs[i].clone()
+            if !claim(job, app.identity.now_ms())? { continue }
+            attempted += 1u64
+            // Every attempt so far ended with the worker dying: stop before it dies again.
+            let result: Result<(), str> = if job.attempts >= MAX_ATTEMPTS {
+                .Err("the worker stopped during every attempt")
+            } else {
+                app.modules.run_job(job.kind, job.payload)
+            }
+            finish(job, result, app.identity.now_ms())?
+        }
+        if attempted > 0u64 {
+            let _ = sql"DELETE FROM jobs WHERE status = 'failed' AND created_at_ms < ${start - KEEP_MS}".exec()?
+        }
+        attempted
+    }
+    match done {
+        .Ok(n) => n,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("jobs: database error: ${error}")
+            0u64
+        },
+    }
+}

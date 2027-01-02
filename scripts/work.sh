@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run one pass of the scheduled work queue: target/app work --limit N (builds if missing).
+# Run one pass of background work by hand: target/app work --limit N (builds if missing).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./common.sh
@@ -9,15 +9,16 @@ usage() {
     cat <<'EOF'
 Usage: scripts/work.sh [--limit N] [--db PATH] [--build] [-- app args...]
 
-Run one pass of the scheduled worker: migrations first (idempotent), then at
-most N due outbox messages with the configured mail transport. With
+Run one pass of background work by hand. You rarely need this: the running
+server has its own worker. Migrations first (idempotent), then at most N due
+emails and N due jobs. With
 MAIL_TRANSPORT=log (the local default) full emails print to stderr; in
 production MAIL_TRANSPORT=resend with RESEND_API_KEY delivers over HTTPS.
 Exits 0 when nothing is due or mail is disabled; failed deliveries are
 recorded in mail_outbox.last_error and retried with 1m/5m/15m/1h backoff.
 
 Options:
-  --limit N    Maximum due messages to process this run (default: 20)
+  --limit N    Maximum due emails, and jobs, to process (default: 20)
   --db PATH    SQLite database path (default: DATABASE_PATH or data/app.db)
   --build      Rebuild target/app with --opt 0 before running
   -h, --help   Show this help

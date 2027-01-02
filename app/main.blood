@@ -1,4 +1,4 @@
-/// Entry point: env config, database boot, the HTTP server, and the scheduled work runner.
+/// Entry point: env config, database boot, the HTTP server, and the background worker.
 namespace app
 
 priv fn flag_value(args: [str], name: str, fallback: str) -> str {
@@ -8,6 +8,13 @@ priv fn flag_value(args: [str], name: str, fallback: str) -> str {
         i += 1u64
     }
     fallback.clone()
+}
+
+priv fn has_flag(args: [str], name: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == name { return true }
+    }
+    false
 }
 
 priv fn flag_u64(args: [str], name: str, fallback: u64) -> u64 {
@@ -60,21 +67,37 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, st
             let n = app.db.seed()
             std.sys.Stdio.eprintln("seeded records: ${n}")
         } else if mode == "work" || mode == "--work" || mode == "mail:work" || mode == "--mail:work" {
-            // Scheduled worker: migrations first, then a scoped HTTPS-capable client for
-            // worker modules (mail uses it only for Resend; log delivery needs no network).
+            // Background work: one pass, or with --watch until stopped. The web server starts its
+            // own copy (app/worker.blood). HTTPS is provided here because Blood allows its TLS
+            // layers only in main.
             app.db.migrate()?
             let limit = flag_u64(args, "--limit", 20u64)
-            let processed: u64 = provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live } {
-                app.modules.work(limit)
+            provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live } {
+                if has_flag(args, "--watch") {
+                    let with_server = has_flag(args, "--exit-with-server")
+                    scope {
+                        let parent = fork { if with_server { app.worker.exit_with_server() } }
+                        defer std.tasks.Task.cancel(move parent)
+                        app.worker.watch()
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("work processed=${app.worker.pass(limit, limit)}")
+                }
             }
-            std.sys.Stdio.eprintln("work processed=${processed}")
         } else {
             app.db.migrate()?
             let host = app.config.AppConfig.host()
             let addr = if host == "0.0.0.0" { http.ANY_ADDR } else { http.LOOPBACK }
             let shown_host = if host == "0.0.0.0" { "0.0.0.0" } else { "127.0.0.1" }
             std.sys.Stdio.eprintln("${app.brand.NAME} listening on http://${shown_host}:${app.config.AppConfig.port()}")
-            http.serve_with(app.config.AppConfig.port(), .{ addr }, { _ms => .Continue })?
+            let worker_enabled = app.config.env_str("QUEUE_WORKER_ENABLED", "true") != "false"
+            provide { std.tasks.PoolTasks } {
+                scope {
+                    let worker = fork { if worker_enabled { app.worker.supervise(db_path) } }
+                    defer std.tasks.Task.cancel(move worker)
+                    http.serve_with(app.config.AppConfig.port(), .{ addr }, { _ms => .Continue })?
+                }
+            }
         }
     }
 }

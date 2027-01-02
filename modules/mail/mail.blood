@@ -50,7 +50,7 @@ pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.S
     app.ui.error_page(404u16, "Not found", "The page does not exist.")
 }
 
-// --- public API for modules and the scheduled worker ---------------------------------
+// --- public API for modules and the background worker ---------------------------------
 
 /// True when mail can be delivered: log transport, or Resend with a non-empty API key.
 /// Reads AppConfig.mail_available(), which normalizes MAIL_TRANSPORT.
@@ -84,14 +84,10 @@ pub fn enqueue(kind: str, to_email: str, subject: str, body_text: str) -> bool n
     changed > 0i64
 }
 
-/// Delivers up to `limit` due messages and returns how many were attempted. Run by `app work`,
-/// which herman.yaml schedules every minute in production. Never fails.
+/// Delivers up to `limit` due messages and returns how many were attempted. The background worker
+/// calls it about once a second. Never fails.
 pub fn work(limit: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
-    if limit == 0u64 { return 0u64 }
-    if !available() {
-        std.sys.Stdio.eprintln("mail:work skipped: ${unavailable_reason()}")
-        return 0u64
-    }
+    if limit == 0u64 || !available() { return 0u64 }
     let transport = app.config.AppConfig.mail_transport()
     let report = deliver_due(transport, limit)
     if report.attempted > 0u64 {

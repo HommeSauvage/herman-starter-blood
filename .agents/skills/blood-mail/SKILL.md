@@ -1,6 +1,6 @@
 ---
 name: blood-mail
-description: Send email and run the outbox worker. Covers app.modules.mail (enqueue, available, absolute_link), MAIL_* settings, Resend setup, delivery and retries, and the local /dev/mailbox. Use when a feature sends email or an email is not arriving.
+description: Send email. Covers app.modules.mail (enqueue, available, absolute_link), MAIL_* settings, Resend setup, delivery and retries, and the local /dev/mailbox. Use when a feature sends email or an email is not arriving.
 ---
 
 # Email
@@ -37,8 +37,7 @@ if app.modules.mail.available() {
 
 ## Delivery
 
-- `./target/app work` sends what is due. `herman.yaml` runs it every minute, so an email can take up
-  to a minute. Locally, run `./scripts/work.sh`.
+- The worker that runs beside the server sends what is due within about a second.
 - A failure is retried after 1, 5, 15, and 60 minutes, then marked `failed`.
 - A row is claimed before it is sent, and its id is the idempotency key at Resend, so two workers
   do not send it twice.
@@ -50,7 +49,8 @@ if app.modules.mail.available() {
 1. Locally, open `/dev/mailbox`. It shows each message, its status, and the last error.
 2. Run `./scripts/preflight.sh`. It reports the transport and whether a key is set.
 3. Look at the table: `SELECT to_email, status, attempts, last_error FROM mail_outbox ORDER BY created_at_ms DESC LIMIT 20`.
-4. Rows stuck at `queued` mean the worker is not running, or the transport is `none`.
+4. Rows stuck at `queued` mean the transport is `none`, or the worker is off
+   (`QUEUE_WORKER_ENABLED=false`). The server log says so when the worker stops.
 
 Tests use `mail_transport: "log"`, call `app.modules.mail.work(20u64)`, and check the row. Never
 call a real provider in a test. There are no attachments, and Resend is the only provider.

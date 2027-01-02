@@ -27,6 +27,8 @@ priv fn core_migrations() -> Vec<sql.Migration> {
 /// reusing their old module band. Sorting lets core, module, and high-band migrations mix.
 pub fn all_migrations() -> Vec<sql.Migration> {
     let all = core_migrations()
+    let job_migrations = app.jobs.migrations()
+    for i in 0..job_migrations.len() { all.push(job_migrations[i].clone()) }
     let module_migrations = app.modules.migrations()
     for i in 0..module_migrations.len() {
         all.push(module_migrations[i].clone())

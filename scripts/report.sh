@@ -301,8 +301,8 @@ if [ "$mail_module" = "1" ]; then
         resend) if [ "$resend_key" = "1" ]; then mail_available=1; fi ;;
     esac
 fi
-work_scheduled=0
-if [ -f "${ROOT}/herman.yaml" ] && grep -q 'target/app work' "${ROOT}/herman.yaml"; then work_scheduled=1; fi
+worker_enabled=1
+if [ "$(env_value QUEUE_WORKER_ENABLED 'true')" = "false" ]; then worker_enabled=0; fi
 worker_script=""
 if [ -f "${ROOT}/scripts/work.sh" ]; then worker_script="scripts/work.sh"; fi
 worker_modules=""
@@ -390,7 +390,7 @@ mail_from_out="$(env_value MAIL_FROM '')"
 [ -n "$mail_from_out" ] || mail_from_out="noreply@example.com"
 mail_from_name_out="$(env_value MAIL_FROM_NAME '')"
 [ -n "$mail_from_name_out" ] || mail_from_name_out="$app_name"
-json="${json},\"mail\":{\"module\":$(json_bool "$mail_module"),\"transport\":$(json_str "$mail_transport"),\"available\":$(json_bool "$mail_available"),\"from\":$(json_str "$mail_from_out"),\"fromName\":$(json_str "$mail_from_name_out"),\"resendKeySet\":$(json_bool "$resend_key"),\"devMailbox\":$(json_str_or_null "$dev_mailbox"),\"worker\":{\"command\":\"./target/app work\",\"script\":$(json_str_or_null "$worker_script"),\"scheduled\":$(json_bool "$work_scheduled"),\"modules\":[${worker_modules_json}]}}"
+json="${json},\"mail\":{\"module\":$(json_bool "$mail_module"),\"transport\":$(json_str "$mail_transport"),\"available\":$(json_bool "$mail_available"),\"from\":$(json_str "$mail_from_out"),\"fromName\":$(json_str "$mail_from_name_out"),\"resendKeySet\":$(json_bool "$resend_key"),\"devMailbox\":$(json_str_or_null "$dev_mailbox"),\"worker\":{\"command\":\"./target/app work --watch\",\"script\":$(json_str_or_null "$worker_script"),\"enabled\":$(json_bool "$worker_enabled"),\"modules\":[${worker_modules_json}]}}"
 json="${json},\"passkeys\":{\"module\":$(json_bool "$passkeys_module"),\"client\":$(json_str_or_null "$passkeys_client"),\"rpConfigured\":$(json_bool "$rp_configured")}"
 json="${json},\"uploads\":{\"module\":$(json_bool "$uploads_module"),\"dir\":$(json_str "$uploads_dir"),\"exists\":$(json_bool "$uploads_exists"),\"writable\":$(json_bool "$uploads_writable")}"
 json="${json},\"assets\":[${assets_json}]"

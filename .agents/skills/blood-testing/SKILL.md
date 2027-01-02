@@ -66,4 +66,4 @@ kill "$pid"
 ```
 
 Stop only the process you started, by its id. For a visual change, open the page at 1440 and 390
-pixels, in light and dark. `./scripts/work.sh` and `/dev/mailbox` show the email a flow sent.
+pixels, in light and dark. `/dev/mailbox` shows the email a flow sent.

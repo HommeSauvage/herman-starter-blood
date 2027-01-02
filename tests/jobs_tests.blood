@@ -1,0 +1,124 @@
+/// Background job tests: saving, retries, claims, one-time ids, transactions, and recurring jobs.
+namespace tests.jobs
+
+priv fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Test Starter",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+priv fn count(status: str) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) FROM jobs WHERE status = ${status}".scalar<i64>() ?? -1i64
+}
+
+priv fn only_job() -> app.jobs.Job needs { sql.Db } fails { sql.Error } {
+    let jobs: Vec<app.jobs.Job> = sql"SELECT id, kind, payload, status, attempts, last_error, run_at_ms FROM jobs".query_as<app.jobs.Job>()?
+    assert jobs.len() == 1u64
+    jobs[0u64].clone()
+}
+
+test "a job is saved, hidden while it runs, retried with growing pauses, and then marked failed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, sql.sqlite.Memory } {
+        app.db.migrate()?
+        let now = app.identity.now_ms()
+        app.jobs.add("notes.export", "n1")?
+        app.jobs.add_at("notes.export", "later", now + 3_600_000i64)?
+        assert app.jobs.due(now + 1_000i64, 10u64)?.len() == 1u64
+        app.jobs.finish(app.jobs.due(now + 1_000i64, 10u64)?[0u64].clone(), .Ok(()), now)?
+        let job = only_job()?
+        assert job.payload == "later"
+        let pauses: [i64] = [60_000i64, 300_000i64, 900_000i64, 3_600_000i64]
+        let at = job.run_at_ms
+        for i in 0..5u64 {
+            let due = app.jobs.due(at, 10u64)?
+            assert due.len() == 1u64
+            assert app.jobs.claim(due[0u64], at)?
+            assert !app.jobs.claim(due[0u64], at)?
+            assert app.jobs.due(at + app.jobs.CLAIM_MS - 1i64, 10u64)?.is_empty()
+            assert app.jobs.due(at + app.jobs.CLAIM_MS, 10u64)?.len() == 1u64
+            app.jobs.finish(due[0u64], .Err("boom"), at)?
+            let after = only_job()?
+            assert after.last_error == "boom"
+            assert after.attempts == i.to_i64() + 1i64
+            if i < 4u64 {
+                assert after.status == "queued"
+                assert after.run_at_ms == at + pauses[i]
+            } else {
+                assert after.status == "failed"
+            }
+            at = after.run_at_ms
+        }
+        assert app.jobs.due(at + app.jobs.KEEP_MS, 10u64)?.is_empty()
+    }
+}
+
+test "the worker reports a job nobody runs, and gives up on one that kills it every time" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        app.jobs.add("nobody.task", "x")?
+        assert app.jobs.work(10u64) == 1u64
+        assert only_job()?.status == "queued"
+        assert only_job()?.last_error.contains("no installed module")
+        assert app.jobs.work(10u64) == 0u64
+        let _ = sql"UPDATE jobs SET attempts = ${app.jobs.MAX_ATTEMPTS}, run_at_ms = 0".exec()?
+        assert app.jobs.work(10u64) == 1u64
+        assert only_job()?.status == "failed"
+        assert only_job()?.last_error.contains("worker stopped")
+    }
+}
+
+test "a named job is added once, can be cancelled, and can be added again after it failed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        app.db.migrate()?
+        app.jobs.add_once("remind:1", "notes.remind", "first", 5i64)?
+        app.jobs.add_once("remind:1", "notes.remind", "second", 9i64)?
+        assert only_job()?.payload == "first"
+        let _ = sql"UPDATE jobs SET status = 'failed', attempts = 5".exec()?
+        app.jobs.add_once("remind:1", "notes.remind", "third", 9i64)?
+        assert only_job()?.payload == "third"
+        assert only_job()?.status == "queued"
+        assert only_job()?.attempts == 0i64
+        app.jobs.cancel("remind:1")?
+        assert count("queued") == 0i64
+    }
+}
+
+test "a job added in a transaction exists only if the transaction is saved" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        app.db.migrate()?
+        let undone: Result<(), sql.Error> = try {
+            sql.tx_write { mut tx =>
+                app.jobs.add_in(mut tx, "notes.export", "lost")?
+                let _ = tx.exec(sql"INSERT INTO no_such_table (id) VALUES (1)")?
+            }?
+        }
+        assert undone is .Err(_)
+        assert count("queued") == 0i64
+        sql.tx_write { mut tx => app.jobs.add_in(mut tx, "notes.export", "kept")? }?
+        assert only_job()?.payload == "kept"
+    }
+}
+
+test "a recurring job waits for its first period, runs once per period, and never piles up" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        app.db.migrate()?
+        let day = 86_400_000i64
+        let three = 3i64 * 3_600_000i64
+        let list: Vec<app.jobs.Recurring> = [app.jobs.daily_at("notes.cleanup", 3i64, 0i64)]
+        app.jobs.add_recurring(list, 100i64 * day + three + 1i64)?
+        app.jobs.add_recurring(list, 101i64 * day + three - 1i64)?
+        assert count("queued") == 0i64
+        app.jobs.add_recurring(list, 101i64 * day + three)?
+        app.jobs.add_recurring(list, 101i64 * day + three + 1_000i64)?
+        assert only_job()?.kind == "notes.cleanup"
+        app.jobs.add_recurring(list, 105i64 * day + three)?
+        assert count("queued") == 1i64
+    }
+}

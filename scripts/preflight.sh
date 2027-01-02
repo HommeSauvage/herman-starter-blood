@@ -541,32 +541,22 @@ else
 fi
 
 # --- worker & dev mailbox hints ---------------------------------------------
-work_scheduled=0
-if [ -f "${ROOT}/herman.yaml" ] && grep -q 'target/app work' "${ROOT}/herman.yaml"; then
-    work_scheduled=1
+if [ "${QUEUE_WORKER_ENABLED:-true}" = "false" ]; then
+    warn "worker: QUEUE_WORKER_ENABLED=false; email and jobs wait until you run ./target/app work --watch"
+else
+    ok "worker: the web server runs email and background jobs"
+fi
+if [ -f "${ROOT}/herman.yaml" ] && grep -q '^schedules:' "${ROOT}/herman.yaml"; then
+    fail "herman.yaml: hosting does not run schedules; use app.jobs instead (.agents/skills/blood-jobs/SKILL.md)"
 fi
 if [ "$mail_installed" = "1" ]; then
-    if [ -f "${ROOT}/scripts/work.sh" ]; then
-        worker_cmd="./scripts/work.sh (or ./target/app work)"
-    else
-        worker_cmd="./target/app work"
-    fi
-    if [ "$work_scheduled" = "1" ]; then
-        ok "mail-worker: schedule found in herman.yaml (./target/app work, every minute; timeout 60s, overlap forbid)"
-        hint "mail-worker: ${worker_cmd} --limit N processes queued outbox mail now; migration 8001 creates mail_outbox"
-    else
-        hint "mail-worker: ${worker_cmd} processes queued outbox mail; no ./target/app work schedule found in herman.yaml (run it manually or add a schedule)"
-        if [ "$app_env" = "production" ]; then
-            warn "mail-worker: mail module installed in production but herman.yaml has no ./target/app work schedule; queued mail will not be delivered"
-        fi
-    fi
     if [ "$app_env" = "local" ]; then
-        hint "mail-dev: GET /dev/mailbox lists the 50 most recent outbox rows including bodies (local only; run the worker to mark rows sent)"
+        hint "mail-dev: GET /dev/mailbox lists the 50 most recent outbox rows including bodies (local only)"
     elif [ "$app_env" != "production" ]; then
         hint "mail-dev: GET /dev/mailbox lists recent outbox rows (non-local dev requires sign-in; 404 in production)"
     fi
 else
-    hint "mail-worker: mail module not installed — ./target/app work runs no worker modules and email features are unavailable"
+    hint "mail: module not installed; email features are unavailable"
 fi
 
 # --- summary ----------------------------------------------------------------

@@ -275,7 +275,6 @@ test "mail work respects --limit, transport availability, and never fails when u
         assert app.modules.mail.work(20u64) == 0u64
         let queued: i64 = sql"SELECT COUNT(*) FROM mail_outbox WHERE status = 'queued' AND attempts = 0".scalar<i64>()?
         assert queued == 1i64
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("mail:work skipped:")
     }
 }
 

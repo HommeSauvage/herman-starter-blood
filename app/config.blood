@@ -45,7 +45,7 @@ pub shareable service AppConfig {
     fn require_options() -> web.http.RequireOptions
 }
 
-priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+pub fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) => v.trim().clone(),
         .None => fallback.clone(),

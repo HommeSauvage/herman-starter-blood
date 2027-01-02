@@ -11,6 +11,8 @@ runtime:
   # One-shot release step before the web process starts (idempotent; also
   # runs automatically when the server boots).
   releaseCommand: ./target/app migrate
+  # One process: the web server starts the background worker itself (app/worker.blood). Hosting
+  # does not run `schedules`, and a second process could not see the SQLite file, so use app.jobs.
   processes:
     web: {}
 databases:
@@ -22,13 +24,3 @@ databases:
       seedCommand: ./target/app seed
     production:
       firstSeedCommand: ./target/app seed
-schedules:
-  # Mail outbox worker: runs migrations (idempotent), then processes due queued
-  # messages (log locally, Resend in production) with 1m/5m/15m/1h backoff.
-  # One pass per minute, capped at 60s; never overlap two worker runs.
-  mail:
-    cron: "*/1 * * * *"
-    timezone: UTC
-    command: ./target/app work
-    timeoutSeconds: 60
-    overlap: forbid

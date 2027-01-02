@@ -1,12 +1,12 @@
 ---
 name: blood-deploy
-description: Build and deploy the app. Covers the Dockerfile, herman.yaml, production environment variables, the every-minute worker, the /data volume, and a local smoke test of the image. Use before changing Dockerfile or herman.yaml, deploying, or debugging production.
+description: Build and deploy the app. Covers the Dockerfile, herman.yaml, production environment variables, the background worker, the /data volume, and a local smoke test of the image. Use before changing Dockerfile or herman.yaml, deploying, or debugging production.
 ---
 
 # Deploy
 
 The image holds one binary (`target/app`) and `public/`. There is no Node. `herman.yaml` tells Herman
-Hosting how to build it, check it, migrate it, and run the worker.
+Hosting how to build it, check it, and migrate it.
 
 ## Environment
 
@@ -20,6 +20,7 @@ Hosting how to build it, check it, migrate it, and run the worker.
 | `DATABASE_PATH` | `/data/db` | Set by the platform |
 | `APP_KEY` | 32 bytes, hex or base64 | Optional. If unset, `app.key` is created beside the database |
 | `DEMO_PASSWORD` | unset | Setting it creates a demo account |
+| `QUEUE_WORKER_ENABLED` | `true` | `false` stops the server from starting the worker |
 | `HOST`, `PORT`, `APP_ROOT` | set by the image | |
 
 A malformed `APP_KEY` or an unreadable key file stops the app at startup. Check with
@@ -29,11 +30,11 @@ A malformed `APP_KEY` or an unreadable key file stops the app at startup. Check 
 
 ## herman.yaml
 
-Only `build`, `runtime`, `databases`, and `schedules` are allowed.
+Use only `build`, `runtime`, and `databases`.
 
 - `releaseCommand` migrates before the new version starts. The app also migrates when it boots.
-- The `mail` schedule runs `./target/app work` every minute. It calls `work(limit)` in every module
-  that has one, so new background work needs no new schedule. A run has 60 seconds.
+- The web process starts the background worker itself. Do not add `schedules` (hosting does not run
+  them) or a second process (it could not see the database). Use a job: `blood-jobs`.
 
 ## State
 

@@ -24,6 +24,7 @@ You need macOS 15 or newer on Apple silicon, or Linux on x86-64 or arm64, with g
   passkeys, a session list, a security log, rate limits, and account deletion.
 - **Teams:** roles, email invitations, ownership transfer.
 - **Email:** an outbox with retries, sent through Resend, with HTML and text versions.
+- **Background jobs:** saved in the database, retried on failure, now, later, or on a schedule.
 - **Notifications:** an inbox, email, and per-person preferences.
 - **Authorization:** policies in one place, used by every module.
 - **Interface:** landing page, dashboard, settings, and a component for most needs, in light and dark.
@@ -70,5 +71,5 @@ Copy `.env.example` to `.env` for local changes. In production set at least `APP
 
 ## Limits
 
-One running instance, because of SQLite. Email leaves within a minute, not instantly. Resend is the
+One running instance, because of SQLite. Background jobs run one at a time. Resend is the
 only email provider. There are no live updates: pages change when they load.

@@ -24,7 +24,7 @@ Example: tell a customer that an invoice is ready.
 
 4. Run `./scripts/modules.sh lock`, so the dependency on `mail` or `notifications` is recorded.
 
-5. Try it: use the feature, run `./scripts/work.sh`, and open `/dev/mailbox`.
+5. Try it: use the feature and open `/dev/mailbox`. The running app sends it within a second.
 
 6. Test it: with `mail_transport: "log"`, do the action and check `to_email` and `body_text` in
    `mail_outbox`. With `"none"`, check that the page says the email was not sent.

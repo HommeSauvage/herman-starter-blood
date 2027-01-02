@@ -181,7 +181,7 @@ priv fn deliver_due(transport: str, limit: u64) -> WorkReport needs { http.Clien
             },
         }
     }
-    prune(app.identity.now_ms())
+    if report.attempted > 0u64 { prune(app.identity.now_ms()) }
     report
 }
 

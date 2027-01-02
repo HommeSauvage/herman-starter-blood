@@ -27,6 +27,17 @@ pub fn gate() -> app.authz.Gate {
     gate
 }
 
+pub fn run_job(kind: str, payload: str) -> Result<(), str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    let _ = kind
+    let _ = payload
+    .Err("no installed module runs this kind of job")
+}
+
+pub fn recurring_jobs() -> Vec<app.jobs.Recurring> {
+    let all: Vec<app.jobs.Recurring> = []
+    all
+}
+
 pub fn account_deletion_problem(user_id: str) -> str needs { sql.Db } {
     let problem = app.modules.teams.account_deletion_problem(user_id)
     if !problem.is_empty() { return problem }

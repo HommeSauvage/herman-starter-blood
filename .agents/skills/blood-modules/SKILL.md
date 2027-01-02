@@ -52,7 +52,8 @@ Optional. `lock` finds these in the source and connects them:
 | Export | For |
 |---|---|
 | `register_policies(mut gate: app.authz.Gate)` | Access rules. See `blood-authz` |
-| `work(limit: u64) -> u64` | Background work, run every minute by `./target/app work` |
+| `run_job(kind, payload)` and `recurring_jobs()` | Background jobs. See `blood-jobs` |
+| `work(limit: u64) -> u64` | A queue of the module's own, called every second. Only `mail` needs it. Use jobs |
 | `delete_account_data(user_id)` and `account_deletion_problem(user_id) -> str` | Deleting an account. The first removes the person's rows. The second returns a reason to refuse, or `""` |
 
 ## Route ids

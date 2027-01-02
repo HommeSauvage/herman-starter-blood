@@ -69,6 +69,8 @@ pub struct LockModule {
     pub policies: bool,
     @std.Json(default)
     pub accountData: bool,
+    @std.Json(default)
+    pub jobs: bool,
     pub checksum: str,
     pub manifestSha256: str,
     @std.Json(rename: "requires")
@@ -533,6 +535,7 @@ fn empty_registry() -> str {
     out.push("pub fn gate() -> app.authz.Gate {\n")
     out.push("    app.authz.Gate.new()\n")
     out.push("}\n\n")
+    out.push(job_functions([]))
     out.push(account_data_functions([]))
     out.push("pub fn nav(_signed_in: bool) -> Vec<app.ui.NavItem> { [] }\n\n")
     out.push("pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { let _ = b }\n\n")
@@ -541,6 +544,23 @@ fn empty_registry() -> str {
     out.push("pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {\n")
     out.push("    app.ui.error_page(404u16, \"Not found\", \"The page does not exist.\")\n")
     out.push("}\n")
+    out
+}
+
+/// The two job hooks: a job kind starts with the id of the module that runs it.
+fn job_functions(ids: Vec<str>) -> str {
+    let out = std.text.with_capacity(600u64)
+    out.push("pub fn run_job(kind: str, payload: str) -> Result<(), str> needs ${WORKER_NEEDS} {\n")
+    for i in 0..ids.len() { out.push("    if kind.starts_with(\"${ids[i]}.\") { return app.modules.${ids[i]}.run_job(kind, payload) }\n") }
+    if ids.is_empty() { out.push("    let _ = kind\n    let _ = payload\n") }
+    out.push("    .Err(\"no installed module runs this kind of job\")\n}\n\n")
+    out.push("pub fn recurring_jobs() -> Vec<app.jobs.Recurring> {\n")
+    out.push("    let all: Vec<app.jobs.Recurring> = []\n")
+    for i in 0..ids.len() {
+        out.push("    let m = app.modules.${ids[i]}.recurring_jobs()\n")
+        out.push("    for i in 0..m.len() { all.push(m[i].clone()) }\n")
+    }
+    out.push("    all\n}\n\n")
     out
 }
 
@@ -632,6 +652,14 @@ fn render_registry(lock: ModulesLock) -> str {
             .None => (),
         }
     }
+    let job_ids: Vec<str> = []
+    for i in 0..ids.len() {
+        match lock.modules.get_view(ids[i]) {
+            .Some(m) => { if m.jobs { job_ids.push(ids[i].clone()) } },
+            .None => (),
+        }
+    }
+    out.push(job_functions(job_ids))
     out.push(account_data_functions(data_ids))
     out.push("pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {\n")
     out.push("    let items: Vec<app.ui.NavItem> = []\n")
@@ -886,6 +914,7 @@ fn cmd_list() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 if m.worker { flags.push(", worker") }
                 if m.policies { flags.push(", policies") }
                 if m.accountData { flags.push(", account data") }
+                if m.jobs { flags.push(", jobs") }
                 outln("${id}@${m.version}  ${m.name}  (${flags})  files=${m.files.len()}")
                 if m.dependencies.modules.len() > 0u64 {
                     let dep_ids = m.dependencies.modules.keys_cloned()
@@ -1194,6 +1223,7 @@ fn refresh_entry(mut m: LockModule) -> str needs { std.sys.Fs } {
     m.worker = source.contains("\npub fn work(")
     m.policies = source.contains("\npub fn register_policies(")
     m.accountData = source.contains("\npub fn delete_account_data(")
+    m.jobs = source.contains("\npub fn run_job(")
     m.checksum = entry_checksum(m.manifestSha256, paths, m.files)
     source
 }
@@ -1354,6 +1384,7 @@ fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio,
         worker: false,
         policies: true,
         accountData: true,
+        jobs: false,
         checksum: "",
         manifestSha256: sha256_value(std.bytes.of_str("local:${id}")),
         dependencies: RequiresInfo { toolchain: pins.toolchain.clone(), bloodWeb: pins.bloodWeb.clone(), modules: std.BTreeMap.new<str, str>() },

@@ -1,0 +1,50 @@
+/// The background worker: a second process that the web server starts, watches, and restarts. It
+/// lives in the same container because SQLite is a file only this container can see, and it is a
+/// process of its own so a crashing job never takes the site down.
+namespace app.worker
+
+/// Pause between passes when nothing is due.
+priv const IDLE_SECONDS: i64 = 1i64
+/// Pause before starting the worker again after it stops.
+priv const RESTART_SECONDS: i64 = 3i64
+
+/// One pass: due mail first, then due jobs.
+pub fn pass(limit: u64, job_limit: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    app.modules.work(limit) + app.jobs.work(job_limit)
+}
+
+/// Passes forever. One job per pass, so a queue of slow jobs cannot hold up mail for long.
+pub fn watch() needs { sql.Db, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    while true {
+        if pass(20u64, 1u64) == 0u64 {
+            std.tasks.sleep(std.time.seconds(IDLE_SECONDS)) catch { _ => return }
+        }
+    }
+}
+
+/// Ends this process when the web server is gone: the server holds the other end of stdin.
+pub fn exit_with_server() needs { std.sys.Stdio, std.sys.Process } {
+    let buffer = std.bytes.Bytes.new()
+    while true {
+        buffer.clear()
+        let n = std.sys.Stdio.read_in(mut buffer) catch { _ => 0u64 }
+        if n == 0u64 { std.sys.Process.exit(0u8) }
+    }
+}
+
+/// Keeps one worker process running until the surrounding scope is cancelled.
+pub fn supervise(db_path: str) needs { std.tasks.Tasks, std.sys.Process, std.sys.Stdio } {
+    while true {
+        let result: Result<std.sys.Exit, std.sys.IoError> = try {
+            let command = std.sys.command(std.sys.Process.self_path()?)
+            command.args = ["work", "--watch", "--exit-with-server", "--db", db_path.clone()]
+            let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+            std.sys.IoChild.wait(move child)?
+        }
+        std.tasks.sleep(std.time.seconds(RESTART_SECONDS)) catch { _ => return }
+        match result {
+            .Ok(exit) => std.sys.Stdio.eprintln("worker: stopped (${exit}), starting it again"),
+            .Err(error) => std.sys.Stdio.eprintln("worker: could not start (${error}), trying again"),
+        }
+    }
+}
