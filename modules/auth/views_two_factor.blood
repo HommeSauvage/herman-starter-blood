@@ -1,0 +1,195 @@
+/// Two-factor authentication views: setup/status, one-time recovery codes, login challenge.
+namespace app.modules.auth
+
+priv fn recovery_codes_page(account: app.identity.User, codes: Vec<str>, heading: str, message: str, back_href: str) -> http.Response {
+    app.ui.page("Recovery codes", .Some(account.clone()), "/settings/profile", { v =>
+        v.el("div") { v =>
+            v.attr("class", "stack")
+            app.ui.page_header(mut v, heading.clone(), message.clone()) { _v => }
+            v.el("section") { v =>
+                v.attr("class", "card narrow")
+                app.ui.alert(mut v, "warning", "These recovery codes are shown only once. Store them somewhere safe; each code works a single time.")
+                v.el("ol") { v =>
+                    v.attr("class", "stack-sm")
+                    for i in 0..codes.len() {
+                        v.el("li") { v =>
+                            v.el("code") { v => v.text(codes[i].clone()) }
+                        }
+                    }
+                }
+                v.el("div") { v =>
+                    v.attr("class", "row")
+                    link_button(mut v, back_href.clone(), "I have saved these codes", "btn btn-primary")
+                    link_button(mut v, "/settings/security", "Back to security", "btn btn-ghost")
+                }
+            }
+        }
+    })
+}
+
+priv fn two_factor_settings_page(req: http.Request, account: app.identity.User, enabled: bool, pending_secret: str, recovery_left: i64, notice: str, error: str, status: u16) -> http.Response needs { app.config.AppConfig } {
+    let email = account.email.clone()
+    let uri = if !pending_secret.is_empty() { totp_provisioning_uri(pending_secret, email.clone(), app.config.AppConfig.app_name()) } else { "" }
+    let resp = app.ui.page("Two-factor authentication", .Some(account.clone()), "/settings/profile", { v =>
+        v.el("div") { v =>
+            v.attr("class", "stack")
+            app.ui.page_header(mut v, "Two-factor authentication", "Protect ${email} with a 6-digit authenticator code in addition to your password.") { _v => }
+            app.ui.alert(mut v, "success", notice.clone())
+            app.ui.alert(mut v, "error", error.clone())
+            if enabled {
+                v.el("section") { v =>
+                    v.attr("class", "card")
+                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Status") }
+                    v.el("p") { v =>
+                        v.text("Two-factor authentication is ")
+                        app.ui.badge(mut v, "Enabled", "success")
+                        v.text(" for this account.")
+                    }
+                    v.el("p") { v => v.attr("class", "muted"); v.text("Recovery codes remaining: ${recovery_left} of 10.") }
+                    if recovery_left <= 0i64 {
+                        app.ui.alert(mut v, "warning", "You have no recovery codes left. Regenerate them below, or disable two-factor authentication.")
+                    }
+                    v.el("p") { v => v.attr("class", "muted"); v.text("When you sign in you will be asked for a 6-digit authenticator code or one of your recovery codes.") }
+                }
+                v.el("div") { v =>
+                    v.attr("class", "split")
+                    v.el("section") { v =>
+                        v.attr("class", "card")
+                        v.el("h2") { v => v.attr("class", "card-title"); v.text("Regenerate recovery codes") }
+                        v.el("p") { v => v.attr("class", "muted"); v.text("Generate 10 new single-use recovery codes. Previous codes stop working immediately.") }
+                        v.el("form") { v =>
+                            v.attr("action", "/settings/two-factor/recovery-codes")
+                            v.attr("method", "post")
+                            app.ui.field(mut v, "Current password", "current_password", "password", "", "", true)
+                            app.ui.field(mut v, "Authentication or recovery code", "code", "text", "", "", true)
+                            v.el("div") { v =>
+                                v.attr("class", "form-actions")
+                                app.ui.submit(mut v, "Regenerate recovery codes")
+                            }
+                        }
+                    }
+                    v.el("section") { v =>
+                        v.attr("class", "card card-quiet")
+                        v.el("h2") { v => v.attr("class", "card-title"); v.text("Disable two-factor authentication") }
+                        v.el("p") { v => v.attr("class", "muted"); v.text("Turn off the second step. Confirm your current password and a valid authenticator or recovery code.") }
+                        v.el("form") { v =>
+                            v.attr("action", "/settings/two-factor/disable")
+                            v.attr("method", "post")
+                            app.ui.field(mut v, "Current password", "current_password", "password", "", "", true)
+                            app.ui.field(mut v, "Authentication or recovery code", "code", "text", "", "", true)
+                            v.el("div") { v =>
+                                v.attr("class", "form-actions")
+                                v.el("button") { v =>
+                                    v.attr("type", "submit")
+                                    v.attr("class", "btn btn-danger")
+                                    v.text("Disable two-factor authentication")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !pending_secret.is_empty() {
+                v.el("section") { v =>
+                    v.attr("class", "card")
+                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Set up an authenticator app") }
+                    v.el("p") { v => v.text("Add this account to a TOTP authenticator app (for example 1Password, Google Authenticator, or Authy) using the setup key or provisioning URI below, then enter the 6-digit code it shows.") }
+                    v.el("p") { v => v.attr("class", "muted"); v.text("Manual setup key") }
+                    v.el("p") { v =>
+                        v.attr("class", "mono break-word")
+                        v.el("code") { v => v.attr("id", "totp-secret"); v.text(pending_secret.clone()) }
+                    }
+                    v.el("p") { v => v.attr("class", "muted"); v.text("Provisioning URI") }
+                    v.el("p") { v =>
+                        v.attr("class", "mono break-word")
+                        v.el("code") { v => v.attr("id", "totp-uri"); v.text(uri.clone()) }
+                    }
+                    v.el("form") { v =>
+                        v.attr("action", "/settings/two-factor/enable")
+                        v.attr("method", "post")
+                        app.ui.field(mut v, "Authentication code", "code", "text", "", "", true)
+                        v.el("p") { v => v.attr("class", "muted"); v.text("Enter the 6-digit code from your authenticator app to finish enabling two-factor authentication.") }
+                        v.el("div") { v =>
+                            v.attr("class", "form-actions")
+                            app.ui.submit(mut v, "Enable two-factor authentication")
+                        }
+                    }
+                    v.el("form") { v =>
+                        v.attr("action", "/settings/two-factor/begin")
+                        v.attr("method", "post")
+                        v.el("div") { v =>
+                            v.attr("class", "form-actions")
+                            v.el("button") { v =>
+                                v.attr("type", "submit")
+                                v.attr("class", "btn btn-ghost")
+                                v.text("Generate a new setup key")
+                            }
+                        }
+                    }
+                }
+            } else {
+                v.el("section") { v =>
+                    v.attr("class", "card narrow")
+                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Enable two-factor authentication") }
+                    v.el("p") { v => v.text("Add a second step to sign-in: a 6-digit code from an authenticator app, plus 10 single-use recovery codes.") }
+                    v.el("form") { v =>
+                        v.attr("action", "/settings/two-factor/begin")
+                        v.attr("method", "post")
+                        app.ui.field(mut v, "Current password", "current_password", "password", "", "", true)
+                        v.el("p") { v => v.attr("class", "muted"); v.text("Confirm your password to generate a new setup key. You will enter a 6-digit code before it takes effect.") }
+                        v.el("div") { v =>
+                            v.attr("class", "form-actions")
+                            app.ui.submit(mut v, "Set up two-factor authentication")
+                        }
+                    }
+                }
+            }
+            v.el("div") { v =>
+                v.attr("class", "row")
+                link_button(mut v, "/settings/security", "Security settings", "btn btn-secondary")
+                link_button(mut v, "/dashboard", "Back to dashboard", "btn btn-ghost")
+            }
+        }
+    })
+    if status != 200u16 { resp.status = status }
+    resp
+}
+
+priv fn two_factor_challenge_page(email: str, error: str, status: u16) -> http.Response {
+    let resp = app.ui.page("Two-factor authentication", .None, "", { v =>
+        v.el("section") { v =>
+            v.attr("class", "card narrow")
+            v.el("p") { v => v.attr("class", "eyebrow"); v.text("ACCOUNTS") }
+            v.el("h1") { v => v.attr("class", "page-title"); v.text("Two-factor authentication") }
+            v.el("p") { v => v.attr("class", "page-lede"); v.text("Enter the 6-digit code from your authenticator app for ${email}, or use one of your recovery codes.") }
+            app.ui.alert(mut v, "error", error.clone())
+            v.el("form") { v =>
+                v.attr("action", "/two-factor-challenge")
+                v.attr("method", "post")
+                app.ui.field(mut v, "Authentication or recovery code", "code", "text", "", "", true)
+                v.el("div") { v =>
+                    v.attr("class", "form-actions")
+                    app.ui.submit(mut v, "Verify")
+                }
+            }
+            v.el("form") { v =>
+                v.attr("action", "/two-factor-challenge")
+                v.attr("method", "post")
+                app.ui.hidden(mut v, "cancel", "1")
+                v.el("div") { v =>
+                    v.attr("class", "form-actions")
+                    v.el("button") { v =>
+                        v.attr("type", "submit")
+                        v.attr("class", "btn btn-secondary")
+                        v.text("Cancel sign-in")
+                    }
+                }
+            }
+            v.el("p") { v =>
+                v.attr("class", "muted")
+                v.el("a") { v => v.attr("href", "/login"); v.text("Back to sign in") }
+            }
+        }
+    })
+    if status != 200u16 { resp.status = status }
+    resp
+}

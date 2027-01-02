@@ -42,10 +42,11 @@ pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Rando
     }
 }
 
-priv fn seed_demo_posts() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Env } fails { SeedFailure } {
+priv fn seed_demo_posts() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Env, app.config.AppConfig } fails { SeedFailure } {
     let email = app.identity.normalize_email(demo_email())
     let password = demo_password()
-    let user_id = ensure_demo_user(email, password)?
+    let allow_create = app.config.AppConfig.env() != "production"
+    let .Some(user_id) = ensure_demo_user(email, password, allow_create)? else { return 0u64 }
     let now_ms = app.identity.now_ms()
     let created: u64 = 0u64
     let older = now_ms - 7_200_000i64
@@ -57,12 +58,15 @@ priv fn seed_demo_posts() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, s
 }
 
 /// Returns the demo user's id. Existing accounts are never modified; when posts is installed
-/// without an auth module this creates the core `users` row with the demo password hash.
-priv fn ensure_demo_user(email: str, password: str) -> str needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random } fails { SeedFailure } {
+/// without an auth module, local/dev creates the core `users` row with the demo password hash.
+/// Production never creates a user here: auth seeds the demo account only when DEMO_PASSWORD
+/// is explicitly set, and this seed must not bypass that safeguard.
+priv fn ensure_demo_user(email: str, password: str, allow_create: bool) -> Option<str> needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random } fails { SeedFailure } {
     match app.identity.find_user_by_email(email) {
-        .Some(user) => return user.id.clone(),
+        .Some(user) => return .Some(user.id.clone()),
         .None => {},
     }
+    if !allow_create { return .None }
     let id = app.identity.new_id() catch { _ => fail .Auth }
     let salt = app.identity.random_bytes(16u64) catch { _ => fail .Auth }
     let hash = web.auth.hash_password(password, salt) catch { _ => fail .Auth }
@@ -70,7 +74,7 @@ priv fn ensure_demo_user(email: str, password: str) -> str needs { sql.Db, crypt
     let name = "Demo User"
     let verified = now_ms
     let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${verified}, ${now_ms})".exec() catch { _ => fail .Db }
-    id
+    .Some(id)
 }
 
 /// Inserts one demo post unless the demo user already has a post with the same title.

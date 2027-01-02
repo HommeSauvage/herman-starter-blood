@@ -91,6 +91,22 @@ pub fn guard(req: http.Request) -> Result<User, http.Response> needs { sql.Db, w
     }
 }
 
+/// Like guard(), but also requires a verified email address. Unverified accounts are sent
+/// to /verify-email instead of the protected page. Auth+CSRF failures still surface as
+/// guard()'s login redirect (303) or 403.
+pub fn guard_verified(req: http.Request) -> Result<User, http.Response> needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match guard(req) {
+        .Err(resp) => .Err(resp),
+        .Ok(user) => {
+            if user.email_verified_at > 0i64 {
+                .Ok(user)
+            } else {
+                .Err(web.http.see_other("/verify-email"))
+            }
+        },
+    }
+}
+
 pub fn page_guard(req: http.Request) -> Result<User, http.Response> needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
     guard(req)
 }
@@ -101,3 +117,159 @@ pub fn auth_failure_response(e: web.auth.Error) -> http.Response { auth_failure(
 pub fn signed_in(req: http.Request) -> bool needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
     current_user(req) is .Some(_)
 }
+
+// --- session metadata, rotation, revocation, and sliding expiry ----------------------
+
+/// Sessions are refreshed (sliding idle TTL) when less than a day remains; metadata
+/// last_seen_at_ms is written at most once per interval to bound DB writes.
+pub const SESSION_REFRESH_WITHIN_MS: i64 = 86_400_000i64
+pub const SESSION_TOUCH_INTERVAL_MS: i64 = 60_000i64
+
+/// A freshly minted interactive session: return the raw cookie token once; persist its hash.
+pub struct SessionIssue {
+    pub session_id: str,
+    pub token_raw: str,
+}
+
+/// Active session row joined with its metadata, for the security settings list.
+@derive(sql.Row)
+pub struct SessionInfo {
+    pub id: str,
+    pub ip: str,
+    pub ua: str,
+    pub created_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub max_expires_at_ms: i64,
+}
+
+/// Client IP from X-Forwarded-For only when a trusted proxy is configured; otherwise empty.
+/// The first address is used and must look like an IPv4/IPv6 literal (no ports, no junk).
+pub fn client_ip(req: http.Request) -> str needs { app.config.AppConfig } {
+    if !app.config.AppConfig.trust_forwarded_host() { return "" }
+    let raw = req.header("X-Forwarded-For") ?? ""
+    let parts = raw.split(",")
+    let first = parts[0].trim().clone()
+    if first.is_empty() || first.len() > 45u64 { return "" }
+    for i in 0..first.len() {
+        let b = first.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '.' || b == ':' || b == '%'
+        if !ok { return "" }
+    }
+    first
+}
+
+/// Sanitized, capped user agent for session metadata (printable ASCII, max 200 bytes).
+pub fn user_agent(req: http.Request) -> str {
+    let raw = (req.header("User-Agent") ?? "").trim().clone()
+    if raw.is_empty() { return "" }
+    let out: Vec<u8> = []
+    for i in 0..raw.len() {
+        if out.len() >= 200u64 { break }
+        let b = raw.byte(i)
+        if b >= 32u8 && b <= 126u8 { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Mints a fresh session (hashed token persisted, cookie token returned once) and records
+/// IP/user-agent metadata. Fails closed when session or metadata persistence fails.
+pub fn issue_session(req: http.Request, user_id: str) -> SessionIssue needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } fails { web.auth.Error } {
+    let entropy = random_bytes(32u64)?
+    let token = web.auth.mint_token(entropy)?
+    let session_id = new_id()?
+    let now = now_ms()
+    let session = web.auth.Session {
+        id: session_id.clone(),
+        user_id: user_id.clone(),
+        token_hash: token.hash_hex.clone(),
+        roles: [],
+        scopes: [],
+        actor_kind: .Human,
+        created_at_ms: now,
+        expires_at_ms: now + SESSION_TTL_MS,
+        max_expires_at_ms: now + SESSION_MAX_TTL_MS,
+    }
+    web.auth.Store.put_session(session)?
+    let ip = client_ip(req)
+    let ua = user_agent(req)
+    let inserted = sql"INSERT INTO auth_session_meta (session_id, user_id, ip, ua, created_at_ms, last_seen_at_ms) VALUES (${session_id}, ${user_id}, ${ip}, ${ua}, ${now}, ${now}) ON CONFLICT (session_id) DO UPDATE SET user_id = excluded.user_id, ip = excluded.ip, ua = excluded.ua, created_at_ms = excluded.created_at_ms, last_seen_at_ms = excluded.last_seen_at_ms".exec() catch { _ => 0i64 }
+    if inserted <= 0i64 {
+        let _ = web.auth.Store.delete_session(session_id) catch { _ => false }
+        fail .StoreFailed("session metadata unavailable")
+    }
+    SessionIssue { session_id, token_raw: token.raw }
+}
+
+/// Revokes the presented session (when any) and issues a fresh one: rotation for login,
+/// 2FA completion, email change, privilege change, and other session-boundary events.
+pub fn rotate_session(req: http.Request, user_id: str, old_session_id: str) -> SessionIssue needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } fails { web.auth.Error } {
+    if !old_session_id.is_empty() {
+        let _ = revoke_session(user_id, old_session_id)
+    }
+    issue_session(req, user_id)?
+}
+
+/// Owner-scoped single-session revocation; removes metadata too. False when nothing matched.
+pub fn revoke_session(user_id: str, session_id: str) -> bool needs { sql.Db } {
+    if session_id.is_empty() || user_id.is_empty() { return false }
+    let removed = sql"DELETE FROM auth_sessions WHERE id = ${session_id} AND user_id = ${user_id}".exec() catch { _ => 0i64 }
+    let _ = sql"DELETE FROM auth_session_meta WHERE session_id = ${session_id} AND user_id = ${user_id}".exec() catch { _ => 0i64 }
+    removed > 0i64
+}
+
+/// Revokes every session for a user and returns how many were removed.
+pub fn revoke_user_sessions(user_id: str) -> u64 needs { sql.Db } {
+    let removed = sql"DELETE FROM auth_sessions WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+    let _ = sql"DELETE FROM auth_session_meta WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+    if removed <= 0i64 { return 0u64 }
+    removed.to_u64()
+}
+
+/// Revokes every session for a user except keep_session_id (used on security changes).
+pub fn revoke_other_sessions(user_id: str, keep_session_id: str) -> u64 needs { sql.Db } {
+    let removed = sql"DELETE FROM auth_sessions WHERE user_id = ${user_id} AND id != ${keep_session_id}".exec() catch { _ => 0i64 }
+    let _ = sql"DELETE FROM auth_session_meta WHERE user_id = ${user_id} AND session_id != ${keep_session_id}".exec() catch { _ => 0i64 }
+    if removed <= 0i64 { return 0u64 }
+    removed.to_u64()
+}
+
+/// Lists active (unexpired) sessions for a user, newest activity first, with metadata.
+pub fn list_sessions(user_id: str, now: i64) -> Vec<SessionInfo> needs { sql.Db } {
+    let rows: Vec<SessionInfo> = sql"SELECT s.id AS id, COALESCE(m.ip, '') AS ip, COALESCE(m.ua, '') AS ua, s.created_at_ms AS created_at_ms, COALESCE(m.last_seen_at_ms, s.created_at_ms) AS last_seen_at_ms, s.expires_at_ms AS expires_at_ms, s.max_expires_at_ms AS max_expires_at_ms FROM auth_sessions s LEFT JOIN auth_session_meta m ON m.session_id = s.id WHERE s.user_id = ${user_id} AND s.expires_at_ms > ${now} AND (s.max_expires_at_ms = 0 OR s.max_expires_at_ms > ${now}) ORDER BY COALESCE(m.last_seen_at_ms, s.created_at_ms) DESC LIMIT 50".query_as<SessionInfo>() catch { _ => [] }
+    rows
+}
+
+/// Sliding idle TTL + last_seen metadata touch, called once per matched request from
+/// app.routes.Site. Never extends past the session's absolute max; never creates sessions.
+pub fn touch_session_from_request(req: http.Request) -> bool needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let cred = web.http.extract_credential(req, app.config.AppConfig.cookie_options().name)
+    let .Cookie(raw) = cred else { return false }
+    if raw.is_empty() { return false }
+    let token_hash = web.auth.hash_token(raw)
+    let found = web.auth.Store.get_session_by_hash(token_hash.clone()) catch { _ => return false }
+    let .Some(session) = found else { return false }
+    if !web.auth.ct_eq_str(token_hash, session.token_hash) { return false }
+    let now = now_ms()
+    if session.is_expired(now) { return false }
+    let policy = web.auth.SessionPolicy {
+        ttl_ms: SESSION_TTL_MS,
+        max_ttl_ms: SESSION_MAX_TTL_MS,
+        refresh_within_ms: SESSION_REFRESH_WITHIN_MS,
+    }
+    match session.next_expiry(now, policy) {
+        .Some(next) => {
+            let _ = web.auth.Store.touch_session(session.id.clone(), next) catch { _ => false }
+        },
+        .None => {},
+    }
+    let stored: i64 = sql"SELECT last_seen_at_ms FROM auth_session_meta WHERE session_id = ${session.id}".scalar<i64>() catch { _ => 0i64 }
+    let last_seen = if stored > 0i64 { stored } else { session.created_at_ms }
+    if now - last_seen >= SESSION_TOUCH_INTERVAL_MS {
+        let ip = client_ip(req)
+        let ua = user_agent(req)
+        let _ = sql"INSERT INTO auth_session_meta (session_id, user_id, ip, ua, created_at_ms, last_seen_at_ms) VALUES (${session.id}, ${session.user_id}, ${ip}, ${ua}, ${session.created_at_ms}, ${now}) ON CONFLICT (session_id) DO UPDATE SET last_seen_at_ms = excluded.last_seen_at_ms".exec() catch { _ => 0i64 }
+    }
+    true
+}
+

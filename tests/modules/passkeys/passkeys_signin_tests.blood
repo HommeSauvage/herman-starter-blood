@@ -1,0 +1,263 @@
+/// Passkeys native tests: authentication ceremonies (discoverable and email-hinted),
+/// replay/expiry/kind/user-handle binding, sign-count CAS, session issuance, and rotation.
+namespace tests.modules.passkeys
+
+test "discoverable passkey sign-in mints a session and rejects replay, regression, bad handles, expiry, and kind mismatches" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_alice", "Alice", "alice@example.com", "password123", true)?
+        let alice_session = sign_in("u_alice", 3u8)?
+        let seed = entropy(70u8)
+        let cred_id: Vec<u8> = b"alice-cred-1"
+        assert register_passkey(alice_session, "Laptop", "password123", seed, cred_id)?
+        let alice_handle = web.auth.base64url_encode("u_alice")
+
+        // Discoverable options: empty allowCredentials, required user verification.
+        let o1 = fetch_signin_options("")?
+        assert o1.rp_id == RP_ID
+        assert o1.allow_credentials.len() == 0u64
+        assert o1.user_verification == "required"
+        assert o1.timeout == 120_000u64
+        assert count_challenges()? == 1i64
+
+        // Valid assertion: 200 redirect JSON, HttpOnly session cookie, sign count 1, new session.
+        let a1 = assertion_body(RP_ID, seed, cred_id, up_uv(), 1u32, o1.challenge.clone(), ORIGIN, .Some(alice_handle.clone()))?
+        let signed = http.Call.execute(post_json_at("/passkeys/sign-in/verify", a1, "", ORIGIN))?
+        assert signed.status == 200u16
+        let redirect = std.json.decode<RedirectBody>(signed.text()?) catch { _ => { assert false; return } }
+        assert redirect.redirect == "/dashboard"
+        let set_cookie = signed.header("Set-Cookie") ?? ""
+        assert set_cookie.contains("bw_session=")
+        assert set_cookie.contains("HttpOnly")
+        assert !set_cookie.contains("Secure")
+        let new_cookie = cookie_from(signed)
+        assert !new_cookie.is_empty()
+        assert stored_sign_count(b64(cred_id))? == 1i64
+        assert count_challenges()? == 0i64
+        assert count_sessions("u_alice")? == 2i64
+        let cookie = cookie_of(alice_session)
+        let _ = cookie
+        let dash = http.Call.execute(req_get_with_header("/dashboard", "", "Cookie", new_cookie))?
+        assert dash.status == 200u16
+        assert (dash.text()?).contains("Welcome back, Alice")
+
+        // Replaying the exact assertion fails: the challenge is single-use.
+        let replayed = http.Call.execute(post_json_at("/passkeys/sign-in/verify", a1.clone(), "", ORIGIN))?
+        assert replayed.status == 401u16
+        assert (replayed.text()?).contains("sign_in_failed")
+        assert stored_sign_count(b64(cred_id))? == 1i64
+        assert count_sessions("u_alice")? == 2i64
+
+        // Second valid sign-in advances the sign count to 2.
+        let o2 = fetch_signin_options("")?
+        let a2 = assertion_body(RP_ID, seed, cred_id, up_uv(), 2u32, o2.challenge.clone(), ORIGIN, .Some(alice_handle.clone()))?
+        let ok2 = http.Call.execute(post_json_at("/passkeys/sign-in/verify", a2, "", ORIGIN))?
+        assert ok2.status == 200u16
+        assert stored_sign_count(b64(cred_id))? == 2i64
+
+        // Sign-count regression (1 < 2) fails and leaves the stored counter untouched.
+        let o3 = fetch_signin_options("")?
+        let a3 = assertion_body(RP_ID, seed, cred_id, up_uv(), 1u32, o3.challenge.clone(), ORIGIN, .Some(alice_handle.clone()))?
+        let regressed = http.Call.execute(post_json_at("/passkeys/sign-in/verify", a3, "", ORIGIN))?
+        assert regressed.status == 401u16
+        assert stored_sign_count(b64(cred_id))? == 2i64
+        assert count_challenges()? == 0i64
+
+        // Discoverable sign-in requires a matching userHandle.
+        let o4 = fetch_signin_options("")?
+        let no_handle = assertion_body(RP_ID, seed, cred_id, up_uv(), 3u32, o4.challenge.clone(), ORIGIN, .None)?
+        let no_handle_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", no_handle, "", ORIGIN))?
+        assert no_handle_resp.status == 401u16
+        let o5 = fetch_signin_options("")?
+        let wrong_handle = assertion_body(RP_ID, seed, cred_id, up_uv(), 3u32, o5.challenge.clone(), ORIGIN, .Some(web.auth.base64url_encode("u_bob")))?
+        let wrong_handle_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", wrong_handle, "", ORIGIN))?
+        assert wrong_handle_resp.status == 401u16
+        assert stored_sign_count(b64(cred_id))? == 2i64
+
+        // Expired challenge: rejected, consumed/pruned, sign count unchanged.
+        let o6 = fetch_signin_options("")?
+        assert expire_challenge(o6.challenge.clone())
+        let expired = assertion_body(RP_ID, seed, cred_id, up_uv(), 3u32, o6.challenge.clone(), ORIGIN, .Some(alice_handle.clone()))?
+        let expired_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", expired, "", ORIGIN))?
+        assert expired_resp.status == 401u16
+        assert count_challenges()? == 0i64
+        assert stored_sign_count(b64(cred_id))? == 2i64
+
+        // Kind binding: a registration challenge cannot authenticate.
+        let reg_opts = fetch_register_options(alice_session, "Kind", "password123")?
+        let kind_assert = assertion_body(RP_ID, seed, cred_id, up_uv(), 3u32, reg_opts.challenge.clone(), ORIGIN, .Some(alice_handle.clone()))?
+        let kind_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", kind_assert, "", ORIGIN))?
+        assert kind_resp.status == 401u16
+        assert count_challenges()? == 0i64
+        assert stored_sign_count(b64(cred_id))? == 2i64
+
+        // Kind binding: a sign-in challenge cannot register a passkey.
+        let o7 = fetch_signin_options("")?
+        let reg_over_auth = register_body(RP_ID, "Sneaky", entropy(71u8), b"alice-cred-kind", reg_flags(), 0u32, o7.challenge.clone(), ORIGIN)?
+        let kind_reg_resp = http.Call.execute(post_json_at("/passkeys/register/verify", reg_over_auth, alice_session, ORIGIN))?
+        assert kind_reg_resp.status == 401u16
+        assert count_all_passkeys()? == 1i64
+        assert count_challenges()? == 0i64
+
+        // Origin / rpIdHash / signature / UV failures are generic 401s.
+        let o8 = fetch_signin_options("")?
+        let bad_origin = assertion_body(RP_ID, seed, cred_id, up_uv(), 3u32, o8.challenge.clone(), "http://evil.test", .Some(alice_handle.clone()))?
+        let bad_origin_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", bad_origin, "", ORIGIN))?
+        assert bad_origin_resp.status == 401u16
+        let o9 = fetch_signin_options("")?
+        let bad_sig = assertion_body_signed(entropy(99u8), RP_ID, cred_id, up_uv(), 3u32, o9.challenge.clone(), ORIGIN, .Some(alice_handle.clone()))?
+        let bad_sig_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", bad_sig, "", ORIGIN))?
+        assert bad_sig_resp.status == 401u16
+
+        // A valid sign-in clears the account's failure bucket.
+        let o10 = fetch_signin_options("")?
+        let a10 = assertion_body(RP_ID, seed, cred_id, up_uv(), 3u32, o10.challenge.clone(), ORIGIN, .Some(alice_handle.clone()))?
+        let ok3 = http.Call.execute(post_json_at("/passkeys/sign-in/verify", a10, "", ORIGIN))?
+        assert ok3.status == 200u16
+        assert stored_sign_count(b64(cred_id))? == 3i64
+
+        let o11 = fetch_signin_options("")?
+        let bad_rp = assertion_body("evil.test", seed, cred_id, up_uv(), 4u32, o11.challenge.clone(), ORIGIN, .Some(alice_handle.clone()))?
+        let bad_rp_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", bad_rp, "", ORIGIN))?
+        assert bad_rp_resp.status == 401u16
+        let o12 = fetch_signin_options("")?
+        let no_uv = assertion_body(RP_ID, seed, cred_id, 0x01u8, 4u32, o12.challenge.clone(), ORIGIN, .Some(alice_handle.clone()))?
+        let no_uv_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", no_uv, "", ORIGIN))?
+        assert no_uv_resp.status == 401u16
+
+        let o13 = fetch_signin_options("")?
+        let a13 = assertion_body(RP_ID, seed, cred_id, up_uv(), 4u32, o13.challenge.clone(), ORIGIN, .Some(alice_handle.clone()))?
+        let ok4 = http.Call.execute(post_json_at("/passkeys/sign-in/verify", a13, "", ORIGIN))?
+        assert ok4.status == 200u16
+        assert stored_sign_count(b64(cred_id))? == 4i64
+        assert count_challenges()? == 0i64
+        assert count_sessions("u_alice")? == 5i64
+    }
+}
+
+test "email-hinted sign-in binds allowCredentials and rejects cross-user or unknown-email assertions" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_alice", "Alice", "alice@example.com", "password123", true)?
+        insert_user_with_password("u_bob", "Bob", "bob@example.com", "password123", true)?
+        let alice_session = sign_in("u_alice", 4u8)?
+        let bob_session = sign_in("u_bob", 5u8)?
+        let seed_a = entropy(72u8)
+        let seed_b = entropy(73u8)
+        let cred_a: Vec<u8> = b"alice-cred-a"
+        let cred_b: Vec<u8> = b"bob-cred-b"
+        assert register_passkey(alice_session, "Alice laptop", "password123", seed_a, cred_a)?
+        assert register_passkey(bob_session, "Bob key", "password123", seed_b, cred_b)?
+        let cred_a_b64 = b64(cred_a)
+
+        // Known email: stable allowCredentials bounded to that account's passkey.
+        let oa1 = fetch_signin_options("alice@example.com")?
+        let oa2 = fetch_signin_options("ALICE@example.com")?
+        assert oa1.allow_credentials.len() == 1u64
+        assert oa1.allow_credentials[0u64].id == cred_a_b64
+        assert oa2.allow_credentials[0u64].id == cred_a_b64
+
+        // Unknown email: deterministic dummy allowCredentials (same id on repeat calls), so
+        // repeated options calls cannot distinguish unknown accounts from real ones.
+        let ou1 = fetch_signin_options("nobody@example.com")?
+        let ou2 = fetch_signin_options("nobody@example.com")?
+        assert ou1.allow_credentials.len() == 1u64
+        assert ou2.allow_credentials[0u64].id == ou1.allow_credentials[0u64].id
+        assert ou1.allow_credentials[0u64].id != cred_a_b64
+        assert ou1.allow_credentials[0u64].id != b64(cred_b)
+
+        // Known email with one passkey and unknown email look shape/stability identical.
+        assert oa1.allow_credentials.len() == ou1.allow_credentials.len()
+
+        // Non-discoverable sign-in: userHandle is optional when the challenge is user-bound.
+        let a1 = assertion_body(RP_ID, seed_a, cred_a, up_uv(), 1u32, oa1.challenge.clone(), ORIGIN, .None)?
+        let ok = http.Call.execute(post_json_at("/passkeys/sign-in/verify", a1, "", ORIGIN))?
+        assert ok.status == 200u16
+        let ok_body = std.json.decode<RedirectBody>(ok.text()?) catch { _ => RedirectBody { redirect: "" } }
+        assert ok_body.redirect == "/dashboard"
+        assert stored_sign_count(cred_a_b64.clone())? == 1i64
+
+        // Alice's challenge cannot be satisfied by Bob's credential.
+        let oa3 = fetch_signin_options("alice@example.com")?
+        let bob_on_alice = assertion_body(RP_ID, seed_b, cred_b, up_uv(), 1u32, oa3.challenge.clone(), ORIGIN, .None)?
+        let bob_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", bob_on_alice, "", ORIGIN))?
+        assert bob_resp.status == 401u16
+        assert stored_sign_count(cred_a_b64.clone())? == 1i64
+        assert stored_sign_count(b64(cred_b))? == 0i64
+
+        // A supplied userHandle must still match the credential owner.
+        let oa4 = fetch_signin_options("alice@example.com")?
+        let wrong_uh = assertion_body(RP_ID, seed_a, cred_a, up_uv(), 2u32, oa4.challenge.clone(), ORIGIN, .Some(web.auth.base64url_encode("u_bob")))?
+        let wrong_uh_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", wrong_uh, "", ORIGIN))?
+        assert wrong_uh_resp.status == 401u16
+        assert stored_sign_count(cred_a_b64.clone())? == 1i64
+
+        // Unknown-email challenge rejects a real credential (dummy allowCredentials binds it).
+        let ou3 = fetch_signin_options("nobody@example.com")?
+        let alice_on_unknown = assertion_body(RP_ID, seed_a, cred_a, up_uv(), 2u32, ou3.challenge.clone(), ORIGIN, .Some(web.auth.base64url_encode("u_alice")))?
+        let unknown_resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", alice_on_unknown, "", ORIGIN))?
+        assert unknown_resp.status == 401u16
+        assert stored_sign_count(cred_a_b64.clone())? == 1i64
+
+        // Bob can sign in with his own credential and email hint.
+        let ob = fetch_signin_options("bob@example.com")?
+        assert ob.allow_credentials.len() == 1u64
+        assert ob.allow_credentials[0u64].id == b64(cred_b)
+        let bob_auth = assertion_body(RP_ID, seed_b, cred_b, up_uv(), 1u32, ob.challenge.clone(), ORIGIN, .None)?
+        let bob_ok = http.Call.execute(post_json_at("/passkeys/sign-in/verify", bob_auth, "", ORIGIN))?
+        assert bob_ok.status == 200u16
+        assert stored_sign_count(b64(cred_b))? == 1i64
+        // Only the stability probes (oa2, ou1, ou2) were never submitted and remain unspent;
+        // every assertion attempt consumed its own challenge.
+        assert count_challenges()? == 3i64
+    }
+}
+
+test "passkey sign-in rotates a presented session and keeps one fresh session" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_alice", "Alice", "alice@example.com", "password123", true)?
+        let old_session = sign_in("u_alice", 6u8)?
+        let seed = entropy(74u8)
+        let cred_id: Vec<u8> = b"alice-cred-rot"
+        assert register_passkey(old_session, "Laptop", "password123", seed, cred_id)?
+        let handle = web.auth.base64url_encode("u_alice")
+        let opts = fetch_signin_options("")?
+        let assertion = assertion_body(RP_ID, seed, cred_id, up_uv(), 1u32, opts.challenge.clone(), ORIGIN, .Some(handle))?
+        assert count_sessions("u_alice")? == 1i64
+        let resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", assertion, old_session, ORIGIN))?
+        assert resp.status == 200u16
+        let new_cookie = cookie_from(resp)
+        assert !new_cookie.is_empty()
+        // Old session was revoked; only the freshly minted session remains.
+        assert count_sessions("u_alice")? == 1i64
+        let old_visit = http.Call.execute(req_get("/passkeys", old_session))?
+        assert old_visit.status == 303u16 && location_of(old_visit) == "/login"
+        let new_visit = http.Call.execute(req_get_with_header("/passkeys", "", "Cookie", new_cookie))?
+        assert new_visit.status == 200u16
+    }
+}

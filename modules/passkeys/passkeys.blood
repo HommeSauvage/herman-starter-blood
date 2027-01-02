@@ -1,0 +1,100 @@
+/// Passkeys (WebAuthn) module root: constants, navigation, route table, migrations, seed,
+/// and dispatch. Handlers live in handlers.blood, ceremony logic in ceremonies.blood, SQL in
+/// store.blood, Relying Party/origin derivation in rp.blood, and pages in shell/views.blood.
+///
+/// Module layout (all in namespace app.modules.passkeys):
+///   model.blood       request/response structs and small domain value types
+///   store.blood       SQL helpers for rate limiting (passkeys_signin_attempts)
+///   rp.blood          APP_URL / Origin / Host Relying Party derivation
+///   ceremonies.blood  begin/verify registration and authentication via web.auth + web.auth.sql
+///   handlers.blood    HTTP handlers and JSON/HTML error mapping
+///   shell.blood       Tap-tier page shell (external script, same markup as app.ui.page)
+///   views.blood       sign-in and management pages
+///   client_js.blood   browser JavaScript served at GET /passkeys/client.js
+namespace app.modules.passkeys
+
+pub const ROUTE_BASE: u32 = 500u32
+pub const ROUTE_LIMIT: u32 = 100u32
+
+/// Route ids live inside 500..599 (module.json routeBase 500, routeLimit 100).
+priv const R_SIGNIN_PAGE: u32 = 500u32
+priv const R_SIGNIN_OPTIONS: u32 = 501u32
+priv const R_SIGNIN_VERIFY: u32 = 502u32
+priv const R_MANAGE: u32 = 503u32
+priv const R_REGISTER_OPTIONS: u32 = 504u32
+priv const R_REGISTER_VERIFY: u32 = 505u32
+priv const R_RENAME: u32 = 506u32
+priv const R_DELETE: u32 = 507u32
+priv const R_CLIENT_JS: u32 = 508u32
+
+/// Adds "Passkeys" to the shell navigation only for signed-in users.
+pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
+    if signed_in {
+        [app.ui.NavItem { title: "Passkeys", path: "/passkeys", icon: "⚿" }]
+    } else {
+        []
+    }
+}
+
+/// Registers the passkeys route table. Static paths beat `/passkeys/{id}/...`.
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/passkeys", R_MANAGE)?
+    b.add(.Get, "/passkeys/sign-in", R_SIGNIN_PAGE)?
+    b.add(.Post, "/passkeys/sign-in/options", R_SIGNIN_OPTIONS)?
+    b.add(.Post, "/passkeys/sign-in/verify", R_SIGNIN_VERIFY)?
+    b.add(.Post, "/passkeys/register/options", R_REGISTER_OPTIONS)?
+    b.add(.Post, "/passkeys/register/verify", R_REGISTER_VERIFY)?
+    b.add(.Post, "/passkeys/{id}/rename", R_RENAME)?
+    b.add(.Post, "/passkeys/{id}/delete", R_DELETE)?
+    b.add(.Get, "/passkeys/client.js", R_CLIENT_JS)?
+}
+
+/// Module-owned migrations 9301-9304 (>= 9300 per the starter's fresh-module ordering rule;
+/// existing databases may already carry mail 8001): sign-in / password-confirmation attempt
+/// counters and issued-challenge counters for rate limiting. Passkey and challenge tables
+/// come from core `web.auth.sql.migrate`.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 9301i64,
+            name: "create_passkeys_attempts",
+            up: "CREATE TABLE passkeys_signin_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, attempt_key TEXT NOT NULL, attempted_at_ms BIGINT NOT NULL)",
+        },
+        sql.Migration {
+            version: 9302i64,
+            name: "index_passkeys_attempts",
+            up: "CREATE INDEX idx_passkeys_attempts_key_time ON passkeys_signin_attempts (attempt_key, attempted_at_ms)",
+        },
+        sql.Migration {
+            version: 9303i64,
+            name: "create_passkeys_option_events",
+            up: "CREATE TABLE passkeys_option_events (id INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL, issued_at_ms BIGINT NOT NULL)",
+        },
+        sql.Migration {
+            version: 9304i64,
+            name: "index_passkeys_option_events",
+            up: "CREATE INDEX idx_passkeys_option_events_key_time ON passkeys_option_events (event_key, issued_at_ms)",
+        },
+    ]
+}
+
+/// Passkeys has no demo data; seed() always returns 0 and never touches the database.
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    0u64
+}
+
+/// Dispatches only route ids owned by this module; unknown ids in 500..599 return 404.
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    match req.route_id() {
+        R_SIGNIN_PAGE => handle_signin_page(req),
+        R_SIGNIN_OPTIONS => handle_signin_options(req),
+        R_SIGNIN_VERIFY => handle_signin_verify(req),
+        R_MANAGE => handle_manage_get(req),
+        R_REGISTER_OPTIONS => handle_register_options(req),
+        R_REGISTER_VERIFY => handle_register_verify(req),
+        R_RENAME => handle_rename(req),
+        R_DELETE => handle_delete(req),
+        R_CLIENT_JS => handle_client_js(req),
+        _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
+    }
+}

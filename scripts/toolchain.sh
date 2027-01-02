@@ -22,7 +22,9 @@ Usage: scripts/toolchain.sh [check|install] [options]
 Check for, or install, the pinned Blood 0.0.30 compiler. `check` is the default.
 
 Commands:
-  check [--require-wasm]     Verify blood 0.0.30 and clang (or BLOOD_CC); on
+  check [--require-wasm]     Verify blood 0.0.30 and a supported clang (or
+                             BLOOD_CC): Clang 18+ or Apple Clang 17+ on
+                             non-Windows AArch64, Clang 16+ elsewhere; on
                              Linux also verify ld.lld for --lto builds.
                              Reports wasm-ld (optional for native builds);
                              fails when --require-wasm is set or when
@@ -42,7 +44,8 @@ Resolution order for blood:
 Environment:
   HERMAN_BLOOD_HOME        toolchain root (default: $HOME/.blood)
   HERMAN_BLOOD_ARCHIVE     local .tar.gz to install instead of downloading
-  BLOOD_CC                 C compiler for native builds (default: clang)
+  BLOOD_CC                 C compiler for native builds (default: clang; must
+                           meet the Blood 0.0.30 compiler floor for this host)
   BLOOD_WASM_LD            wasm-ld path for optional WASM builds
   BLOOD_PKG_CACHE          dependency cache (defaults to the contract cache
                            when it exists)
@@ -104,13 +107,17 @@ cmd_check() {
     require_blood
     printf 'blood: %s (%s)\n' "$(blood_version_line "$BLOOD_BIN")" "$BLOOD_BIN"
 
-    local cc_name="${BLOOD_CC:-clang}" cc_path cc_line
+    local cc_name="${BLOOD_CC:-clang}" cc_path cc_line cc_reason
     if ! cc_path="$(resolve_command "$cc_name")"; then
         die "C compiler '${cc_name}' not found; install clang (Linux: apt-get install clang lld libc6-dev) or set BLOOD_CC"
     fi
     cc_line="$("$cc_path" --version 2>/dev/null || true)"
     cc_line="${cc_line%%$'\n'*}"
     printf 'clang: %s (%s)\n' "$cc_line" "$cc_path"
+    if ! cc_reason="$(check_clang_floor "$cc_path")"; then
+        die "clang: ${cc_reason}"
+    fi
+    printf 'clang floor: %s (%s)\n' "$(clang_floor_label)" "$(uname -s)-$(uname -m)"
 
     if [ "$(uname -s)" = "Linux" ]; then
         local lld_path

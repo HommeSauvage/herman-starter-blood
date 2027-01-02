@@ -1,0 +1,339 @@
+/// Authorization library: gates and policies in the Laravel style, adapted to Blood.
+///
+/// Laravel's Gate::allows('update', $post) resolves a policy for the resource type. Blood has
+/// no runtime reflection, so policies are plain structs registered once per domain in
+/// app.modules.gate(), and checks receive a pure `Resource` snapshot that the caller loads from
+/// the database. Policies stay pure and testable; the handler remains the only place that
+/// reads rows and memberships.
+///
+/// Typical use from a module:
+///
+///   impl app.authz.Policy for NotePolicy {
+///       fn update(actor: Actor, r: Resource) -> Decision { ... }
+///   }
+///
+///   pub fn register_policies(mut gate: app.authz.Gate) {
+///       gate.define("note", app.authz.UPDATE, { (a, r) => NotePolicy.update(a, r) })
+///       gate.define("note", app.authz.VIEW, { (a, r) => NotePolicy.view(a, r) })
+///   }
+///
+///   let gate = app.modules.gate()
+///   let allowed = gate.allows(actor, app.authz.UPDATE, resource)
+///
+/// See AGENTS.md and the blood-security skill for the full recipe.
+namespace app.authz
+
+// ── Abilities ---------------------------------------------------------------
+
+/// Standard abilities. Custom abilities are plain strings (for example "publish").
+pub const VIEW_ANY: str = "viewAny"
+pub const VIEW: str = "view"
+pub const CREATE: str = "create"
+pub const UPDATE: str = "update"
+pub const DELETE: str = "delete"
+pub const RESTORE: str = "restore"
+pub const FORCE_DELETE: str = "forceDelete"
+
+// Team/workspace abilities (evaluated by team_allows and the teams policy).
+pub const TEAM_VIEW: str = "team.view"
+pub const TEAM_UPDATE: str = "team.update"
+pub const TEAM_INVITE: str = "team.invite"
+pub const TEAM_REVOKE_INVITATION: str = "team.revokeInvitation"
+pub const TEAM_REMOVE_MEMBER: str = "team.removeMember"
+pub const TEAM_CHANGE_ROLE: str = "team.changeRole"
+pub const TEAM_DELETE: str = "team.delete"
+pub const TEAM_TRANSFER_OWNERSHIP: str = "team.transferOwnership"
+pub const TEAM_LEAVE: str = "team.leave"
+
+// ── Actor -------------------------------------------------------------------
+
+/// The caller being authorized. Build from a signed-in user or use guest().
+@derive(Eq, Show)
+pub struct Actor {
+    pub id: str,
+    pub email_verified: bool = false,
+    pub is_super_admin: bool = false,
+}
+
+pub fn Actor.guest() -> Actor {
+    Actor { id: "", email_verified: false, is_super_admin: false }
+}
+
+pub fn Actor.from_user(user: app.identity.User) -> Actor {
+    Actor {
+        id: user.id.clone(),
+        email_verified: user.email_verified_at > 0i64,
+        is_super_admin: false,
+    }
+}
+
+pub fn Actor.from_optional(user: Option<app.identity.User>) -> Actor {
+    match user {
+        .Some(account) => Actor.from_user(account),
+        .None => Actor.guest(),
+    }
+}
+
+/// An explicitly trusted operator actor. Use sparingly and only for a real admin capability.
+pub fn Actor.super_admin(user: app.identity.User) -> Actor {
+    Actor {
+        id: user.id.clone(),
+        email_verified: user.email_verified_at > 0i64,
+        is_super_admin: true,
+    }
+}
+
+pub fn Actor.is_guest(actor: Actor) -> bool {
+    actor.id.is_empty()
+}
+
+pub fn Actor.is_authenticated(actor: Actor) -> bool {
+    !actor.id.is_empty()
+}
+
+// ── Decisions ---------------------------------------------------------------
+
+/// Outcome of one authorization check. The status lets a handler answer 404 for resources
+/// that must stay indistinguishable from missing ones. Denial reasons stay with the handler,
+/// which owns the user-facing copy.
+@derive(Copy, Eq, Show)
+pub struct Decision {
+    pub allowed: bool,
+    pub status: u16,
+}
+
+pub fn allow() -> Decision {
+    Decision { allowed: true, status: 200u16 }
+}
+
+pub fn deny() -> Decision {
+    Decision { allowed: false, status: 403u16 }
+}
+
+pub fn deny_with_status(status: u16) -> Decision {
+    Decision { allowed: false, status: status }
+}
+
+/// Denied as if the resource did not exist (avoids leaking foreign ids).
+pub fn not_found() -> Decision {
+    Decision { allowed: false, status: 404u16 }
+}
+
+pub fn Decision.is_allowed(decision: Decision) -> bool {
+    decision.allowed
+}
+
+// ── Resource snapshot -------------------------------------------------------
+
+/// Everything a pure policy may need about the resource and the actor's relationship to it.
+/// Callers load these fields from the database before asking the gate; a missing team role is
+/// "" and must deny team-scoped access.
+pub struct Resource {
+    pub kind: str,
+    pub id: str = "",
+    pub owner_id: str = "",
+    pub team_id: str = "",
+    /// The signed-in actor's membership role in team_id: "owner", "admin", "member" or "".
+    pub actor_team_role: str = "",
+    /// Target of a membership action (member removal, role change, ownership transfer).
+    pub target_user_id: str = "",
+    /// Current role of target_user_id in team_id, when relevant.
+    pub target_role: str = "",
+    pub is_public: bool = false,
+    /// Extra domain fields (for example [("status", "draft")]) for custom policies.
+    pub attrs: Vec<(str, str)> = [],
+}
+
+pub fn Resource.new(kind: str) -> Resource {
+    Resource { kind: kind.clone() }
+}
+
+pub fn Resource.owned(kind: str, id: str, owner_id: str) -> Resource {
+    Resource { kind: kind.clone(), id: id.clone(), owner_id: owner_id.clone() }
+}
+
+pub fn Resource.team(kind: str, id: str, team_id: str, actor_team_role: str) -> Resource {
+    Resource {
+        kind: kind.clone(),
+        id: id.clone(),
+        team_id: team_id.clone(),
+        actor_team_role: actor_team_role.clone(),
+    }
+}
+
+pub fn Resource.public_resource(kind: str, id: str) -> Resource {
+    Resource { kind: kind.clone(), id: id.clone(), is_public: true }
+}
+
+pub fn Resource.attr(resource: Resource, name: str) -> str {
+    for i in 0..resource.attrs.len() {
+        if resource.attrs[i].0 == name {
+            return resource.attrs[i].1.clone()
+        }
+    }
+    ""
+}
+
+// ── Policies ----------------------------------------------------------------
+
+/// A per-resource policy. Implement the abilities you support; the defaults deny. Register
+/// concrete functions with Gate.define() in the module's register_policies().
+pub trait Policy {
+    fn view_any(_actor: Actor, _resource: Resource) -> Decision { deny() }
+    fn view(_actor: Actor, _resource: Resource) -> Decision { deny() }
+    fn create(_actor: Actor, _resource: Resource) -> Decision { deny() }
+    fn update(_actor: Actor, _resource: Resource) -> Decision { deny() }
+    fn delete(_actor: Actor, _resource: Resource) -> Decision { deny() }
+    fn restore(_actor: Actor, _resource: Resource) -> Decision { deny() }
+    fn force_delete(_actor: Actor, _resource: Resource) -> Decision { deny() }
+}
+
+// ── Gate --------------------------------------------------------------------
+
+/// Before-hook result. Abstain falls through to the policy/gate; Allow/Deny decide immediately.
+@derive(Copy, Eq, Show)
+pub enum Hook {
+    Allow,
+    Deny,
+    Abstain,
+}
+
+fn super_admin_before(actor: Actor, _ability: str, _resource: Resource) -> Hook {
+    if actor.is_super_admin { .Allow } else { .Abstain }
+}
+
+/// A registry of named checks, keyed by "<kind>:<ability>" for resource gates and by
+/// "<ability>" for global gates. Build one per request with app.modules.gate().
+pub struct Gate {
+    checks: Map<str, fn(Actor, Resource) -> Decision>,
+    before_hook: Option<fn(Actor, str, Resource) -> Hook>,
+}
+
+pub fn Gate.new() -> Gate {
+    Gate {
+        checks: Map.new<str, fn(Actor, Resource) -> Decision>(),
+        before_hook: .Some(super_admin_before),
+    }
+}
+
+/// Replace the before hook (for example to add a real admin-panel bypass). Return .Abstain
+/// to let the policy decide, .Allow or .Deny to short-circuit.
+pub fn Gate.before(mut gate: Gate, hook: fn(Actor, str, Resource) -> Hook) {
+    gate.before_hook = .Some(hook)
+}
+
+fn gate_key(kind: str, ability: str) -> str {
+    if kind.is_empty() {
+        ability.clone()
+    } else {
+        "${kind}:${ability}"
+    }
+}
+
+/// Register a check for one resource kind and ability. `check` must be a non-capturing
+/// function or closure (for example { (a, r) => NotePolicy.update(a, r) }).
+pub fn Gate.define(mut gate: Gate, kind: str, ability: str, check: fn(Actor, Resource) -> Decision) {
+    gate.checks.insert(gate_key(kind, ability), check)
+}
+
+/// Register an ad-hoc ability that does not depend on a resource kind.
+pub fn Gate.define_global(mut gate: Gate, ability: str, check: fn(Actor, Resource) -> Decision) {
+    gate.define("", ability, check)
+}
+
+/// Full decision. Before hook -> resource policy -> global gate -> deny.
+pub fn Gate.authorize(gate: Gate, actor: Actor, ability: str, resource: Resource) -> Decision {
+    match gate.before_hook {
+        .Some(hook) => {
+            match hook(actor.clone(), ability.clone(), resource.clone()) {
+                .Allow => return allow(),
+                .Deny => return deny(),
+                .Abstain => {},
+            }
+        },
+        .None => {},
+    }
+    let key = gate_key(resource.kind.clone(), ability.clone())
+    if gate.checks.lookup(key) is .Some(check) {
+        return check(actor.clone(), resource.clone())
+    }
+    if !resource.kind.is_empty() {
+        if gate.checks.lookup(ability.clone()) is .Some(check) {
+            return check(actor.clone(), resource.clone())
+        }
+    }
+    deny()
+}
+
+pub fn Gate.allows(gate: Gate, actor: Actor, ability: str, resource: Resource) -> bool {
+    gate.authorize(actor, ability, resource).allowed
+}
+
+pub fn Gate.can(gate: Gate, actor: Actor, ability: str, resource: Resource) -> bool {
+    gate.allows(actor, ability, resource)
+}
+
+pub fn Gate.denies(gate: Gate, actor: Actor, ability: str, resource: Resource) -> bool {
+    !gate.allows(actor, ability, resource)
+}
+
+pub fn Gate.cannot(gate: Gate, actor: Actor, ability: str, resource: Resource) -> bool {
+    gate.denies(actor, ability, resource)
+}
+
+/// True when any listed ability is allowed.
+pub fn Gate.any(gate: Gate, actor: Actor, abilities: [str], resource: Resource) -> bool {
+    for i in 0..abilities.len() {
+        if gate.allows(actor.clone(), abilities[i].clone(), resource.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when every listed ability is allowed.
+pub fn Gate.all(gate: Gate, actor: Actor, abilities: [str], resource: Resource) -> bool {
+    for i in 0..abilities.len() {
+        if !gate.allows(actor.clone(), abilities[i].clone(), resource.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Gate.none(gate: Gate, actor: Actor, abilities: [str], resource: Resource) -> bool {
+    !gate.any(actor, abilities, resource)
+}
+
+// ── Team roles --------------------------------------------------------------
+
+pub const ROLE_OWNER: str = "owner"
+pub const ROLE_ADMIN: str = "admin"
+pub const ROLE_MEMBER: str = "member"
+
+pub fn role_valid(role: str) -> bool {
+    role == ROLE_OWNER || role == ROLE_ADMIN || role == ROLE_MEMBER
+}
+
+/// 2 = owner, 1 = admin, 0 = member, 0 = unknown (unknown roles never pass a check).
+pub fn role_rank(role: str) -> u8 {
+    if role == ROLE_OWNER { 2u8 } else if role == ROLE_ADMIN { 1u8 } else { 0u8 }
+}
+
+/// One home for the owner/admin/member ability matrix. Policies still add target-specific
+/// checks (for example, an admin cannot remove another admin); this is the coarse floor.
+pub fn team_allows(role: str, ability: str) -> bool {
+    if ability == TEAM_VIEW {
+        return role == ROLE_OWNER || role == ROLE_ADMIN || role == ROLE_MEMBER
+    }
+    if ability == TEAM_UPDATE || ability == TEAM_INVITE || ability == TEAM_REVOKE_INVITATION || ability == TEAM_REMOVE_MEMBER {
+        return role == ROLE_OWNER || role == ROLE_ADMIN
+    }
+    if ability == TEAM_CHANGE_ROLE || ability == TEAM_DELETE || ability == TEAM_TRANSFER_OWNERSHIP {
+        return role == ROLE_OWNER
+    }
+    if ability == TEAM_LEAVE {
+        return role == ROLE_ADMIN || role == ROLE_MEMBER
+    }
+    false
+}

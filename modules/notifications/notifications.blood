@@ -1,0 +1,120 @@
+/// Notifications module: in-app inbox + email channel, preferences, and invite delivery.
+///
+/// Email is one channel of the notifications module; actual delivery is owned by the mail
+/// module (app.modules.mail). Other modules call:
+///   app.modules.notifications.notify(req, user_id, category, kind, title, body, action_path)
+///   app.modules.notifications.notify_security(req, user_id, kind, title, body, action_path)
+///   app.modules.notifications.notify_invite(req, to_email, team_name, inviter_name, invite_path)
+namespace app.modules.notifications
+
+pub const ROUTE_BASE: u32 = 700u32
+pub const ROUTE_LIMIT: u32 = 100u32
+
+priv const R_INBOX: u32 = 700u32
+priv const R_MARK_READ: u32 = 701u32
+priv const R_READ_ALL: u32 = 702u32
+priv const R_PREFS: u32 = 703u32
+priv const R_PREFS_POST: u32 = 704u32
+priv const R_OPEN: u32 = 705u32
+
+pub const CAT_SECURITY: str = "security"
+pub const CAT_TEAM: str = "team"
+pub const CAT_PRODUCT: str = "product"
+
+pub const PAGE_SIZE: u64 = 20u64
+
+priv const TITLE_MAX: u64 = 140u64
+priv const BODY_MAX: u64 = 1000u64
+priv const PATH_MAX: u64 = 300u64
+priv const KIND_MAX: u64 = 64u64
+
+/// Adds Notifications to the shell navigation for signed-in users.
+pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
+    if signed_in {
+        [app.ui.NavItem { title: "Notifications", path: "/notifications", icon: "◉" }]
+    } else {
+        []
+    }
+}
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/notifications", R_INBOX)?
+    b.add(.Post, "/notifications/read-all", R_READ_ALL)?
+    b.add(.Get, "/notifications/{id}/open", R_OPEN)?
+    b.add(.Post, "/notifications/{id}/read", R_MARK_READ)?
+    b.add(.Get, "/settings/notifications", R_PREFS)?
+    b.add(.Post, "/settings/notifications", R_PREFS_POST)?
+}
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 7001i64,
+            name: "create_notifications",
+            up: "CREATE TABLE notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, category TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, action_path TEXT NOT NULL DEFAULT '', read_at_ms BIGINT NOT NULL DEFAULT 0, emailed INTEGER NOT NULL DEFAULT 0, created_at_ms BIGINT NOT NULL); CREATE INDEX idx_notifications_user_created ON notifications (user_id, created_at_ms); CREATE INDEX idx_notifications_user_read ON notifications (user_id, read_at_ms)",
+        },
+        sql.Migration {
+            version: 7002i64,
+            name: "create_notification_preferences",
+            up: "CREATE TABLE notification_preferences (user_id TEXT NOT NULL, category TEXT NOT NULL, email_enabled INTEGER NOT NULL, in_app_enabled INTEGER NOT NULL, updated_at_ms BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (user_id, category))",
+        },
+    ]
+}
+
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    match req.route_id() {
+        R_INBOX => handle_inbox(req),
+        R_MARK_READ => handle_mark_read(req),
+        R_READ_ALL => handle_read_all(req),
+        R_PREFS => handle_prefs_get(req),
+        R_PREFS_POST => handle_prefs_post(req),
+        R_OPEN => handle_open(req),
+        _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
+    }
+}
+
+/// True for the three notification categories. Unknown categories are rejected.
+pub fn category_valid(category: str) -> bool {
+    category == CAT_SECURITY || category == CAT_TEAM || category == CAT_PRODUCT
+}
+
+pub fn category_label(category: str) -> str {
+    if category == CAT_SECURITY { "Security".clone() } else if category == CAT_TEAM { "Teams".clone() } else if category == CAT_PRODUCT { "Product".clone() } else { category.clone() }
+}
+
+pub fn category_tone(category: str) -> str {
+    if category == CAT_SECURITY { "danger".clone() } else if category == CAT_TEAM { "info".clone() } else { "neutral".clone() }
+}
+
+/// Email defaults: security/team on, product off. In-app defaults on for all categories.
+pub fn default_email(category: str) -> bool {
+    category == CAT_SECURITY || category == CAT_TEAM
+}
+
+pub fn default_in_app(category: str) -> bool {
+    true
+}
+
+/// Kinds are short stable identifiers (a-z, 0-9, underscore, dash).
+pub fn valid_kind(kind: str) -> bool {
+    if kind.is_empty() || kind.len() > KIND_MAX { return false }
+    for i in 0..kind.len() {
+        let b = kind.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Only local absolute paths are accepted for action links; anything else becomes "".
+pub fn safe_action_path(raw: str) -> str {
+    let path = raw.trim().clone()
+    if path.is_empty() || path.len() > PATH_MAX { return "" }
+    if !path.starts_with("/") || path.starts_with("//") { return "" }
+    if path.contains("\\") { return "" }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { return "" }
+    }
+    path
+}

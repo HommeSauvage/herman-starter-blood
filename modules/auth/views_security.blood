@@ -1,0 +1,129 @@
+/// Security page panels: active session list (per-session revoke, current marker) and
+/// recent security activity from the local audit log. No raw IP/UA is stored in audit rows.
+namespace app.modules.auth
+
+priv fn relative_time(ts_ms: i64, now_ms: i64) -> str {
+    let diff = if now_ms > ts_ms { now_ms - ts_ms } else { 0i64 }
+    if diff < 60_000i64 { return "just now" }
+    let mins = diff / 60_000i64
+    if mins < 60i64 {
+        if mins == 1i64 { return "1 minute ago" }
+        return "${mins} minutes ago"
+    }
+    let hours = mins / 60i64
+    if hours < 24i64 {
+        if hours == 1i64 { return "1 hour ago" }
+        return "${hours} hours ago"
+    }
+    let days = hours / 24i64
+    if days == 1i64 { return "1 day ago" }
+    "${days} days ago"
+}
+
+priv fn describe_device(ua: str) -> str {
+    let trimmed = ua.trim()
+    if trimmed.is_empty() { return "Unknown device".clone() }
+    if trimmed.len() > 72u64 {
+        let cut = trimmed.floor_char_boundary(72u64)
+        return "${trimmed[0u64..cut].clone()}..."
+    }
+    trimmed.clone()
+}
+
+priv fn session_action_label(is_current: bool) -> str {
+    if is_current { "Sign out" } else { "Revoke" }
+}
+
+priv fn security_sessions_panel(req: http.Request, mut v: web.View<()>, account: app.identity.User) needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let now = app.identity.now_ms()
+    let current_id = match app.identity.current_principal(req) {
+        .Some(principal) => principal.session_id.clone(),
+        .None => "".clone(),
+    }
+    let sessions = app.identity.list_sessions(account.id.clone(), now)
+    v.el("section") { v =>
+        v.attr("class", "card")
+        v.el("h2") { v => v.attr("class", "card-title"); v.text("Active sessions") }
+        v.el("p") { v => v.attr("class", "muted"); v.text("Signed-in browsers and devices. Sign out any session you do not recognize. IP addresses are shown only when the deployment trusts its proxy headers.") }
+        if sessions.len() == 0u64 {
+            v.el("p") { v => v.text("No active sessions.") }
+        } else {
+            v.el("div") { v =>
+                v.attr("class", "table-wrap")
+                v.el("table") { v =>
+                    v.attr("class", "table")
+                    v.el("thead") { v =>
+                        v.el("tr") { v =>
+                            v.el("th") { v => v.attr("scope", "col"); v.text("Device") }
+                            v.el("th") { v => v.attr("scope", "col"); v.text("IP address") }
+                            v.el("th") { v => v.attr("scope", "col"); v.text("Last active") }
+                            v.el("th") { v => v.attr("scope", "col"); v.text("Session") }
+                        }
+                    }
+                    v.el("tbody") { v =>
+                        for i in 0..sessions.len() {
+                            let s = sessions[i]
+                            let is_current = s.id == current_id
+                            v.el("tr") { v =>
+                                v.el("td") { v =>
+                                    v.attr("class", "break-word")
+                                    v.text(describe_device(s.ua.clone()))
+                                    if is_current {
+                                        v.text(" ")
+                                        app.ui.badge(mut v, "This session", "info")
+                                    }
+                                    v.el("div") { v => v.attr("class", "muted"); v.text("Signed in ${relative_time(s.created_at_ms, now)}") }
+                                }
+                                v.el("td") { v => v.text(if s.ip.is_empty() { "Not recorded".clone() } else { s.ip.clone() }) }
+                                v.el("td") { v => v.text(relative_time(s.last_seen_at_ms, now)) }
+                                v.el("td") { v =>
+                                    v.el("form") { v =>
+                                        v.attr("action", "/settings/sessions/${web.percent_encode(s.id.clone())}/revoke")
+                                        v.attr("method", "post")
+                                        v.el("button") { v =>
+                                            v.attr("type", "submit")
+                                            v.attr("class", "btn btn-sm btn-secondary")
+                                            v.text(session_action_label(is_current))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let events = list_audit_events(account.id.clone(), 12i64)
+    v.el("section") { v =>
+        v.attr("class", "card card-quiet")
+        v.el("h2") { v => v.attr("class", "card-title"); v.text("Recent security activity") }
+        v.el("p") { v => v.attr("class", "muted"); v.text("Sign-ins and security changes on this account. Client IP and browser are stored only as keyed hashes.") }
+        if events.len() == 0u64 {
+            v.el("p") { v => v.text("No security activity recorded yet.") }
+        } else {
+            v.el("div") { v =>
+                v.attr("class", "table-wrap")
+                v.el("table") { v =>
+                    v.attr("class", "table")
+                    v.el("tbody") { v =>
+                        for i in 0..events.len() {
+                            let e = events[i]
+                            v.el("tr") { v =>
+                                v.el("td") { v =>
+                                    v.text(audit_label(e.event.clone()))
+                                    let outcome_text = audit_outcome_label(e.outcome.clone())
+                                    if !outcome_text.is_empty() {
+                                        v.text(" ")
+                                        app.ui.badge(mut v, outcome_text, if e.outcome == "fail" { "warning" } else { "neutral" })
+                                    }
+                                }
+                                v.el("td") { v => v.attr("class", "muted"); v.text(relative_time(e.created_at_ms, now)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

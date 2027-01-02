@@ -7,7 +7,7 @@ test "markdown renders supported blocks, inline formatting, and safe links" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -25,9 +25,9 @@ test "markdown renders supported blocks, inline formatting, and safe links" {
         let html = detail.text()?
         let article = article_of(html)
         assert !article.is_empty()
-        assert article.contains("<h1>Top</h1>")
-        assert article.contains("<h2>Sub</h2>")
-        assert article.contains("<h3>Deep</h3>")
+        assert article.contains("<h2>Top</h2>")
+        assert article.contains("<h3>Sub</h3>")
+        assert article.contains("<h4>Deep</h4>")
         assert article.contains("<strong>bold</strong>")
         assert article.contains("<em>italic</em>")
         assert article.contains("<strong><em>both</em></strong>")
@@ -59,7 +59,7 @@ test "raw HTML is escaped and unsafe URL schemes are dropped" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -120,7 +120,7 @@ test "post titles and excerpts are HTML-escaped in public and manage pages" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,

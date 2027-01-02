@@ -1,0 +1,143 @@
+/// HTTP handlers for notifications: inbox, mark read, open, preferences.
+namespace app.modules.notifications
+
+priv fn form_pairs(req: http.Request) -> Vec<(str, str)> {
+    http.Form.parse(std.text.from_utf8_lossy(req.body_bytes()))
+}
+
+priv fn has_field(pairs: [(str, str)], key: str) -> bool {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key { return true }
+    }
+    false
+}
+
+priv fn field(pairs: [(str, str)], key: str) -> str {
+    http.Form.get_cloned(pairs, key) ?? ""
+}
+
+priv fn query_raw(req: http.Request, name: str) -> str {
+    let query = std.text.from_utf8_lossy(req.query())
+    if query.is_empty() { return "" }
+    let parts = query.split("&")
+    for i in 0..parts.len() {
+        let pair = parts[i]
+        let eq = pair.find("=") ?? pair.len()
+        let key = if eq == pair.len() { pair } else { pair[0u64..eq] }
+        if key == name {
+            if eq == pair.len() { return "".clone() }
+            return pair[(eq + 1u64)..pair.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn page_from_query(req: http.Request) -> u64 {
+    let raw = query_raw(req, "page")
+    if raw.is_empty() { return 1u64 }
+    let parsed = std.num.parse_u64(raw) ?? 1u64
+    if parsed < 1u64 { 1u64 } else { parsed }
+}
+
+priv fn page_from_form(pairs: [(str, str)]) -> u64 {
+    let raw = field(pairs, "page")
+    if raw.is_empty() { return 1u64 }
+    let parsed = std.num.parse_u64(raw) ?? 1u64
+    if parsed < 1u64 { 1u64 } else { parsed }
+}
+
+priv fn inbox_redirect(notice: str, page: u64) -> http.Response {
+    if page > 1u64 {
+        web.http.see_other("/notifications?page=${page}&notice=${notice}")
+    } else {
+        web.http.see_other("/notifications?notice=${notice}")
+    }
+}
+
+/// GET /notifications
+priv fn handle_inbox(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let total = count_all(user.id)
+    let total_pages = if total <= 0i64 { 1u64 } else { (total.to_u64() + PAGE_SIZE - 1u64) / PAGE_SIZE }
+    let requested = page_from_query(req)
+    let page = if requested > total_pages { total_pages } else { requested }
+    let offset = (page - 1u64) * PAGE_SIZE
+    let rows = list_page(user.id, PAGE_SIZE, offset)
+    let unread = count_unread(user.id)
+    let notice = notice_message(query_raw(req, "notice"))
+    page_inbox(move user, rows, page, total_pages, unread, notice)
+}
+
+/// POST /notifications/{id}/read
+priv fn handle_mark_read(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let id = req.param(0u64) ?? ""
+    if id.is_empty() { return app.ui.not_found("That notification does not exist.") }
+    let .Some(_row) = find_owned(user.id, id) else { return app.ui.not_found("That notification does not exist.") }
+    let pairs = form_pairs(req)
+    let page = page_from_form(pairs)
+    let now = app.identity.now_ms()
+    let _ = mark_read(user.id, id, now)
+    inbox_redirect("read", page)
+}
+
+/// POST /notifications/read-all
+priv fn handle_read_all(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let now = app.identity.now_ms()
+    let _ = mark_all_read(user.id, now)
+    web.http.see_other("/notifications?notice=read_all")
+}
+
+/// GET /notifications/{id}/open: marks read, then follows only a validated local action path.
+priv fn handle_open(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let id = req.param(0u64) ?? ""
+    if id.is_empty() { return app.ui.not_found("That notification does not exist.") }
+    let .Some(row) = find_owned(user.id, id) else { return app.ui.not_found("That notification does not exist.") }
+    let now = app.identity.now_ms()
+    let _ = mark_read(user.id, row.id.clone(), now)
+    let target = safe_action_path(row.action_path)
+    if target.is_empty() {
+        web.http.see_other("/notifications")
+    } else {
+        web.http.see_other(target)
+    }
+}
+
+/// GET /settings/notifications
+priv fn handle_prefs_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let team = pref_for(user.id, CAT_TEAM)
+    let product = pref_for(user.id, CAT_PRODUCT)
+    let saved = query_raw(req, "saved") == "1"
+    page_prefs(move user, team, product, saved)
+}
+
+/// POST /settings/notifications: saves team/product toggles; security stays mandatory.
+priv fn handle_prefs_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let pairs = form_pairs(req)
+    let now = app.identity.now_ms()
+    let _ = save_pref(user.id, CAT_TEAM, has_field(pairs, "team_email"), has_field(pairs, "team_in_app"), now)
+    let _ = save_pref(user.id, CAT_PRODUCT, has_field(pairs, "product_email"), has_field(pairs, "product_in_app"), now)
+    web.http.see_other("/settings/notifications?saved=1")
+}

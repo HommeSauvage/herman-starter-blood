@@ -1,0 +1,150 @@
+/// Confirmation pages for member removal, invitation revoke, and ownership transfer.
+namespace app.modules.teams
+
+/// Confirm removing a member (or leaving the team yourself).
+priv fn render_remove_confirm(move user: app.identity.User, team: TeamMembershipRow, target: MemberRow, leaving_self: bool, error: str) -> http.Response {
+    let team_id = team.id.clone()
+    let team_name = team.name.clone()
+    let target_id = target.user_id.clone()
+    let target_name = target.name.clone()
+    let target_email = target.email.clone()
+    let target_role = target.role.clone()
+    let heading = if leaving_self { "Leave ${team_name}?" } else { "Remove ${target_name}?" }
+    let lede = if leaving_self {
+        "You are about to leave ${team_name} as ${role_label(target_role.clone())}."
+    } else {
+        "You are about to remove ${target_name} (${target_email}) from ${team_name}."
+    }
+    let warning = if leaving_self {
+        "You will lose access to this team immediately. Team notes and shared items will no longer be available to you unless you are invited again."
+    } else {
+        "They will lose access to this team immediately. Their account and any personal notes are not deleted."
+    }
+    let action = "/teams/${team_id}/members/${target_id}/remove"
+    let cancel_href = "/teams/${team_id}"
+    let button_label = if leaving_self { "Leave team".clone() } else { "Remove member".clone() }
+    let resp = app.ui.page("${heading} - Teams", .Some(user), "/teams", { v =>
+        app.ui.page_header(mut v, heading.clone(), lede.clone()) { _v => }
+        v.el("div") { v =>
+            v.attr("class", "stack")
+            v.el("section") { v =>
+                v.attr("class", "card narrow")
+                app.ui.alert(mut v, "error", error.clone())
+                app.ui.alert(mut v, "warning", warning.clone())
+                v.el("div") { v =>
+                    v.attr("class", "row")
+                    role_badge(mut v, target_role.clone())
+                    v.el("span") { v => v.attr("class", "muted"); v.text(target_email.clone()) }
+                }
+                v.el("form") { v =>
+                    v.attr("action", action.clone())
+                    v.attr("method", "post")
+                    app.ui.hidden(mut v, "confirm", "yes")
+                    v.el("div") { v =>
+                        v.attr("class", "form-actions")
+                        v.el("button") { v =>
+                            v.attr("type", "submit")
+                            v.attr("class", "btn btn-danger")
+                            v.text(button_label.clone())
+                        }
+                        v.el("a") { v => v.attr("href", cancel_href.clone()); v.attr("class", "btn btn-secondary"); v.text("Cancel") }
+                    }
+                }
+            }
+        }
+    })
+    resp
+}
+
+/// Confirm revoking a pending invitation.
+priv fn render_revoke_confirm(move user: app.identity.User, team: TeamMembershipRow, inv: TeamInvitationRow, now_ms: i64, error: str) -> http.Response {
+    let team_id = team.id.clone()
+    let team_name = team.name.clone()
+    let inv_id = inv.id.clone()
+    let inv_email = inv.email.clone()
+    let inv_role = inv.role.clone()
+    let expiry = expiry_label(inv.expires_at_ms, now_ms)
+    let heading = "Revoke invitation?"
+    let lede = "Stop the pending invitation for ${inv_email} to join ${team_name} as ${role_label(inv_role.clone())}."
+    let action = "/teams/${team_id}/invitations/${inv_id}/revoke"
+    let cancel_href = "/teams/${team_id}"
+    let resp = app.ui.page("Revoke invitation - Teams", .Some(user), "/teams", { v =>
+        app.ui.page_header(mut v, heading.clone(), lede.clone()) { _v => }
+        v.el("div") { v =>
+            v.attr("class", "stack")
+            v.el("section") { v =>
+                v.attr("class", "card narrow")
+                app.ui.alert(mut v, "error", error.clone())
+                app.ui.alert(mut v, "warning", "The invitation link will stop working immediately. You can send a new invitation later.")
+                v.el("div") { v =>
+                    v.attr("class", "row")
+                    role_badge(mut v, inv_role.clone())
+                    v.el("span") { v => v.attr("class", "muted"); v.text(inv_email.clone()) }
+                    v.el("span") { v => v.attr("class", "muted"); v.text(expiry.clone()) }
+                }
+                v.el("form") { v =>
+                    v.attr("action", action.clone())
+                    v.attr("method", "post")
+                    app.ui.hidden(mut v, "confirm", "yes")
+                    v.el("div") { v =>
+                        v.attr("class", "form-actions")
+                        v.el("button") { v =>
+                            v.attr("type", "submit")
+                            v.attr("class", "btn btn-danger")
+                            v.text("Revoke invitation")
+                        }
+                        v.el("a") { v => v.attr("href", cancel_href.clone()); v.attr("class", "btn btn-secondary"); v.text("Cancel") }
+                    }
+                }
+            }
+        }
+    })
+    resp
+}
+
+/// Confirm transferring ownership to an existing member.
+priv fn render_transfer_confirm(move user: app.identity.User, team: TeamMembershipRow, target: MemberRow, error: str) -> http.Response {
+    let team_id = team.id.clone()
+    let team_name = team.name.clone()
+    let target_id = target.user_id.clone()
+    let target_name = target.name.clone()
+    let target_email = target.email.clone()
+    let target_role = target.role.clone()
+    let heading = "Transfer ownership to ${target_name}?"
+    let lede = "You are about to make ${target_name} (${target_email}) the owner of ${team_name}."
+    let warning = "You will become an admin and lose owner-only controls: deleting the team, changing member roles, and transferring ownership. ${target_name} will be the only owner and gain those controls. This takes effect immediately."
+    let action = "/teams/${team_id}/transfer"
+    let cancel_href = "/teams/${team_id}"
+    let resp = app.ui.page("Transfer ownership - Teams", .Some(user), "/teams", { v =>
+        app.ui.page_header(mut v, heading.clone(), lede.clone()) { _v => }
+        v.el("div") { v =>
+            v.attr("class", "stack")
+            v.el("section") { v =>
+                v.attr("class", "card narrow")
+                app.ui.alert(mut v, "error", error.clone())
+                app.ui.alert(mut v, "warning", warning.clone())
+                v.el("div") { v =>
+                    v.attr("class", "row")
+                    role_badge(mut v, target_role.clone())
+                    v.el("span") { v => v.attr("class", "muted"); v.text(target_email.clone()) }
+                }
+                v.el("form") { v =>
+                    v.attr("action", action.clone())
+                    v.attr("method", "post")
+                    app.ui.hidden(mut v, "to", target_id.clone())
+                    app.ui.hidden(mut v, "confirm", "transfer")
+                    v.el("div") { v =>
+                        v.attr("class", "form-actions")
+                        v.el("button") { v =>
+                            v.attr("type", "submit")
+                            v.attr("class", "btn btn-danger")
+                            v.text("Transfer ownership")
+                        }
+                        v.el("a") { v => v.attr("href", cancel_href.clone()); v.attr("class", "btn btn-secondary"); v.text("Cancel") }
+                    }
+                }
+            }
+        }
+    })
+    resp
+}

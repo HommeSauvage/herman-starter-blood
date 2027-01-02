@@ -1,13 +1,21 @@
 /// Notes module entry points and request handlers.
 ///
 /// Module layout (all in namespace app.modules.notes):
-///   model.blood   persisted row, draft, limits, validation shapes
-///   forms.blood   form/query parsing and validation
-///   repo.blood    SQL queries
-///   policy.blood  ownership checks (foreign notes are indistinguishable from missing ones)
-///   pages.blood   pages rendered through app.ui
-///   seed.blood    idempotent demo notes
-///   routes.blood  exports, route table, dispatch, and request handlers (this file)
+///   model.blood    persisted row, draft, validation result shapes, errors
+///   forms.blood    form/query parsing and validation (title/body + visibility via gate)
+///   repo.blood     SQL queries
+///   policy.blood   app.authz NotePolicy (viewAny/view/create/update/delete), Resource builder,
+///                  visibility resolution, orphan fallback; register_policies(mut gate)
+///   listing.blood  team filter, search, visibility row labels, counts, pagination
+///   pages.blood    pages rendered through app.ui
+///   seed.blood     idempotent demo notes (personal + Demo Team when present)
+///   routes.blood   exports, route table, dispatch, and request handlers (this file)
+///
+/// Authorization flows through the generated module gate (`app.modules.gate()`, built from
+/// modules with "policies": true): each handler checks viewAny/view/create/update/delete with
+/// a pure Resource snapshot built in policy.blood. Missing, foreign, and non-member notes all
+/// answer 404. Team membership comes from app.modules.teams (notes requires teams ^0.2.0).
+/// Every mutation is POST + app.identity.guard (Origin/Sec-Fetch-Site CSRF).
 namespace app.modules.notes
 
 pub const ROUTE_BASE: u32 = 300u32
@@ -21,6 +29,7 @@ priv const SHOW: u32 = 304u32
 priv const EDIT: u32 = 305u32
 priv const UPDATE: u32 = 306u32
 priv const DELETE: u32 = 307u32
+priv const DELETE_CONFIRM: u32 = 308u32
 
 /// Adds "Notes" to the shell navigation only for signed-in users.
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
@@ -31,7 +40,8 @@ pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     }
 }
 
-/// Registers the notes route table. Mutations are POST-only; static `/notes/new` beats `/notes/{id}`.
+/// Registers the notes route table. Mutations are POST-only; static `/notes/new` beats
+/// `/notes/{id}`, and `/notes/{id}/delete` has GET (confirmation page) and POST (delete).
 pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/notes", LIST)?
     b.add(.Get, "/notes/new", NEW)?
@@ -39,16 +49,26 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/notes/{id}", SHOW)?
     b.add(.Get, "/notes/{id}/edit", EDIT)?
     b.add(.Post, "/notes/{id}", UPDATE)?
+    b.add(.Get, "/notes/{id}/delete", DELETE_CONFIRM)?
     b.add(.Post, "/notes/{id}/delete", DELETE)?
 }
 
-/// Migration 3001: notes table plus the user_id index used by list and ownership lookups.
+/// Migrations are additive and forward-only; never edit an applied migration.
+/// - 3001 (v0.1): notes table + user_id index. Kept byte-identical for checksum verification.
+/// - 9100 (v0.2): team_id scope ("" = Personal) + (team_id, updated_at_ms) index. Uses the
+///   high version band above legacy max (4001) so databases that already applied posts 4001
+///   (or other legacy module migrations) can still apply the new notes migration.
 pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration {
             version: 3001i64,
             name: "create_notes",
             up: "CREATE TABLE notes (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL); CREATE INDEX idx_notes_user_id ON notes (user_id)",
+        },
+        sql.Migration {
+            version: 9100i64,
+            name: "add_team_scope",
+            up: "ALTER TABLE notes ADD COLUMN team_id TEXT NOT NULL DEFAULT ''; CREATE INDEX idx_notes_team_id_updated_at ON notes (team_id, updated_at_ms)",
         },
     ]
 }
@@ -62,137 +82,205 @@ pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.S
         SHOW => handle_show(req),
         EDIT => handle_edit(req),
         UPDATE => handle_update(req),
+        DELETE_CONFIRM => handle_delete_confirm(req),
         DELETE => handle_delete(req),
         _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
     }
 }
 
-/// GET /notes
+/// GET /notes: own personal notes + all notes in current teams (+ own orphaned team notes),
+/// with team filter, search, counts, and pagination. Query params: `team`, `q`, `page`, `notice`.
 priv fn handle_list(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
     let user = match app.identity.guard(req) {
         .Ok(user) => user,
         .Err(response) => return response,
     }
-    let listed: Result<Vec<Note>, sql.Error> = try { list_for_user(user.id)? }
-    let notes = match listed {
+    let gate = app.modules.gate()
+    let actor = app.authz.Actor.from_user(user)
+    if !gate.allows(actor, app.authz.VIEW_ANY, app.authz.Resource.new(NOTE_KIND)) {
+        return app.ui.error_page(403u16, "Forbidden", "You cannot view notes.")
+    }
+    let choices = app.modules.teams.choices_for_user(user.id)
+    let visible: Result<Vec<Note>, sql.Error> = try { visible_notes(actor, choices, gate)? }
+    let notes = match visible {
         .Ok(notes) => notes,
         .Err(e) => return server_error("list notes", e),
     }
+    let state = build_list_state(notes, choices, read_query(req, "q"), read_query(req, "team"), read_query(req, "page"))
     let notice = notice_message(read_query(req, "notice"))
-    page_index(move user, notes, notice)
+    page_index(move user, move state, notice)
 }
 
-/// GET /notes/new
+/// GET /notes/new: Visibility defaults to Personal and lists only the user's teams.
 priv fn handle_new(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
     let user = match app.identity.guard(req) {
         .Ok(user) => user,
         .Err(response) => return response,
     }
-    page_new(move user, empty_draft(), empty_errors())
+    let gate = app.modules.gate()
+    let actor = app.authz.Actor.from_user(user)
+    if !gate.allows(actor, app.authz.CREATE, app.authz.Resource.new(NOTE_KIND)) {
+        return app.ui.error_page(403u16, "Forbidden", "You cannot create notes.")
+    }
+    let choices = app.modules.teams.choices_for_user(user.id)
+    page_new(move user, choices, empty_draft(), empty_errors())
 }
 
-/// POST /notes: validate, create an owned note, then 303 to the detail page with a flash.
+/// POST /notes: validate title/body and visibility through the gate, create with author =
+/// current user, then 303 to the detail page with a created flash. Non-member team ids are
+/// rejected with a visibility error (422) and nothing is created.
 priv fn handle_create(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
     let user = match app.identity.guard(req) {
         .Ok(user) => user,
         .Err(response) => return response,
     }
+    let gate = app.modules.gate()
+    let actor = app.authz.Actor.from_user(user)
     let draft = read_draft(req)
-    let checked = validate_draft(draft)
+    let checked = validate_create(draft, actor, gate)
     let valid = match checked {
         .Ok(valid) => valid,
-        .Err(errors) => return with_status(page_new(move user, draft, errors), 422u16),
+        .Err(errors) => {
+            let choices = app.modules.teams.choices_for_user(user.id)
+            return with_status(page_new(move user, choices, draft, errors), 422u16)
+        },
     }
     let note_id = app.identity.new_id() catch { e => {
         std.sys.Stdio.eprintln("notes: create id failed: ${e}")
         return app.ui.error_page(500u16, "Something went wrong", "Please try again.")
     } }
     let now_ms = app.identity.now_ms()
-    let saved: Result<Note, sql.Error> = try { insert_note(user.id, note_id, valid, now_ms)? }
-    let note = match saved {
-        .Ok(note) => note,
+    let saved: Result<bool, sql.Error> = try { insert_note(user.id, note_id, valid, now_ms)? }
+    let inserted = match saved {
+        .Ok(inserted) => inserted,
         .Err(e) => return server_error("create note", e),
     }
-    web.http.see_other("/notes/${note.id}?notice=created")
+    if !inserted { return app.ui.error_page(500u16, "Something went wrong", "Please try again.") }
+    web.http.see_other("/notes/${note_id}?notice=created")
 }
 
-/// GET /notes/{id}: 404 for missing or foreign notes (never reveals their content).
+/// GET /notes/{id}: gate view; 404 for missing, personal notes of others, and non-member notes.
 priv fn handle_show(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
     let user = match app.identity.guard(req) {
         .Ok(user) => user,
         .Err(response) => return response,
     }
+    let gate = app.modules.gate()
+    let actor = app.authz.Actor.from_user(user)
     let note_id = req.param(0u64) ?? ""
-    let found: Result<Option<Note>, sql.Error> = try { find_owned(user, note_id)? }
-    let owned = match found {
-        .Ok(owned) => owned,
+    let found: Result<Option<Note>, sql.Error> = try { find_authorized(actor, note_id, app.authz.VIEW, gate)? }
+    let visible = match found {
+        .Ok(visible) => visible,
         .Err(e) => return server_error("load note", e),
     }
-    let .Some(note) = owned else { return not_found() }
+    let .Some(note) = visible else { return not_found() }
+    let (visibility, tone) = visibility_label(note)
     let notice = notice_message(read_query(req, "notice"))
-    page_detail(move user, note, notice)
+    page_detail(move user, note, visibility, tone, notice)
 }
 
-/// GET /notes/{id}/edit: ownership enforced before the form is rendered.
+/// GET /notes/{id}/edit: gate update. Visibility is fixed for personal notes and live team
+/// notes; only orphaned team notes get a Visibility select (to clear them to Personal or move
+/// teams).
 priv fn handle_edit(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
     let user = match app.identity.guard(req) {
         .Ok(user) => user,
         .Err(response) => return response,
     }
+    let gate = app.modules.gate()
+    let actor = app.authz.Actor.from_user(user)
     let note_id = req.param(0u64) ?? ""
-    let found: Result<Option<Note>, sql.Error> = try { find_owned(user, note_id)? }
-    let owned = match found {
-        .Ok(owned) => owned,
+    let found: Result<Option<Note>, sql.Error> = try { find_authorized(actor, note_id, app.authz.UPDATE, gate)? }
+    let visible = match found {
+        .Ok(visible) => visible,
         .Err(e) => return server_error("edit load", e),
     }
-    let .Some(note) = owned else { return not_found() }
-    let draft = NoteDraft { title: note.title.clone(), body: note.body.clone() }
-    page_edit(move user, note, draft, empty_errors())
+    let .Some(note) = visible else { return not_found() }
+    let (visibility, tone) = visibility_label(note)
+    let orphan = is_orphan(note)
+    let choices = app.modules.teams.choices_for_user(user.id)
+    let draft = edit_draft(note, orphan)
+    page_edit(move user, note, visibility, tone, orphan, choices, draft, empty_errors())
 }
 
-/// POST /notes/{id}: ownership first, then validation; invalid input re-renders the edit form.
+/// POST /notes/{id}: gate update. Any current team member (or the author) may edit;
+/// visibility stays fixed except for orphaned notes, which may clear to Personal or join
+/// another team the editor is in (checked through the create ability).
 priv fn handle_update(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
     let user = match app.identity.guard(req) {
         .Ok(user) => user,
         .Err(response) => return response,
     }
+    let gate = app.modules.gate()
+    let actor = app.authz.Actor.from_user(user)
     let note_id = req.param(0u64) ?? ""
-    let found: Result<Option<Note>, sql.Error> = try { find_owned(user, note_id)? }
-    let owned = match found {
-        .Ok(owned) => owned,
+    let found: Result<Option<Note>, sql.Error> = try { find_authorized(actor, note_id, app.authz.UPDATE, gate)? }
+    let visible = match found {
+        .Ok(visible) => visible,
         .Err(e) => return server_error("update load", e),
     }
-    let .Some(note) = owned else { return not_found() }
+    let .Some(note) = visible else { return not_found() }
     let draft = read_draft(req)
-    let checked = validate_draft(draft)
+    let checked = validate_update(draft, note, actor, gate)
     let valid = match checked {
         .Ok(valid) => valid,
-        .Err(errors) => return with_status(page_edit(move user, note, draft, errors), 422u16),
+        .Err(errors) => {
+            let (visibility, tone) = visibility_label(note)
+            let orphan = is_orphan(note)
+            let choices = app.modules.teams.choices_for_user(user.id)
+            return with_status(page_edit(move user, note, visibility, tone, orphan, choices, draft, errors), 422u16)
+        },
     }
     let now_ms = app.identity.now_ms()
-    let updated: Result<bool, sql.Error> = try { update_owned(user.id, note_id, valid, now_ms)? }
+    let updated: Result<bool, sql.Error> = try { update_note(note.id, valid, now_ms)? }
     let changed = match updated {
         .Ok(changed) => changed,
         .Err(e) => return server_error("update note", e),
     }
     if !changed { return not_found() }
-    web.http.see_other("/notes/${note_id}?notice=updated")
+    web.http.see_other("/notes/${note.id}?notice=updated")
 }
 
-/// POST /notes/{id}/delete: ownership enforced, then 303 back to the list with a flash.
+/// GET /notes/{id}/delete: gate delete; confirmation page showing the note and a warning.
+priv fn handle_delete_confirm(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let gate = app.modules.gate()
+    let actor = app.authz.Actor.from_user(user)
+    let note_id = req.param(0u64) ?? ""
+    let found: Result<Option<Note>, sql.Error> = try { find_authorized(actor, note_id, app.authz.DELETE, gate)? }
+    let visible = match found {
+        .Ok(visible) => visible,
+        .Err(e) => return server_error("delete load", e),
+    }
+    let .Some(note) = visible else { return not_found() }
+    let (visibility, tone) = visibility_label(note)
+    page_delete_confirm(move user, note, visibility, tone, "")
+}
+
+/// POST /notes/{id}/delete: gate delete + `confirm=delete` (destructive confirmation) + CSRF,
+/// then 303 back to the list with a flash. Unconfirmed posts re-render the confirmation page.
 priv fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
     let user = match app.identity.guard(req) {
         .Ok(user) => user,
         .Err(response) => return response,
     }
+    let gate = app.modules.gate()
+    let actor = app.authz.Actor.from_user(user)
     let note_id = req.param(0u64) ?? ""
-    let found: Result<Option<Note>, sql.Error> = try { find_owned(user, note_id)? }
-    let owned = match found {
-        .Ok(owned) => owned,
+    let found: Result<Option<Note>, sql.Error> = try { find_authorized(actor, note_id, app.authz.DELETE, gate)? }
+    let visible = match found {
+        .Ok(visible) => visible,
         .Err(e) => return server_error("delete load", e),
     }
-    let .Some(_) = owned else { return not_found() }
-    let deleted: Result<bool, sql.Error> = try { delete_owned(user.id, note_id)? }
+    let .Some(note) = visible else { return not_found() }
+    if read_field(req, "confirm") != "delete" {
+        let (visibility, tone) = visibility_label(note)
+        return with_status(page_delete_confirm(move user, note, visibility, tone, "Please confirm the deletion before continuing."), 422u16)
+    }
+    let deleted: Result<bool, sql.Error> = try { delete_note(note.id)? }
     let changed = match deleted {
         .Ok(changed) => changed,
         .Err(e) => return server_error("delete note", e),

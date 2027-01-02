@@ -23,6 +23,14 @@ priv struct TeamListItem {
     pub member_count: i64
 }
 
+/// One team option for other modules (for example notes) that need a user's teams and roles.
+@derive(sql.Row)
+pub struct TeamChoice {
+    pub id: str
+    pub name: str
+    pub role: str
+}
+
 @derive(sql.Row)
 priv struct MemberRow {
     pub user_id: str
@@ -65,6 +73,20 @@ priv struct RoleRow {
     pub role: str
 }
 
+@derive(sql.Row)
+priv struct TeamNameRow {
+    pub name: str
+}
+
+@derive(sql.Row)
+priv struct TeamInvitationRow {
+    pub id: str
+    pub email: str
+    pub role: str
+    pub expires_at_ms: i64
+    pub accepted_at_ms: i64
+}
+
 priv struct InviteToken {
     pub raw: str
     pub hash_hex: str
@@ -97,6 +119,61 @@ priv fn find_member_role(team_id: str, user_id: str) -> Option<str> needs { sql.
     match found {
         .Some(row) => .Some(row.role),
         .None => .None,
+    }
+}
+
+/// Member row (with user name/email) for confirmation screens; None when not a member.
+priv fn find_member_row(team_id: str, user_id: str) -> Option<MemberRow> needs { sql.Db } {
+    if team_id.is_empty() || user_id.is_empty() { return .None }
+    sql"SELECT m.user_id AS user_id, m.role AS role, m.created_at_ms AS created_at_ms, u.name AS name, u.email AS email FROM team_members m JOIN users u ON u.id = m.user_id WHERE m.team_id = ${team_id} AND m.user_id = ${user_id}".query_opt<MemberRow>() catch { _ => .None }
+}
+
+/// Unaccepted invitation for a team by id (revoke confirmation); None when missing, foreign, or accepted.
+priv fn find_team_invitation(team_id: str, inv_id: str) -> Option<TeamInvitationRow> needs { sql.Db } {
+    if team_id.is_empty() || inv_id.is_empty() { return .None }
+    sql"SELECT id, email, role, expires_at_ms, accepted_at_ms FROM team_invitations WHERE id = ${inv_id} AND team_id = ${team_id} AND accepted_at_ms = 0".query_opt<TeamInvitationRow>() catch { _ => .None }
+}
+
+/// Exported helper: teams `user_id` belongs to, sorted by name (case-insensitive) then id.
+/// Roles are owner, admin, or member. Read failures return an empty list.
+pub fn choices_for_user(user_id: str) -> Vec<TeamChoice> needs { sql.Db } {
+    if user_id.is_empty() { return [] }
+    let rows: Vec<TeamChoice> = sql"SELECT t.id AS id, t.name AS name, m.role AS role FROM teams t JOIN team_members m ON m.team_id = t.id AND m.user_id = ${user_id} ORDER BY t.name COLLATE NOCASE ASC, t.id ASC".query_as<TeamChoice>() catch { _ => [] }
+    rows
+}
+
+/// Exported helper: membership role (owner/admin/member) for a user in a team, or None.
+/// Read failures return None.
+pub fn role_for(team_id: str, user_id: str) -> Option<str> needs { sql.Db } {
+    if team_id.is_empty() || user_id.is_empty() { return .None }
+    find_member_role(team_id, user_id)
+}
+
+/// Exported helper: current team name, or None when the team is gone or unreadable.
+pub fn team_name(team_id: str) -> Option<str> needs { sql.Db } {
+    if team_id.is_empty() { return .None }
+    let found: Option<TeamNameRow> = sql"SELECT name FROM teams WHERE id = ${team_id}".query_opt<TeamNameRow>() catch { _ => .None }
+    match found {
+        .Some(row) => .Some(row.name),
+        .None => .None,
+    }
+}
+
+/// Exported helper: true only when `user_id` is the team's recorded owner with the owner role.
+pub fn is_team_owner(team_id: str, user_id: str) -> bool needs { sql.Db } {
+    if team_id.is_empty() || user_id.is_empty() { return false }
+    match find_team_for(team_id, user_id) {
+        .Some(team) => is_owner(team, user_id),
+        .None => false,
+    }
+}
+
+/// Exported helper: true when `user_id` may manage the team (owner or admin member).
+pub fn can_manage_team(team_id: str, user_id: str) -> bool needs { sql.Db } {
+    if team_id.is_empty() || user_id.is_empty() { return false }
+    match find_team_for(team_id, user_id) {
+        .Some(team) => can_manage(team),
+        .None => false,
     }
 }
 

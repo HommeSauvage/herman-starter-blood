@@ -1,0 +1,431 @@
+/// Shared helpers for the passkeys module native tests: configs, users, sessions, request
+/// builders, SQL probes, and a pure-Blood EdDSA virtual authenticator (Ed25519 over
+/// crypto.awslc.Sys, crypto.awslc.Live) that builds WebAuthn L3 registration and assertion responses.
+namespace tests.modules.passkeys
+
+priv const ORIGIN: str = "http://app.test"
+priv const RP_ID: str = "app.test"
+
+// --- configs -------------------------------------------------------------------------
+
+priv fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Passkeys Test Starter",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+/// Local config with APP_URL pinned to the test origin.
+priv fn app_url_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Passkeys Test Starter",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: ORIGIN,
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+/// Local config that trusts a proxy (enables X-Forwarded-For / X-Forwarded-Host / Proto).
+priv fn trust_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Passkeys Test Starter",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: true,
+    }
+}
+
+/// Production config with APP_URL set (secure cookies, RP pinned to APP_URL).
+priv fn prod_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Passkeys Test Starter",
+        env: "production",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "https://app.example",
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+/// Production config without APP_URL: passkeys must fail closed (not_configured).
+priv fn prod_no_url_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Passkeys Test Starter",
+        env: "production",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+/// Production config whose APP_URL matches the loopback test origin (for secure cookie tests).
+priv fn prod_origin_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Passkeys Test Starter",
+        env: "production",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: ORIGIN,
+        root_dir: ".",
+        trust_forwarded: false,
+    }
+}
+
+// --- users and sessions --------------------------------------------------------------
+
+priv fn entropy(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        out.push(seed.wrapping_add(i.to_u8()).wrapping_mul(17u8))
+    }
+    out
+}
+
+/// Inserts a user with a placeholder password hash (for tests not exercising the password gate).
+priv fn insert_user(id: str, name: str, email: str, verified: bool) -> () needs { sql.Db } fails { sql.Error } {
+    let verified_at: i64 = if verified { 1_700_000_000_000i64 } else { 0i64 }
+    let created: i64 = 1_700_000_000_000i64
+    let hash = "test-only-password-hash"
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${verified_at}, ${created})".exec()?
+}
+
+/// Inserts a user with a real Argon2id hash of `password` (for password-gate tests).
+priv fn insert_user_with_password(id: str, name: str, email: str, password: str, verified: bool) -> () needs { sql.Db, crypto.Crypto } fails { sql.Error, web.auth.Error } {
+    let salt: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0u64..16u64 { salt.push((i * 7u64 + 3u64).to_u8()) }
+    let hash = web.auth.hash_password(password, salt.view_of())?
+    let verified_at: i64 = if verified { 1_700_000_000_000i64 } else { 0i64 }
+    let created: i64 = 1_700_000_000_000i64
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${verified_at}, ${created})".exec()?
+}
+
+/// Mints a real session token for `user_id`; returns the raw cookie value.
+priv fn sign_in(user_id: str, seed: u8) -> str needs { web.auth.Store } fails { web.auth.Error } {
+    let minted = web.auth.mint_token(entropy(seed))?
+    let created: i64 = 1_700_000_000_000i64
+    let expires: i64 = 4_000_000_000_000i64
+    let session_id = "sess_${user_id}_${seed}"
+    web.auth.Store.put_session(web.auth.Session {
+        id: session_id,
+        user_id: user_id.clone(),
+        token_hash: minted.hash_hex.clone(),
+        roles: [],
+        scopes: [],
+        actor_kind: .Human,
+        created_at_ms: created,
+        expires_at_ms: expires,
+        max_expires_at_ms: expires,
+    })?
+    minted.raw
+}
+
+priv fn cookie_of(token: str) -> str {
+    "bw_session=${token}"
+}
+
+// --- request builders ----------------------------------------------------------------
+
+priv fn req_get_anon(path: str) -> http.ClientRequest {
+    http.ClientRequest.get("http://app.test${path}")
+}
+
+priv fn req_get(path: str, token: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.get("http://app.test${path}")
+    base.with_header("Cookie", cookie_of(token))?
+}
+
+priv fn req_get_with_header(path: str, token: str, name: str, value: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.get("http://app.test${path}")
+    let with_cookie = if token.is_empty() { base } else { base.with_header("Cookie", cookie_of(token.clone()))? }
+    with_cookie.with_header(name, value)?
+}
+
+/// JSON POST. `origin == ""` omits the Origin header; `token == ""` omits the session cookie.
+priv fn post_json_at(path: str, body: str, token: str, origin: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}").with_header("Content-Type", "application/json")?
+    let with_origin = if origin.is_empty() { base } else { base.with_header("Origin", origin.clone())? }
+    let with_cookie = if token.is_empty() { with_origin } else { with_origin.with_header("Cookie", cookie_of(token.clone()))? }
+    with_cookie.with_text_body(body)
+}
+
+/// JSON POST with an explicit raw Cookie header (used for __Host- cookies in production tests).
+priv fn post_json_raw_cookie(path: str, body: str, cookie_header: str, origin: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}").with_header("Content-Type", "application/json")?
+    let with_origin = if origin.is_empty() { base } else { base.with_header("Origin", origin.clone())? }
+    let with_cookie = if cookie_header.is_empty() { with_origin } else { with_origin.with_header("Cookie", cookie_header.clone())? }
+    with_cookie.with_text_body(body)
+}
+
+priv fn req_get_raw_cookie(path: str, cookie_header: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.get("http://app.test${path}")
+    if cookie_header.is_empty() { return base }
+    base.with_header("Cookie", cookie_header.clone())?
+}
+
+/// JSON POST with one extra header (for X-Forwarded-For probes).
+priv fn post_json_with_header(path: str, body: str, origin: str, name: str, value: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}").with_header("Content-Type", "application/json")?
+    let with_origin = base.with_header("Origin", origin.clone())?
+    with_origin.with_header(name, value.clone())?
+}
+
+priv fn post_form_at(path: str, form: str, token: str, origin: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.post("http://app.test${path}").with_header("Content-Type", "application/x-www-form-urlencoded")?
+    let with_origin = if origin.is_empty() { base } else { base.with_header("Origin", origin.clone())? }
+    let with_cookie = if token.is_empty() { with_origin } else { with_origin.with_header("Cookie", cookie_of(token.clone()))? }
+    with_cookie.with_text_body(form)
+}
+
+priv fn pair(key: str, value: str) -> str {
+    let encoded_key = web.percent_encode(key)
+    let encoded_value = web.percent_encode(value)
+    "${encoded_key}=${encoded_value}"
+}
+
+priv fn join_pairs(parts: Vec<str>) -> str {
+    std.text.join(parts, "&")
+}
+
+priv fn form_body(name: str, value: str) -> str {
+    join_pairs([pair(name, value)])
+}
+
+// --- response helpers ----------------------------------------------------------------
+
+priv fn location_of(resp: http.ClientResponse) -> str {
+    resp.header("Location") ?? ""
+}
+
+priv fn cookie_from(resp: http.ClientResponse) -> str {
+    let set = resp.header("Set-Cookie") ?? ""
+    if set.is_empty() { return "" }
+    let end = set.find(";") ?? set.len()
+    set[0u64..end].clone()
+}
+
+@derive(std.Json)
+priv struct RedirectBody {
+    pub redirect: str = ""
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    pub error: str = ""
+    pub message: str = ""
+}
+
+@derive(std.Json)
+priv struct RegBody {
+    pub label: str = ""
+    pub response: web.auth.RegistrationResponse
+}
+
+// --- SQL probes ----------------------------------------------------------------------
+
+priv fn count_passkeys(user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM auth_passkeys WHERE user_id = ${user_id}".scalar<i64>()?
+}
+
+priv fn count_all_passkeys() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM auth_passkeys".scalar<i64>()?
+}
+
+priv fn count_challenges() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM auth_passkey_challenges".scalar<i64>()?
+}
+
+priv fn count_sessions(user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM auth_sessions WHERE user_id = ${user_id}".scalar<i64>()?
+}
+
+priv fn stored_label(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT label FROM auth_passkeys WHERE id = ${id}".scalar<str>()?
+}
+
+priv fn stored_sign_count(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT sign_count FROM auth_passkeys WHERE id = ${id}".scalar<i64>()?
+}
+
+/// Forces a stored challenge to be expired without waiting for the 2-minute TTL.
+priv fn expire_challenge(challenge_b64: str) -> bool needs { sql.Db } {
+    let raw = web.auth.base64url_decode_strict(challenge_b64.clone(), 64u64) catch { _ => return false }
+    let hash = web.auth.hash_challenge_bytes(raw)
+    let n = sql"UPDATE auth_passkey_challenges SET expires_at_ms = ${1i64} WHERE hash_hex = ${hash}".exec() catch { _ => 0i64 }
+    n == 1i64
+}
+
+// --- pure-Blood EdDSA virtual authenticator ------------------------------------------
+
+priv fn ed_public(seed: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.ed25519.SecretKey.from_bytes(seed)?
+    let r: Result<crypto.ed25519.PublicKey, crypto.Error> = try { sk.public_key()? }
+    sk.wipe()
+    r?.to_bytes()
+}
+
+priv fn ed_sign(seed: [u8], msg: [u8]) -> [u8; 64] needs { crypto.Crypto } fails { crypto.Error } {
+    let sk = crypto.ed25519.SecretKey.from_bytes(seed)?
+    let r: Result<crypto.ed25519.Signature, crypto.Error> = try { sk.sign(msg)? }
+    sk.wipe()
+    r?.to_bytes()
+}
+
+/// Canonical CBOR COSE_Key for Ed25519 from a 32-byte seed.
+priv fn cose_for(seed: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { crypto.Error } {
+    let key = web.auth.CoseKey.Ed25519 { x: ed_public(seed)? }
+    key.encode_cbor()
+}
+
+priv fn auth_data_reg(rp_id: str, flags: u8, sign_count: u32, cred_id: [u8], cose_key: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(120u64 + cred_id.len() + cose_key.len())
+    let h: [u8; 32] = std.crypto.sha256(rp_id)
+    b.push_bytes(h)
+    b.push_byte(flags)
+    b.push_u32_be(sign_count)
+    b.push_bytes([0u8; 16])
+    b.push_u16_be(cred_id.len().to_u16())
+    b.push_bytes(cred_id)
+    b.push_bytes(cose_key)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn auth_data_auth(rp_id: str, flags: u8, sign_count: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(37u64)
+    let h: [u8; 32] = std.crypto.sha256(rp_id)
+    b.push_bytes(h)
+    b.push_byte(flags)
+    b.push_u32_be(sign_count)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Hand-encodes a WebAuthn "none" attestation object: {"fmt":"none","attStmt":{},"authData":...}.
+priv fn attestation_none(auth_data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(auth_data.len() + 64u64)
+    out.push_byte(0xa3u8)
+    out.push_byte(0x63u8); out.push_bytes(b"fmt"); out.push_byte(0x64u8); out.push_bytes(b"none")
+    out.push_byte(0x67u8); out.push_bytes(b"attStmt"); out.push_byte(0xa0u8)
+    out.push_byte(0x68u8); out.push_bytes(b"authData")
+    let n = auth_data.len()
+    if n <= 255u64 {
+        out.push_byte(0x58u8)
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(0x59u8)
+        out.push_u16_be(n.to_u16())
+    }
+    out.push_bytes(auth_data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn client_data(kind: str, challenge_b64: str, origin: str) -> str {
+    "{\"type\":\"${kind}\",\"challenge\":\"${challenge_b64}\",\"origin\":\"${origin}\"}"
+}
+
+priv fn b64(bytes: [u8]) -> str {
+    web.auth.base64url_encode(bytes)
+}
+
+/// Builds a full registration JSON body (`{label, response}`) for POST /passkeys/register/verify.
+priv fn register_body(rp_id: str, label: str, seed: [u8], cred_id: [u8], flags: u8, sign_count: u32, challenge_b64: str, origin: str) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    let cose = cose_for(seed)?
+    let att = attestation_none(auth_data_reg(rp_id.clone(), flags, sign_count, cred_id, cose))
+    let cd = client_data("webauthn.create", challenge_b64, origin)
+    let id_b64 = b64(cred_id)
+    let reg = web.auth.RegistrationResponse {
+        id: id_b64.clone(),
+        raw_id: .Some(id_b64.clone()),
+        response: web.auth.AuthenticatorAttestationResponse {
+            client_data_json: web.auth.base64url_encode(cd.clone()),
+            attestation_object: b64(att),
+            transports: ["internal"],
+        },
+    }
+    std.json.encode(RegBody { label: label.clone(), response: reg })
+}
+
+/// Builds an assertion JSON body signed by `sign_seed` over the given ceremony inputs.
+priv fn assertion_body_signed(sign_seed: [u8], rp_id: str, cred_id: [u8], flags: u8, sign_count: u32, challenge_b64: str, origin: str, user_handle: Option<str>) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    let cd = client_data("webauthn.get", challenge_b64, origin)
+    let ad = auth_data_auth(rp_id, flags, sign_count)
+    let cd_hash: [u8; 32] = std.crypto.sha256(cd)
+    let msg = std.bytes.Bytes.with_capacity(ad.len() + 32u64)
+    msg.push_bytes(ad)
+    msg.push_bytes(cd_hash)
+    let sig = ed_sign(sign_seed, msg.view_of())?
+    assertion_json(b64(cred_id), web.auth.base64url_encode(cd.clone()), b64(ad), b64(sig), user_handle)
+}
+
+/// Builds an assertion JSON body using the registered credential's own signing seed.
+priv fn assertion_body(rp_id: str, seed: [u8], cred_id: [u8], flags: u8, sign_count: u32, challenge_b64: str, origin: str, user_handle: Option<str>) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    assertion_body_signed(seed, rp_id, cred_id, flags, sign_count, challenge_b64, origin, user_handle)?
+}
+
+/// Assembles raw assertion fields into the WebAuthn L3 JSON envelope.
+priv fn assertion_json(id_b64: str, client_data_b64: str, auth_data_b64: str, signature_b64: str, user_handle: Option<str>) -> str {
+    let assertion = web.auth.AuthenticationResponse {
+        id: id_b64.clone(),
+        raw_id: .Some(id_b64.clone()),
+        response: web.auth.AuthenticatorAssertionResponse {
+            client_data_json: client_data_b64.clone(),
+            authenticator_data: auth_data_b64.clone(),
+            signature: signature_b64.clone(),
+            user_handle: user_handle.clone(),
+        },
+    }
+    std.json.encode(assertion)
+}
+
+/// Standard user-verified, user-present flags: UP(0x01) | UV(0x04) = 0x05.
+priv fn up_uv() -> u8 { 0x05u8 }
+
+/// Registration flags: UP(0x01) | UV(0x04) | AT(0x40) = 0x45.
+priv fn reg_flags() -> u8 { 0x45u8 }
+
+// --- ceremony helpers ----------------------------------------------------------------
+
+/// Calls POST /passkeys/sign-in/options with an optional email hint and decodes the options.
+priv fn fetch_signin_options(email: str) -> web.auth.AuthenticationOptions needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let body = if email.is_empty() { "{}".clone() } else { "{\"email\":\"${email}\"}" }
+    let req = post_json_at("/passkeys/sign-in/options", body, "", ORIGIN)?
+    let resp = http.Call.execute(req)?
+    std.json.decode<web.auth.AuthenticationOptions>(resp.text()?)?
+}
+
+/// Registers one passkey for the signed-in user through the real options + verify endpoints.
+priv fn register_passkey(cookie: str, label: str, password: str, seed: [u8], cred_id: [u8]) -> bool needs { http.Call, crypto.Crypto } fails { http.ClientError, http.InvalidHeader, crypto.Error, std.json.Bad } {
+    let opts_req = post_json_at("/passkeys/register/options", "{\"label\":\"${label}\",\"password\":\"${password}\"}", cookie, ORIGIN)?
+    let opts_resp = http.Call.execute(opts_req)?
+    if opts_resp.status != 200u16 { return false }
+    let opts = std.json.decode<web.auth.RegistrationOptions>(opts_resp.text()?)?
+    let body = register_body(RP_ID, label, seed, cred_id, reg_flags(), 0u32, opts.challenge, ORIGIN)?
+    let req = post_json_at("/passkeys/register/verify", body, cookie, ORIGIN)?
+    let resp = http.Call.execute(req)?
+    resp.status == 200u16
+}
+
+/// Calls POST /passkeys/register/options for the signed-in user and decodes the options.
+priv fn fetch_register_options(cookie: str, label: str, password: str) -> web.auth.RegistrationOptions needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let req = post_json_at("/passkeys/register/options", "{\"label\":\"${label}\",\"password\":\"${password}\"}", cookie, ORIGIN)?
+    let resp = http.Call.execute(req)?
+    std.json.decode<web.auth.RegistrationOptions>(resp.text()?)?
+}

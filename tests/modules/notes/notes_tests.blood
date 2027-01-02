@@ -1,4 +1,5 @@
-/// Notes module tests: unauthenticated redirects, CSRF, CRUD, and idempotent seeding.
+/// Notes module tests: sign-in/CSRF, personal CRUD + delete confirmation, migrations,
+/// upgrade from v0.1, and idempotent seeding (personal + Demo Team).
 namespace tests.modules.notes
 
 test "notes require sign-in and reject cross-site POSTs" {
@@ -6,7 +7,7 @@ test "notes require sign-in and reject cross-site POSTs" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -15,7 +16,7 @@ test "notes require sign-in and reject cross-site POSTs" {
         insert_user("u_alice", "Alice", "alice@example.com")?
         let alice = sign_in("u_alice", 1u8)?
 
-        // Anonymous GETs redirect to /login and never render notes.
+        // Anonymous GETs redirect to /login and never render notes or confirmation pages.
         let list_anon = http.Call.execute(req_get_anon("/notes"))?
         assert list_anon.status == 303u16
         assert location_of(list_anon) == "/login"
@@ -25,11 +26,17 @@ test "notes require sign-in and reject cross-site POSTs" {
         let show_anon = http.Call.execute(req_get_anon("/notes/anything"))?
         assert show_anon.status == 303u16
         assert location_of(show_anon) == "/login"
+        let delete_anon = http.Call.execute(req_get_anon("/notes/anything/delete"))?
+        assert delete_anon.status == 303u16
+        assert location_of(delete_anon) == "/login"
 
         // POST with a valid Origin but no session redirects to /login.
         let post_anon = http.Call.execute(req_post_anon("/notes", form_body("Sneaky", "Body")))?
         assert post_anon.status == 303u16
         assert location_of(post_anon) == "/login"
+        let delete_post_anon = http.Call.execute(req_post_anon("/notes/anything/delete", confirm_body()))?
+        assert delete_post_anon.status == 303u16
+        assert location_of(delete_post_anon) == "/login"
         assert count_notes()? == 0i64
 
         // Cookie POSTs without Origin or with a foreign Origin fail CSRF with 403.
@@ -58,7 +65,7 @@ test "notes CRUD lifecycle is owner-scoped, newest first, with flash states" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -69,7 +76,7 @@ test "notes CRUD lifecycle is owner-scoped, newest first, with flash states" {
         let alice = sign_in("u_alice", 11u8)?
         let bob = sign_in("u_bob", 12u8)?
 
-        // Empty state with CTA.
+        // Empty state with CTA (no filter bar until there is something to filter).
         let empty = http.Call.execute(req_get("/notes", alice))?
         assert empty.status == 200u16
         let empty_html = empty.text()?
@@ -77,7 +84,7 @@ test "notes CRUD lifecycle is owner-scoped, newest first, with flash states" {
         assert empty_html.contains("Create your first note")
         assert empty_html.contains("href=\"/notes/new\"")
 
-        // Create: 303 to the detail page with a created flash.
+        // Create defaults to Personal visibility: 303 to the detail page with a created flash.
         let created = http.Call.execute(req_post_form("/notes", alice, form_body("First note", "Line one\nLine two\n\nSecond paragraph")))?
         assert created.status == 303u16
         let loc = location_of(created)
@@ -86,8 +93,10 @@ test "notes CRUD lifecycle is owner-scoped, newest first, with flash states" {
         let id = created_id(loc)
         assert !id.is_empty()
         assert !id.contains("/")
+        assert stored_team_id(id)? == ""
+        assert stored_author(id)? == "u_alice"
 
-        // Following the redirect target shows title, body, created flash, and actions.
+        // Following the redirect target shows title, body, author, visibility, and actions.
         let detail = http.Call.execute(req_get(loc, alice))?
         assert detail.status == 200u16
         let detail_html = detail.text()?
@@ -96,11 +105,13 @@ test "notes CRUD lifecycle is owner-scoped, newest first, with flash states" {
         assert detail_html.contains("Line one")
         assert detail_html.contains("Line two")
         assert detail_html.contains("Second paragraph")
+        assert detail_html.contains("Personal")
+        assert detail_html.contains("Alice")
         assert detail_html.contains("href=\"/notes/${id}/edit\"")
-        assert detail_html.contains("action=\"/notes/${id}/delete\"")
+        assert detail_html.contains("href=\"/notes/${id}/delete\"")
         assert detail_html.contains("btn btn-danger")
 
-        // List shows notes newest first and drops the empty state.
+        // List shows notes newest first, with author/visibility labels and a count.
         let second = http.Call.execute(req_post_form("/notes", alice, form_body("Second note", "Later body")))?
         assert second.status == 303u16
         let second_id = created_id(location_of(second))
@@ -109,18 +120,23 @@ test "notes CRUD lifecycle is owner-scoped, newest first, with flash states" {
         let listed_html = listed.text()?
         assert listed_html.contains("First note")
         assert listed_html.contains("Second note")
+        assert listed_html.contains("2 notes")
+        assert listed_html.contains("Alice")
+        assert listed_html.contains("Personal")
         assert !listed_html.contains("No notes yet")
         let second_at = listed_html.find("Second note") ?? 0u64
         let first_at = listed_html.find("First note") ?? 0u64
         assert second_at < first_at
 
-        // Edit form is prefilled with the stored note.
+        // Edit form is prefilled; visibility is fixed for personal notes.
         let edit = http.Call.execute(req_get("/notes/${id}/edit", alice))?
         assert edit.status == 200u16
         let edit_html = edit.text()?
         assert edit_html.contains("value=\"First note\"")
         assert edit_html.contains("Line one")
         assert edit_html.contains("action=\"/notes/${id}\"")
+        assert edit_html.contains("Visibility is fixed after creation (Personal).")
+        assert !edit_html.contains("name=\"team_id\"")
 
         // Update: 303 to detail with updated flash; old title/body are gone.
         let updated = http.Call.execute(req_post_form("/notes/${id}", alice, form_body("Updated title", "Updated body")))?
@@ -135,31 +151,28 @@ test "notes CRUD lifecycle is owner-scoped, newest first, with flash states" {
         assert !updated_html.contains("First note")
         assert !updated_html.contains("Line one")
 
-        // Bob cannot see, read, edit, update, or delete Alice's note.
+        // Bob cannot see, read, edit, confirm, update, or delete Alice's personal note.
         let bob_list = http.Call.execute(req_get("/notes", bob))?
         assert bob_list.status == 200u16
         let bob_list_html = bob_list.text()?
         assert bob_list_html.contains("No notes yet")
         assert !bob_list_html.contains("Updated title")
-
         let bob_show = http.Call.execute(req_get("/notes/${id}", bob))?
         assert bob_show.status == 404u16
         let bob_show_html = bob_show.text()?
         assert !bob_show_html.contains("Updated title")
         assert !bob_show_html.contains("Updated body")
-
         let bob_edit = http.Call.execute(req_get("/notes/${id}/edit", bob))?
         assert bob_edit.status == 404u16
         let bob_edit_html = bob_edit.text()?
         assert !bob_edit_html.contains("Updated title")
         assert !bob_edit_html.contains("Updated body")
-
+        let bob_confirm = http.Call.execute(req_get("/notes/${id}/delete", bob))?
+        assert bob_confirm.status == 404u16
         let bob_update = http.Call.execute(req_post_form("/notes/${id}", bob, form_body("Hijacked", "Hijacked body")))?
         assert bob_update.status == 404u16
-        let bob_delete = http.Call.execute(req_post_form("/notes/${id}/delete", bob, form_body("", "")))?
+        let bob_delete = http.Call.execute(req_post_form("/notes/${id}/delete", bob, confirm_body()))?
         assert bob_delete.status == 404u16
-
-        // Alice's note is untouched after Bob's attempts.
         let still = http.Call.execute(req_get("/notes/${id}", alice))?
         assert still.status == 200u16
         let still_html = still.text()?
@@ -182,8 +195,29 @@ test "notes CRUD lifecycle is owner-scoped, newest first, with flash states" {
         let alice_reads_bob = http.Call.execute(req_get("/notes/${bob_id}", alice))?
         assert alice_reads_bob.status == 404u16
 
-        // Delete: 303 back to the list with a deleted flash; detail is now 404.
-        let deleted = http.Call.execute(req_post_form("/notes/${bob_id}/delete", bob, form_body("", "")))?
+        // Delete requires the confirmation page + confirm=delete + CSRF.
+        let confirm_page = http.Call.execute(req_get("/notes/${bob_id}/delete", bob))?
+        assert confirm_page.status == 200u16
+        let confirm_html = confirm_page.text()?
+        assert confirm_html.contains("Delete note")
+        assert confirm_html.contains("Bob private")
+        assert confirm_html.contains("This cannot be undone.")
+        assert confirm_html.contains("action=\"/notes/${bob_id}/delete\"")
+        assert confirm_html.contains("name=\"confirm\"")
+        assert confirm_html.contains("value=\"delete\"")
+        assert confirm_html.contains("btn btn-danger")
+        assert confirm_html.contains("href=\"/notes/${bob_id}\"")
+        let unconfirmed = http.Call.execute(req_post_form("/notes/${bob_id}/delete", bob, "confirm=yes"))?
+        assert unconfirmed.status == 422u16
+        assert (unconfirmed.text()?).contains("Please confirm the deletion")
+        assert stored_title(bob_id)? == "Bob private"
+        let no_origin = http.Call.execute(req_post_no_origin("/notes/${bob_id}/delete", bob, confirm_body()))?
+        assert no_origin.status == 403u16
+        assert stored_title(bob_id)? == "Bob private"
+        let foreign = http.Call.execute(req_post_foreign_origin("/notes/${bob_id}/delete", bob, confirm_body()))?
+        assert foreign.status == 403u16
+        assert stored_title(bob_id)? == "Bob private"
+        let deleted = http.Call.execute(req_post_form("/notes/${bob_id}/delete", bob, confirm_body()))?
         assert deleted.status == 303u16
         assert location_of(deleted) == "/notes?notice=deleted"
         let bob_after_delete = http.Call.execute(req_get("/notes?notice=deleted", bob))?
@@ -194,18 +228,20 @@ test "notes CRUD lifecycle is owner-scoped, newest first, with flash states" {
         assert !bob_after_delete_html.contains("Bob private")
         let gone = http.Call.execute(req_get("/notes/${bob_id}", bob))?
         assert gone.status == 404u16
-        // Alice's note still exists after Bob's delete attempt and Bob's own delete.
+        let gone_confirm = http.Call.execute(req_get("/notes/${bob_id}/delete", bob))?
+        assert gone_confirm.status == 404u16
+        // Alice's note still exists after all of Bob's attempts.
         assert count_by_title("Updated title")? == 1i64
-        let _ = second_id
+        assert stored_team_id(second_id)? == ""
     }
 }
 
-test "migration 3001 creates the notes table and user_id index" {
+test "migrations create notes table, team scope, and indexes" {
     provide {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -214,60 +250,105 @@ test "migration 3001 creates the notes table and user_id index" {
         assert app.modules.notes.ROUTE_BASE == 300u32
         assert app.modules.notes.ROUTE_LIMIT == 100u32
         let cols = sql"PRAGMA table_info(notes)".query_as<NotesColumn>()?
-        assert cols.len() == 6u64
+        assert cols.len() == 7u64
         assert cols[0u64].name == "id" && cols[0u64].pk == 1i64
         assert cols[1u64].name == "user_id" && cols[1u64].pk == 0i64
         assert cols[2u64].name == "title"
         assert cols[3u64].name == "body"
         assert cols[4u64].name == "created_at_ms"
         assert cols[5u64].name == "updated_at_ms"
-        let index_count = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'notes' AND name = 'idx_notes_user_id'".scalar<i64>()?
-        assert index_count == 1i64
+        assert cols[6u64].name == "team_id"
+        let index_count = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'notes' AND name IN ('idx_notes_user_id', 'idx_notes_team_id_updated_at')".scalar<i64>()?
+        assert index_count == 2i64
         // Migrations are idempotent: a second run applies nothing.
         app.db.migrate()?
     }
 }
 
-test "notes seed is idempotent and creates two demo notes" {
+test "migration 9100 upgrades v0.1 notes rows to an empty team scope" {
     provide {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        let all = app.modules.notes.migrations()
+        assert all[0u64].version == 3001i64
+        assert all[1u64].version == 9100i64
+        let v1: Vec<sql.Migration> = [all[0u64].clone()]
+        let _ = sql.migrate(v1)?
+        let legacy_id = "legacy_id"
+        let legacy_user = "u_legacy"
+        let legacy_title = "Old note"
+        let legacy_body = "Old body"
+        let t1: i64 = 1i64
+        let t2: i64 = 2i64
+        let _ = sql"INSERT INTO notes (id, user_id, title, body, created_at_ms, updated_at_ms) VALUES (${legacy_id}, ${legacy_user}, ${legacy_title}, ${legacy_body}, ${t1}, ${t2})".exec()?
+        let v2: Vec<sql.Migration> = [all[0u64].clone(), all[1u64].clone()]
+        let applied = sql.migrate(v2)?
+        assert applied == 1u64
+        assert stored_title("legacy_id")? == "Old note"
+        assert stored_body("legacy_id")? == "Old body"
+        assert stored_author("legacy_id")? == "u_legacy"
+        assert stored_team_id("legacy_id")? == ""
+        let updated_at = sql"SELECT updated_at_ms FROM notes WHERE id = ${legacy_id}".scalar<i64>()?
+        assert updated_at == 2i64
+    }
+}
+
+test "notes seed is idempotent and seeds personal plus Demo Team notes" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
     } {
         app.db.migrate()?
-        assert count_notes()? == 0i64
-        let first = app.modules.notes.seed()
-        assert first == 2u64
-        let second = app.modules.notes.seed()
-        assert second == 0u64
+        // Without Demo Team: notes seed creates the demo user + two personal notes.
+        assert app.modules.notes.seed() == 2u64
+        assert app.modules.notes.seed() == 0u64
         assert count_notes()? == 2i64
         assert count_by_title("Welcome to Notes")? == 1i64
         assert count_by_title("Weekend errands")? == 1i64
-
-        // Both notes belong to demo@example.com and the demo account is usable.
+        assert count_by_team("")? == 2i64
+        // Teams seed now finds the demo user and creates Demo Team; notes then adds one shared note.
+        assert app.modules.teams.seed() == 1u64
+        assert app.modules.teams.seed() == 0u64
+        assert app.modules.notes.seed() == 1u64
+        assert app.modules.notes.seed() == 0u64
+        assert count_notes()? == 3i64
+        assert count_by_title("Team kickoff notes")? == 1i64
         let demo = app.identity.find_user_by_email("demo@example.com")
         let .Some(user) = demo else { assert false; return }
         let owned = sql"SELECT COUNT(*) FROM notes WHERE user_id = ${user.id}".scalar<i64>()?
-        assert owned == 2i64
+        assert owned == 3i64
+        let team_id = team_id_by_name("Demo Team")?
+        assert count_by_team(team_id)? == 1i64
+        assert count_by_team("")? == 2i64
+        let team_note_id = sql"SELECT id FROM notes WHERE team_id = ${team_id}".scalar<str>()?
+        assert stored_title(team_note_id)? == "Team kickoff notes"
+        assert stored_author(team_note_id)? == user.id
         assert web.auth.verify_password("password123", user.password_hash)?
-
-        // app.db.seed() runs module seeds in registry order and is also idempotent.
+        // Full registry seed (auth/teams/notes/posts) is stable and idempotent.
         let _ = app.db.seed()
         assert app.db.seed() == 0u64
-        assert count_notes()? == 2i64
+        assert count_notes()? == 3i64
     }
 }
+
 test "notes seed honors DEMO_EMAIL and DEMO_PASSWORD overrides" {
     let patch = std.sys.EnvPatch.new().set("DEMO_EMAIL", "Override@Example.com")?.set("DEMO_PASSWORD", "override-password-123")?
     provide {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -282,5 +363,49 @@ test "notes seed honors DEMO_EMAIL and DEMO_PASSWORD overrides" {
         assert web.auth.verify_password("override-password-123", user.password_hash)?
         assert count_notes()? == 2i64
         assert app.modules.notes.seed() == 0u64
+        // Teams seed uses the same DEMO_EMAIL override; notes then adds the shared Demo Team note.
+        assert app.modules.teams.seed() == 1u64
+        assert app.modules.notes.seed() == 1u64
+        assert app.modules.notes.seed() == 0u64
+        assert count_notes()? == 3i64
+        let override_team = team_id_by_name("Demo Team")?
+        assert count_by_team(override_team)? == 1i64
+    }
+}
+
+priv fn production_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Notes Test Starter",
+        env: "production",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "https://app.example",
+        root_dir: ".",
+        trust_forwarded: false,
+        mail_transport: "none",
+        mail_from: "",
+        mail_from_name: "",
+        resend_api_key: "",
+    }
+}
+
+test "production seed never creates a demo user without explicit DEMO_PASSWORD" {
+    let no_env = std.sys.EnvPatch.new().unset("DEMO_PASSWORD")
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(production_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+        std.sys.Env.Overlay(no_env),
+    } {
+        app.db.migrate()?
+        assert app.modules.notes.seed() == 0u64
+        assert app.identity.find_user_by_email("demo@example.com") is .None
+        let count: i64 = sql"SELECT COUNT(*) FROM notes".scalar<i64>()?
+        assert count == 0i64
     }
 }

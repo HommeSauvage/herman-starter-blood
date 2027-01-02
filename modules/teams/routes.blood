@@ -16,6 +16,10 @@ priv const R_TEAM_MEMBER_REMOVE: u32 = 208u32
 priv const R_INVITATION_SHOW: u32 = 209u32
 priv const R_INVITATION_ACCEPT: u32 = 210u32
 priv const R_INVITATION_DECLINE: u32 = 211u32
+priv const R_TEAM_MEMBER_REMOVE_CONFIRM: u32 = 212u32
+priv const R_TEAM_INVITE_REVOKE_CONFIRM: u32 = 213u32
+priv const R_TEAM_TRANSFER_CONFIRM: u32 = 214u32
+priv const R_TEAM_TRANSFER: u32 = 215u32
 
 /// Adds the Teams link for signed-in users only.
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
@@ -26,7 +30,7 @@ pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     items
 }
 
-/// Team, membership, and invitation routes (ids 200..299).
+/// Team, membership, invitation, transfer, and confirmation routes (ids 200..299).
 pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/teams", R_TEAMS_INDEX)?
     b.add(.Post, "/teams", R_TEAMS_CREATE)?
@@ -35,8 +39,12 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/teams/{id}/delete", R_TEAM_DELETE)?
     b.add(.Post, "/teams/{id}/invite", R_TEAM_INVITE)?
     b.add(.Post, "/teams/{id}/invitations/{inv_id}/revoke", R_TEAM_INVITE_REVOKE)?
+    b.add(.Get, "/teams/{id}/invitations/{inv_id}/revoke", R_TEAM_INVITE_REVOKE_CONFIRM)?
     b.add(.Post, "/teams/{id}/members/{user_id}/role", R_TEAM_MEMBER_ROLE)?
     b.add(.Post, "/teams/{id}/members/{user_id}/remove", R_TEAM_MEMBER_REMOVE)?
+    b.add(.Get, "/teams/{id}/members/{user_id}/remove", R_TEAM_MEMBER_REMOVE_CONFIRM)?
+    b.add(.Get, "/teams/{id}/transfer", R_TEAM_TRANSFER_CONFIRM)?
+    b.add(.Post, "/teams/{id}/transfer", R_TEAM_TRANSFER)?
     b.add(.Get, "/invitations/{token}", R_INVITATION_SHOW)?
     b.add(.Post, "/invitations/{token}/accept", R_INVITATION_ACCEPT)?
     b.add(.Post, "/invitations/{token}/decline", R_INVITATION_DECLINE)?
@@ -84,6 +92,10 @@ pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.S
         R_INVITATION_SHOW => handle_invitation_show(req),
         R_INVITATION_ACCEPT => handle_invitation_accept(req),
         R_INVITATION_DECLINE => handle_invitation_decline(req),
+        R_TEAM_MEMBER_REMOVE_CONFIRM => handle_member_remove_confirm(req),
+        R_TEAM_INVITE_REVOKE_CONFIRM => handle_invite_revoke_confirm(req),
+        R_TEAM_TRANSFER_CONFIRM => handle_team_transfer_confirm(req),
+        R_TEAM_TRANSFER => handle_team_transfer(req),
         _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
     }
 }

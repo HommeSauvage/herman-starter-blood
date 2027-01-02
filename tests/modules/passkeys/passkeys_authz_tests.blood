@@ -1,0 +1,174 @@
+/// Passkeys native tests: CSRF on every POST route, verified-session gating, owner-only
+/// rename/delete, delete confirmation, label validation, and HTML escaping of labels.
+namespace tests.modules.passkeys
+
+test "all passkeys POST routes enforce CSRF" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_alice", "Alice", "alice@example.com", "password123", true)?
+        insert_user_with_password("u_bob", "Bob", "bob@example.com", "password123", true)?
+        let alice = sign_in("u_alice", 11u8)?
+        let bob = sign_in("u_bob", 12u8)?
+        let cred_a: Vec<u8> = b"alice-cred-csrf"
+        let cred_b: Vec<u8> = b"bob-cred-csrf"
+        assert register_passkey(alice, "Alice key", "password123", entropy(80u8), cred_a)?
+        assert register_passkey(bob, "Bob key", "password123", entropy(81u8), cred_b)?
+        let cred_a_b64 = b64(cred_a)
+        let cred_b_b64 = b64(cred_b)
+        let rename_alice = join_pairs([pair("label", "Hijacked")])
+        let delete_alice = join_pairs([pair("confirm", "delete")])
+        let reg_opts_body = "{\"label\":\"X\",\"password\":\"password123\"}"
+        let reg_verify_body = "{\"label\":\"X\"}"
+
+        // Guest JSON endpoints: missing or foreign Origin is rejected before parsing.
+        let so_none = http.Call.execute(post_json_at("/passkeys/sign-in/options", "{}", "", ""))?
+        assert so_none.status == 403u16 && (so_none.text()?).contains("csrf_rejected")
+        let so_foreign = http.Call.execute(post_json_at("/passkeys/sign-in/options", "{}", "", "http://evil.test"))?
+        assert so_foreign.status == 403u16 && (so_foreign.text()?).contains("csrf_rejected")
+        let sv_none = http.Call.execute(post_json_at("/passkeys/sign-in/verify", "{}", "", ""))?
+        assert sv_none.status == 403u16 && (sv_none.text()?).contains("csrf_rejected")
+        let sv_foreign = http.Call.execute(post_json_at("/passkeys/sign-in/verify", "{}", "", "http://evil.test"))?
+        assert sv_foreign.status == 403u16 && (sv_foreign.text()?).contains("csrf_rejected")
+
+        // Authenticated JSON management endpoints reject missing/foreign Origins (guard CSRF).
+        let ro_none = http.Call.execute(post_json_at("/passkeys/register/options", reg_opts_body.clone(), alice, ""))?
+        assert ro_none.status == 403u16
+        let ro_foreign = http.Call.execute(post_json_at("/passkeys/register/options", reg_opts_body.clone(), alice, "http://evil.test"))?
+        assert ro_foreign.status == 403u16
+        let rv_none = http.Call.execute(post_json_at("/passkeys/register/verify", reg_verify_body.clone(), alice, ""))?
+        assert rv_none.status == 403u16
+        let rv_foreign = http.Call.execute(post_json_at("/passkeys/register/verify", reg_verify_body.clone(), alice, "http://evil.test"))?
+        assert rv_foreign.status == 403u16
+
+        // Form POSTs reject missing/foreign Origins and leave rows untouched.
+        let rn_none = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/rename", rename_alice.clone(), alice, ""))?
+        assert rn_none.status == 403u16
+        let rn_foreign = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/rename", rename_alice.clone(), alice, "http://evil.test"))?
+        assert rn_foreign.status == 403u16
+        assert stored_label(cred_a_b64.clone())? == "Alice key"
+        let dl_none = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/delete", delete_alice.clone(), alice, ""))?
+        assert dl_none.status == 403u16
+        let dl_foreign = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/delete", delete_alice.clone(), alice, "http://evil.test"))?
+        assert dl_foreign.status == 403u16
+        assert count_all_passkeys()? == 2i64
+
+        // Anonymous mutations: JSON endpoints 401, form endpoints redirect to /login.
+        let ro_anon = http.Call.execute(post_json_at("/passkeys/register/options", reg_opts_body.clone(), "", ORIGIN))?
+        assert ro_anon.status == 401u16 && (ro_anon.text()?).contains("unauthenticated")
+        let rv_anon = http.Call.execute(post_json_at("/passkeys/register/verify", reg_verify_body.clone(), "", ORIGIN))?
+        assert rv_anon.status == 401u16
+        let rn_anon = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/rename", rename_alice.clone(), "", ORIGIN))?
+        assert rn_anon.status == 303u16 && location_of(rn_anon) == "/login"
+        let dl_anon = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/delete", delete_alice.clone(), "", ORIGIN))?
+        assert dl_anon.status == 303u16 && location_of(dl_anon) == "/login"
+        assert count_all_passkeys()? == 2i64
+        let _ = (cred_b, cred_b_b64.clone())
+    }
+}
+
+test "rename and delete are owner-only, confirmed, validated, and HTML-escaped" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_alice", "Alice", "alice@example.com", "password123", true)?
+        insert_user_with_password("u_bob", "Bob", "bob@example.com", "password123", true)?
+        insert_user("u_carol", "Carol", "carol@example.com", false)?
+        let alice = sign_in("u_alice", 13u8)?
+        let bob = sign_in("u_bob", 14u8)?
+        let carol = sign_in("u_carol", 15u8)?
+        let cred_a: Vec<u8> = b"alice-cred-own"
+        let cred_b: Vec<u8> = b"bob-cred-own"
+        assert register_passkey(alice, "Alice key", "password123", entropy(82u8), cred_a)?
+        assert register_passkey(bob, "Bob key", "password123", entropy(83u8), cred_b)?
+        let cred_a_b64 = b64(cred_a)
+        let cred_b_b64 = b64(cred_b)
+
+        // Foreign owners get 404 and cannot rename or delete another user's passkey.
+        let bob_rename = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/rename", join_pairs([pair("label", "Hijacked")]), bob, ORIGIN))?
+        assert bob_rename.status == 404u16
+        let bob_delete = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/delete", join_pairs([pair("confirm", "delete")]), bob, ORIGIN))?
+        assert bob_delete.status == 404u16
+        assert stored_label(cred_a_b64.clone())? == "Alice key"
+        assert count_all_passkeys()? == 2i64
+        let alice_missing = http.Call.execute(post_form_at("/passkeys/does-not-exist/rename", join_pairs([pair("label", "X")]), alice, ORIGIN))?
+        assert alice_missing.status == 404u16
+        let alice_missing_del = http.Call.execute(post_form_at("/passkeys/does-not-exist/delete", join_pairs([pair("confirm", "delete")]), alice, ORIGIN))?
+        assert alice_missing_del.status == 404u16
+
+        // Bob can rename his own passkey; the flash confirms it on the management page.
+        let bob_ok = http.Call.execute(post_form_at("/passkeys/${cred_b_b64}/rename", join_pairs([pair("label", "Bob key 2")]), bob, ORIGIN))?
+        assert bob_ok.status == 303u16 && location_of(bob_ok) == "/passkeys?renamed=1"
+        assert stored_label(cred_b_b64.clone())? == "Bob key 2"
+        let bob_page = http.Call.execute(req_get("/passkeys?renamed=1", bob))?
+        assert (bob_page.text()?).contains("Passkey renamed.")
+        assert (bob_page.text()?).contains("Bob key 2")
+
+        // Delete requires confirm=delete; missing or wrong confirmation re-renders with 422.
+        let no_confirm = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/delete", "", alice, ORIGIN))?
+        assert no_confirm.status == 422u16
+        assert (no_confirm.text()?).contains("Confirm that you want to delete this passkey.")
+        let wrong_confirm = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/delete", join_pairs([pair("confirm", "yes")]), alice, ORIGIN))?
+        assert wrong_confirm.status == 422u16
+        assert count_all_passkeys()? == 2i64
+
+        // Label validation: blank, too long, and control characters are rejected inline.
+        let blank = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/rename", join_pairs([pair("label", "   ")]), alice, ORIGIN))?
+        assert blank.status == 422u16 && (blank.text()?).contains("Enter a name for this passkey.")
+        let too_long = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/rename", join_pairs([pair("label", std.text.repeat("a", 65u64))]), alice, ORIGIN))?
+        assert too_long.status == 422u16 && (too_long.text()?).contains("Passkey name must be 64 characters or fewer.")
+        let control = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/rename", join_pairs([pair("label", "Line\nBreak")]), alice, ORIGIN))?
+        assert control.status == 422u16 && (control.text()?).contains("Passkey name contains characters that are not allowed.")
+        assert stored_label(cred_a_b64.clone())? == "Alice key"
+
+        // Boundary: a 64-character label is accepted; HTML in a label is escaped on render.
+        let label64 = std.text.repeat("b", 64u64)
+        let ok64 = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/rename", join_pairs([pair("label", label64.clone())]), alice, ORIGIN))?
+        assert ok64.status == 303u16
+        assert stored_label(cred_a_b64.clone())? == label64
+        let xss_label = "<script>alert(1)</script>"
+        let xss = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/rename", join_pairs([pair("label", xss_label.clone())]), alice, ORIGIN))?
+        assert xss.status == 303u16
+        assert stored_label(cred_a_b64.clone())? == xss_label
+        let manage = http.Call.execute(req_get("/passkeys", alice))?
+        assert manage.status == 200u16
+        let manage_html = manage.text()?
+        assert !manage_html.contains("<script>alert(1)</script>")
+        assert manage_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+
+        // Owner delete with confirm=delete removes the row and flashes on the list.
+        let deleted = http.Call.execute(post_form_at("/passkeys/${cred_a_b64}/delete", join_pairs([pair("confirm", "delete")]), alice, ORIGIN))?
+        assert deleted.status == 303u16 && location_of(deleted) == "/passkeys?deleted=1"
+        assert count_passkeys("u_alice")? == 0i64
+        let after = http.Call.execute(req_get("/passkeys?deleted=1", alice))?
+        assert (after.text()?).contains("Passkey deleted.")
+        assert (after.text()?).contains("No passkeys yet")
+
+        // Verified guard: unverified users are sent to /verify-email or get 403 JSON errors.
+        let carol_page = http.Call.execute(req_get("/passkeys", carol))?
+        assert carol_page.status == 303u16 && location_of(carol_page) == "/verify-email"
+        let carol_opts = http.Call.execute(post_json_at("/passkeys/register/options", "{\"label\":\"X\",\"password\":\"password123\"}", carol, ORIGIN))?
+        assert carol_opts.status == 403u16 && (carol_opts.text()?).contains("email_not_verified")
+        let carol_verify = http.Call.execute(post_json_at("/passkeys/register/verify", "{\"label\":\"X\"}", carol, ORIGIN))?
+        assert carol_verify.status == 403u16 && (carol_verify.text()?).contains("email_not_verified")
+        let carol_rename = http.Call.execute(post_form_at("/passkeys/${cred_b_b64}/rename", join_pairs([pair("label", "Nope")]), carol, ORIGIN))?
+        assert carol_rename.status == 303u16 && location_of(carol_rename) == "/verify-email"
+        let carol_delete = http.Call.execute(post_form_at("/passkeys/${cred_b_b64}/delete", join_pairs([pair("confirm", "delete")]), carol, ORIGIN))?
+        assert carol_delete.status == 303u16 && location_of(carol_delete) == "/verify-email"
+        assert stored_label(cred_b_b64.clone())? == "Bob key 2"
+    }
+}

@@ -1,0 +1,190 @@
+/// Safe absolute link construction for transactional email.
+namespace app.modules.mail
+
+/// Builds an absolute link for `path`: APP_URL when configured, otherwise the environment's
+/// scheme plus a validated Host header (falling back to the configured host and port).
+pub fn absolute_link(req: http.Request, path: str) -> str needs { app.config.AppConfig } {
+    absolute_link_for(req.header("Host") ?? "", path)
+}
+
+/// Pure variant for tests and callers that already hold the Host header value.
+pub fn absolute_link_for(host_header: str, path: str) -> str needs { app.config.AppConfig } {
+    let base = origin_base(host_header)
+    // Empty path means "the origin", so callers can append their own rooted paths
+    // (for example base + "/notes") without creating a double slash.
+    if path.trim().is_empty() { return base }
+    let clean_path = safe_path(path)
+    "${base}${clean_path}"
+}
+
+/// Scheme for generated links: https in production, http everywhere else.
+pub fn env_scheme() -> str needs { app.config.AppConfig } {
+    if app.config.AppConfig.env() == "production" { "https".clone() } else { "http".clone() }
+}
+
+/// APP_URL trimmed of trailing slashes; "" when unset or not a safe http(s) base.
+pub fn configured_origin() -> str needs { app.config.AppConfig } {
+    let raw = app.config.AppConfig.app_url().trim().clone()
+    if raw.is_empty() { return "".clone() }
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let base = raw[0u64..end].clone()
+    if !valid_origin(base.clone()) { return "".clone() }
+    base
+}
+
+/// Validates a Host header value: hostname, IPv4, bracketed IPv6, or host:port.
+/// Returns the trimmed authority, or "" when unsafe (control bytes, whitespace, '/',
+/// backslash, '@', '?', '#', userinfo, multiple colons, or an invalid port).
+pub fn safe_authority(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 255u64 { return "".clone() }
+    let has_alnum = false
+    let open_bracket = false
+    let close_bracket = false
+    let colon_count = 0u64
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            has_alnum = true
+            continue
+        }
+        if b == '.' || b == '-' { continue }
+        if b == '[' {
+            if i != 0u64 || open_bracket || close_bracket { return "".clone() }
+            open_bracket = true
+            continue
+        }
+        if b == ']' {
+            if !open_bracket || close_bracket || i == 0u64 { return "".clone() }
+            close_bracket = true
+            continue
+        }
+        if b == ':' {
+            if open_bracket && !close_bracket { continue }
+            colon_count += 1u64
+            continue
+        }
+        return "".clone()
+    }
+    if open_bracket != close_bracket { return "".clone() }
+    if !has_alnum || colon_count > 1u64 { return "".clone() }
+    if open_bracket {
+        let close = trimmed.find("]") ?? 0u64
+        if close < 2u64 { return "".clone() }
+        let tail = trimmed[(close + 1u64)..trimmed.len()].clone()
+        if !tail.is_empty() {
+            if !tail.starts_with(":") { return "".clone() }
+            let port_text = tail[1u64..tail.len()].clone()
+            if !valid_port(port_text) { return "".clone() }
+        }
+        return trimmed.clone()
+    }
+    let colon = trimmed.find(":") ?? trimmed.len()
+    if colon == trimmed.len() {
+        if !valid_hostname(trimmed.clone()) { return "".clone() }
+        return trimmed.clone()
+    }
+    let host = trimmed[0u64..colon].clone()
+    let port_text = trimmed[(colon + 1u64)..trimmed.len()].clone()
+    if !valid_hostname(host) || !valid_port(port_text) { return "".clone() }
+    trimmed.clone()
+}
+
+/// Normalizes a link path: strips control bytes, ensures a leading '/', and collapses
+/// leading slashes so the result is always root-relative on the configured host.
+pub fn safe_path(path: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 { continue }
+        out.push_byte(b)
+    }
+    let cleaned = std.text.from_utf8_lossy(out.view_of()).trim().clone()
+    if cleaned.is_empty() { return "/".clone() }
+    if cleaned.starts_with("/") {
+        let lead: u64 = 0u64
+        while lead < cleaned.len() && cleaned.byte(lead) == '/' {
+            lead += 1u64
+        }
+        if lead == cleaned.len() { return "/".clone() }
+        return "/${cleaned[lead..cleaned.len()].clone()}"
+    }
+    "/${cleaned}"
+}
+
+priv fn origin_base(host_header: str) -> str needs { app.config.AppConfig } {
+    let configured = configured_origin()
+    if !configured.is_empty() { return configured }
+    let scheme = env_scheme()
+    let authority = safe_authority(host_header)
+    let host = if authority.is_empty() { fallback_authority(scheme.clone()) } else { authority }
+    "${scheme}://${host}"
+}
+
+priv fn fallback_authority(scheme: str) -> str needs { app.config.AppConfig } {
+    let raw_host = app.config.AppConfig.host().trim().clone()
+    let candidate = if raw_host == "0.0.0.0" || raw_host == "::" || raw_host.is_empty() {
+        "localhost".clone()
+    } else {
+        safe_authority(raw_host)
+    }
+    let host = if candidate.is_empty() { "localhost".clone() } else { candidate }
+    let port = app.config.AppConfig.port()
+    let default_port = (scheme == "https" && port == 443u16) || (scheme == "http" && port == 80u16)
+    if port == 0u16 || default_port {
+        host
+    } else {
+        "${host}:${port}"
+    }
+}
+
+priv fn valid_origin(raw: str) -> bool {
+    let rest = if raw.starts_with("https://") {
+        raw[8u64..raw.len()].clone()
+    } else if raw.starts_with("http://") {
+        raw[7u64..raw.len()].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 92u8 || b == 64u8 {
+            return false
+        }
+    }
+    if rest.contains("?") || rest.contains("#") { return false }
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0u64..slash].clone()
+    !safe_authority(authority).is_empty()
+}
+
+priv fn valid_hostname(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 253u64 { return false }
+    let has_alnum = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            has_alnum = true
+            continue
+        }
+        if b == '.' || b == '-' { continue }
+        return false
+    }
+    has_alnum
+}
+
+priv fn valid_port(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 5u64 { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    let n = std.num.parse_u64(raw) ?? 0u64
+    n >= 1u64 && n <= 65535u64
+}

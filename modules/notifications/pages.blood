@@ -1,0 +1,154 @@
+/// Presentation for notifications: inbox and preferences. Escapes all user text through web.View.
+namespace app.modules.notifications
+
+priv fn format_time(ms: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+priv fn notice_message(code: str) -> str {
+    if code == "read" { "Notification marked as read.".clone() } else if code == "read_all" { "All notifications marked as read.".clone() } else if code == "saved" { "Preferences saved.".clone() } else { "".clone() }
+}
+
+/// GET /notifications: newest-first inbox with unread state, open/read actions, and pagination.
+priv fn page_inbox(move user: app.identity.User, rows: Vec<NotificationRow>, page: u64, total_pages: u64, unread: i64, notice: str) -> http.Response {
+    app.ui.page("Notifications", .Some(user), "/notifications", { v =>
+        app.ui.page_header(mut v, "Notifications", "Account, team, and product updates. Choose what reaches your email under Preferences.") { v =>
+            v.el("a") { v => v.attr("href", "/settings/notifications"); v.attr("class", "btn btn-secondary"); v.text("Preferences") }
+            if unread > 0i64 {
+                v.el("form") { v =>
+                    v.attr("method", "post")
+                    v.attr("action", "/notifications/read-all")
+                    v.attr("class", "inline-form")
+                    v.el("button") { v => v.attr("type", "submit"); v.attr("class", "btn btn-secondary"); v.text("Mark all read") }
+                }
+            }
+        }
+        app.ui.alert(mut v, "success", notice)
+        if rows.is_empty() {
+            app.ui.empty_state(mut v, "No notifications yet", "Team invitations, security alerts, and product updates will appear here.", "Open preferences", "/settings/notifications")
+        } else {
+            v.el("div") { v =>
+                v.attr("class", "stack")
+                for i in 0..rows.len() {
+                    let row = rows[i]
+                    let unread_row = row.read_at_ms == 0i64
+                    let id = row.id.clone()
+                    let title = row.title.clone()
+                    let body = row.body.clone()
+                    let category = row.category.clone()
+                    let created = format_time(row.created_at_ms)
+                    v.el("article") { v =>
+                        v.attr("class", if unread_row { "card notification-card is-unread".clone() } else { "card notification-card".clone() })
+                        v.el("div") { v =>
+                            v.attr("class", "row row-between")
+                            v.el("div") { v =>
+                                v.attr("class", "row")
+                                if unread_row {
+                                    app.ui.badge(mut v, "Unread", "seal")
+                                }
+                                app.ui.badge(mut v, category_label(category.clone()), category_tone(category.clone()))
+                                v.el("time") { v =>
+                                    v.attr("class", "meta")
+                                    v.attr("datetime", created.clone())
+                                    v.text(created)
+                                }
+                            }
+                            if unread_row {
+                                v.el("form") { v =>
+                                    v.attr("method", "post")
+                                    v.attr("action", "/notifications/${id}/read")
+                                    v.attr("class", "inline-form")
+                                    app.ui.hidden(mut v, "page", "${page}")
+                                    v.el("button") { v => v.attr("type", "submit"); v.attr("class", "btn btn-ghost btn-sm"); v.text("Mark read") }
+                                }
+                            }
+                        }
+                        v.el("h2") { v =>
+                            v.attr("class", "card-title")
+                            v.el("a") { v =>
+                                v.attr("href", "/notifications/${id}/open")
+                                v.text(title)
+                            }
+                        }
+                        v.el("p") { v =>
+                            v.attr("class", "break-word")
+                            v.text(body)
+                        }
+                        v.el("div") { v =>
+                            v.attr("class", "row")
+                            v.el("a") { v =>
+                                v.attr("href", "/notifications/${id}/open")
+                                v.attr("class", "btn btn-secondary btn-sm")
+                                v.text("Open")
+                            }
+                        }
+                    }
+                }
+            }
+            app.ui.pagination(mut v, page, total_pages, "/notifications")
+        }
+    })
+}
+
+priv fn checkbox_row(mut v: web.View<()>, label: str, name: str, checked: bool, hint: str) {
+    v.el("div") { v =>
+        v.attr("class", "field")
+        v.el("label") { v =>
+            v.attr("class", "check")
+            v.el("input") { v =>
+                v.attr("type", "checkbox")
+                v.attr("name", name.clone())
+                v.attr("value", "1")
+                if checked { v.attr("checked", "checked") }
+            }
+            v.el("span") { v => v.text(label.clone()) }
+        }
+        if !hint.is_empty() {
+            v.el("p") { v => v.attr("class", "field-hint"); v.text(hint.clone()) }
+        }
+    }
+}
+
+/// GET /settings/notifications: per-category channel matrix. Security is always on; invites and
+/// security alerts are mandatory email.
+priv fn page_prefs(move user: app.identity.User, team: Prefs, product: Prefs, saved: bool) -> http.Response {
+    app.ui.page("Notification settings", .Some(user), "/notifications", { v =>
+        app.ui.page_header(mut v, "Notification settings", "Choose which updates reach your inbox and email. Security alerts and team invitations are always delivered.") { v =>
+            v.el("a") { v => v.attr("href", "/notifications"); v.attr("class", "btn btn-secondary"); v.text("Back to notifications") }
+        }
+        app.ui.alert(mut v, "success", if saved { "Preferences saved.".clone() } else { "".clone() })
+        v.el("form") { v =>
+            v.attr("method", "post")
+            v.attr("action", "/settings/notifications")
+            v.attr("class", "stack")
+            v.el("section") { v =>
+                v.attr("class", "card")
+                v.el("h2") { v => v.attr("class", "card-title"); v.text("Security") }
+                v.el("p") { v => v.attr("class", "muted"); v.text("Password, email, two-factor, and passkey changes. Always sent to your inbox and email; cannot be turned off.") }
+                v.el("div") { v =>
+                    v.attr("class", "row")
+                    app.ui.badge(mut v, "Inbox: always on", "neutral")
+                    app.ui.badge(mut v, "Email: always on", "neutral")
+                }
+            }
+            v.el("section") { v =>
+                v.attr("class", "card")
+                v.el("h2") { v => v.attr("class", "card-title"); v.text("Teams") }
+                v.el("p") { v => v.attr("class", "muted"); v.text("Invitations, role changes, and team updates. Invitations are always emailed; other team updates follow these choices.") }
+                checkbox_row(mut v, "Inbox", "team_in_app", team.in_app_enabled, "")
+                checkbox_row(mut v, "Email", "team_email", team.email_enabled, "Invitations are emailed even if this is off.")
+            }
+            v.el("section") { v =>
+                v.attr("class", "card")
+                v.el("h2") { v => v.attr("class", "card-title"); v.text("Product") }
+                v.el("p") { v => v.attr("class", "muted"); v.text("Welcome notes and occasional product tips. Off for email by default.") }
+                checkbox_row(mut v, "Inbox", "product_in_app", product.in_app_enabled, "")
+                checkbox_row(mut v, "Email", "product_email", product.email_enabled, "")
+            }
+            v.el("div") { v =>
+                v.attr("class", "form-actions")
+                app.ui.submit(mut v, "Save preferences")
+            }
+        }
+    })
+}

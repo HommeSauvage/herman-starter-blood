@@ -1,0 +1,178 @@
+/// Ownership transfer tests: owner-only access, confirmation, role swap, and single-owner invariant.
+namespace tests.modules.teams
+
+priv fn role_of(team_id: str, user_id: str) -> str needs { sql.Db } {
+    sql"SELECT role FROM team_members WHERE team_id = ${team_id} AND user_id = ${user_id}".scalar<str>() catch { _ => "" }
+}
+
+priv fn owner_id_of(team_id: str) -> str needs { sql.Db } {
+    sql"SELECT owner_id FROM teams WHERE id = ${team_id}".scalar<str>() catch { _ => "" }
+}
+
+priv fn owner_count_of(team_id: str) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id} AND role = 'owner'".scalar<i64>() catch { _ => 0i64 }
+}
+
+test "ownership transfer needs the owner, a confirmation, and an existing non-owner member" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Admin", "bob@example.com")
+        make_user("u_carol", "Carol Member", "carol@example.com")
+        make_user("u_dave", "Dave Outsider", "dave@example.com")
+        let alice = sign_in("u_alice")?
+        let bob = sign_in("u_bob")?
+        let carol = sign_in("u_carol")?
+        let dave = sign_in("u_dave")?
+        let team_path = create_team(alice, "Acme")?
+        let team_id = team_id_of(team_path)
+        add_member(team_path, alice, bob, "bob@example.com", "admin")?
+        add_member(team_path, alice, carol, "carol@example.com", "member")?
+        let alice_html = (get_as("http://app.test${team_path}", alice)?).text()?
+        assert alice_html.contains("Transfer ownership")
+        assert alice_html.contains("/teams/${team_id}/transfer?to=u_bob")
+        assert alice_html.contains("Transfer to Bob Admin")
+        assert alice_html.contains("/teams/${team_id}/transfer?to=u_carol")
+        assert alice_html.contains("Transfer to Carol Member")
+        let bob_html = (get_as("http://app.test${team_path}", bob)?).text()?
+        assert !bob_html.contains("Transfer ownership")
+        assert !bob_html.contains("/transfer?to=")
+        let carol_html = (get_as("http://app.test${team_path}", carol)?).text()?
+        assert !carol_html.contains("Transfer ownership")
+        let bob_get = get_as("http://app.test${team_path}/transfer?to=u_carol", bob)?
+        assert bob_get.status == 403u16
+        let bob_post = post_as("http://app.test${team_path}/transfer", bob, "http://app.test", "to=u_carol&confirm=transfer")?
+        assert bob_post.status == 403u16
+        let carol_get = get_as("http://app.test${team_path}/transfer?to=u_bob", carol)?
+        assert carol_get.status == 403u16
+        let dave_get = get_as("http://app.test${team_path}/transfer?to=u_bob", dave)?
+        assert dave_get.status == 404u16
+        let self_get = get_as("http://app.test${team_path}/transfer?to=u_alice", alice)?
+        assert self_get.status == 400u16
+        assert self_get.text()?.contains("You already own this team.")
+        let ghost_get = get_as("http://app.test${team_path}/transfer?to=u_ghost", alice)?
+        assert ghost_get.status == 404u16
+        let self_post = post_as("http://app.test${team_path}/transfer", alice, "http://app.test", "to=u_alice&confirm=transfer")?
+        assert self_post.status == 400u16
+        let ghost_post = post_as("http://app.test${team_path}/transfer", alice, "http://app.test", "to=u_ghost&confirm=transfer")?
+        assert ghost_post.status == 404u16
+        assert owner_id_of(team_id) == "u_alice"
+        assert owner_count_of(team_id) == 1i64
+        assert role_of(team_id, "u_alice") == "owner"
+        assert role_of(team_id, "u_bob") == "admin"
+        let confirm_get = get_as("http://app.test${team_path}/transfer?to=u_bob", alice)?
+        assert confirm_get.status == 200u16
+        let confirm_html = confirm_get.text()?
+        assert confirm_html.contains("Transfer ownership to Bob Admin?")
+        assert confirm_html.contains("become an admin")
+        assert confirm_html.contains("bob@example.com")
+        assert confirm_html.contains("name=\"to\"")
+        assert confirm_html.contains("value=\"u_bob\"")
+        assert confirm_html.contains("name=\"confirm\"")
+        assert confirm_html.contains("value=\"transfer\"")
+        assert confirm_html.contains("action=\"/teams/${team_id}/transfer\"")
+        assert confirm_html.contains("Cancel")
+        let no_confirm = post_as("http://app.test${team_path}/transfer", alice, "http://app.test", "to=u_bob")?
+        assert no_confirm.status == 400u16
+        assert no_confirm.text()?.contains("Confirm the transfer")
+        let wrong_confirm = post_as("http://app.test${team_path}/transfer", alice, "http://app.test", "to=u_bob&confirm=yes")?
+        assert wrong_confirm.status == 400u16
+        let csrf = post_as("http://app.test${team_path}/transfer", alice, "", "to=u_bob&confirm=transfer")?
+        assert csrf.status == 403u16
+        assert owner_id_of(team_id) == "u_alice"
+        assert owner_count_of(team_id) == 1i64
+        assert role_of(team_id, "u_alice") == "owner"
+        assert role_of(team_id, "u_bob") == "admin"
+        assert role_of(team_id, "u_carol") == "member"
+        let transfer = post_as("http://app.test${team_path}/transfer", alice, "http://app.test", "to=u_bob&confirm=transfer")?
+        assert transfer.status == 303u16
+        assert (transfer.header("Location") ?? "") == "/teams/${team_id}?notice=transferred"
+        assert owner_id_of(team_id) == "u_bob"
+        assert owner_count_of(team_id) == 1i64
+        assert role_of(team_id, "u_bob") == "owner"
+        assert role_of(team_id, "u_alice") == "admin"
+        assert role_of(team_id, "u_carol") == "member"
+        let bob_owner: str = sql"SELECT user_id FROM team_members WHERE team_id = ${team_id} AND role = 'owner'".scalar<str>()?
+        assert bob_owner == "u_bob"
+        let bob_after = get_as("http://app.test${team_path}?notice=transferred", bob)?
+        let bob_after_html = bob_after.text()?
+        assert bob_after_html.contains("Ownership transferred.")
+        assert bob_after_html.contains("Delete team")
+        assert bob_after_html.contains("Transfer ownership")
+        assert bob_after_html.contains("Danger zone")
+        assert bob_after_html.contains("badge-seal")
+        let alice_after_html = (get_as("http://app.test${team_path}", alice)?).text()?
+        assert alice_after_html.contains("badge-info")
+        assert !alice_after_html.contains("Delete team")
+        assert !alice_after_html.contains("Transfer ownership")
+        assert !alice_after_html.contains("Danger zone")
+        assert alice_after_html.contains("Invite someone")
+        let alice_delete = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("Acme"))?
+        assert alice_delete.status == 403u16
+        let alice_transfer = post_as("http://app.test${team_path}/transfer", alice, "http://app.test", "to=u_carol&confirm=transfer")?
+        assert alice_transfer.status == 403u16
+        let alice_role = post_as("http://app.test${team_path}/members/u_carol/role", alice, "http://app.test", "role=admin")?
+        assert alice_role.status == 403u16
+        let alice_get_transfer = get_as("http://app.test${team_path}/transfer?to=u_carol", alice)?
+        assert alice_get_transfer.status == 403u16
+        assert owner_id_of(team_id) == "u_bob"
+        assert role_of(team_id, "u_carol") == "member"
+        let promote = post_as("http://app.test${team_path}/members/u_carol/role", bob, "http://app.test", "role=admin")?
+        assert promote.status == 303u16
+        assert role_of(team_id, "u_carol") == "admin"
+        let back = post_as("http://app.test${team_path}/transfer", bob, "http://app.test", "to=u_alice&confirm=transfer")?
+        assert back.status == 303u16
+        assert (back.header("Location") ?? "") == "/teams/${team_id}?notice=transferred"
+        assert owner_id_of(team_id) == "u_alice"
+        assert owner_count_of(team_id) == 1i64
+        assert role_of(team_id, "u_alice") == "owner"
+        assert role_of(team_id, "u_bob") == "admin"
+        assert role_of(team_id, "u_carol") == "admin"
+        let alice_restored_html = (get_as("http://app.test${team_path}", alice)?).text()?
+        assert alice_restored_html.contains("Delete team")
+        assert alice_restored_html.contains("Transfer ownership")
+    }
+}
+
+test "ownership can move to a plain member and the new owner can delete the team" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Member", "bob@example.com")
+        let alice = sign_in("u_alice")?
+        let bob = sign_in("u_bob")?
+        let team_path = create_team(alice, "Acme")?
+        let team_id = team_id_of(team_path)
+        add_member(team_path, alice, bob, "bob@example.com", "member")?
+        assert role_of(team_id, "u_bob") == "member"
+        let transfer = post_as("http://app.test${team_path}/transfer", alice, "http://app.test", "to=u_bob&confirm=transfer")?
+        assert transfer.status == 303u16
+        assert owner_id_of(team_id) == "u_bob"
+        assert owner_count_of(team_id) == 1i64
+        assert role_of(team_id, "u_bob") == "owner"
+        assert role_of(team_id, "u_alice") == "admin"
+        let del = post_as("http://app.test${team_path}/delete", bob, "http://app.test", confirm_name_body("Acme"))?
+        assert del.status == 303u16
+        assert (del.header("Location") ?? "") == "/teams?deleted=1"
+        let teams: i64 = sql"SELECT COUNT(*) FROM teams".scalar<i64>()?
+        assert teams == 0i64
+        let members: i64 = sql"SELECT COUNT(*) FROM team_members".scalar<i64>()?
+        assert members == 0i64
+    }
+}

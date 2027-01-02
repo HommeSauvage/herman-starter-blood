@@ -14,7 +14,7 @@ test "migration 4001 creates the posts schema, defaults, unique slug, and indexe
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -63,7 +63,7 @@ test "posts seed creates two published posts and one draft idempotently" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -106,8 +106,8 @@ test "posts seed creates two published posts and one draft idempotently" {
         let detail = http.Call.execute(req_get_anon("/posts/formatting-with-markdown"))?
         assert detail.status == 200u16
         let detail_html = detail.text()?
-        assert detail_html.contains("<h1>Formatting with Markdown</h1>")
-        assert detail_html.contains("<h2>Inline formatting</h2>")
+        assert detail_html.contains("<h2>Formatting with Markdown</h2>")
+        assert detail_html.contains("<h3>Inline formatting</h3>")
         assert detail_html.contains("<strong>bold</strong>")
         assert detail_html.contains("<em>italic</em>")
         assert detail_html.contains("<pre><code class=\"language-text\">&lt;p&gt;This HTML is shown as text, not rendered.&lt;/p&gt;</code></pre>")
@@ -127,7 +127,7 @@ test "posts seed honors DEMO_EMAIL and DEMO_PASSWORD overrides" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -151,7 +151,7 @@ test "registry-order seeding creates posts after auth and stays idempotent" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -167,5 +167,42 @@ test "registry-order seeding creates posts after auth and stays idempotent" {
         let users = sql"SELECT COUNT(*) FROM users".scalar<i64>()?
         assert users == 1i64
         assert app.identity.find_user_by_email("demo@example.com") is .Some(_)
+    }
+}
+
+priv fn production_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Posts Test Starter",
+        env: "production",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "https://app.example",
+        root_dir: ".",
+        trust_forwarded: false,
+        mail_transport: "none",
+        mail_from: "",
+        mail_from_name: "",
+        resend_api_key: "",
+    }
+}
+
+test "production seed never creates a demo user without explicit DEMO_PASSWORD" {
+    let no_env = std.sys.EnvPatch.new().unset("DEMO_PASSWORD")
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(production_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+        std.sys.Env.Overlay(no_env),
+    } {
+        app.db.migrate()?
+        assert app.modules.posts.seed() == 0u64
+        assert app.identity.find_user_by_email("demo@example.com") is .None
+        let count: i64 = sql"SELECT COUNT(*) FROM posts".scalar<i64>()?
+        assert count == 0i64
     }
 }

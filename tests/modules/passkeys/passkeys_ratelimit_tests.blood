@@ -1,0 +1,180 @@
+/// Passkeys native tests: rate limits and bounds — registration password gate, sign-in
+/// failure buckets (account + unknown credential), options issuance quota, trusted-proxy IP
+/// buckets, hashed bucket keys, and the outstanding-challenge ceiling.
+namespace tests.modules.passkeys
+
+test "registration password gate throttles per user and counts failed attestations" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_erin", "Erin", "erin@example.com", "password123", true)?
+        insert_user_with_password("u_frank", "Frank", "frank@example.com", "password123", true)?
+        let erin = sign_in("u_erin", 21u8)?
+        let frank = sign_in("u_frank", 22u8)?
+        let wrong_body = "{\"label\":\"Key\",\"password\":\"wrong-password\"}"
+        let right_body = "{\"label\":\"Key\",\"password\":\"password123\"}"
+
+        // A few wrong passwords do not block a correct one; the alias field also works.
+        for i in 0..3u64 {
+            let bad = http.Call.execute(post_json_at("/passkeys/register/options", wrong_body.clone(), erin, ORIGIN))?
+            assert bad.status == 403u16 && (bad.text()?).contains("invalid_password")
+        }
+        let alias_body = "{\"label\":\"Erin key\",\"current_password\":\"password123\"}"
+        let alias = http.Call.execute(post_json_at("/passkeys/register/options", alias_body, erin, ORIGIN))?
+        assert alias.status == 200u16
+
+        // Ten wrong passwords throttle the next confirmation even with the right password.
+        for i in 0..10u64 {
+            let bad = http.Call.execute(post_json_at("/passkeys/register/options", wrong_body.clone(), erin, ORIGIN))?
+            assert bad.status == 403u16
+        }
+        let throttled = http.Call.execute(post_json_at("/passkeys/register/options", right_body.clone(), erin, ORIGIN))?
+        assert throttled.status == 429u16 && (throttled.text()?).contains("rate_limited")
+        assert count_passkeys("u_erin")? == 0i64
+
+        // Failed registration attestations count toward the same bucket.
+        let opts = fetch_register_options(frank, "Frank key", "password123")?
+        assert expire_challenge(opts.challenge.clone())
+        let expired_body = register_body(RP_ID, "Frank key", entropy(91u8), b"frank-cred", reg_flags(), 0u32, opts.challenge.clone(), ORIGIN)?
+        let expired = http.Call.execute(post_json_at("/passkeys/register/verify", expired_body, frank, ORIGIN))?
+        assert expired.status == 401u16
+        assert count_all_passkeys()? == 0i64
+        for i in 0..9u64 {
+            let bad = http.Call.execute(post_json_at("/passkeys/register/options", wrong_body.clone(), frank, ORIGIN))?
+            assert bad.status == 403u16
+        }
+        let after_failure = http.Call.execute(post_json_at("/passkeys/register/options", right_body, frank, ORIGIN))?
+        assert after_failure.status == 429u16 && (after_failure.text()?).contains("rate_limited")
+    }
+}
+
+test "sign-in failures throttle per account and unknown credentials share one bucket" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_grace", "Grace", "grace@example.com", "password123", true)?
+        let grace_session = sign_in("u_grace", 23u8)?
+        let seed = entropy(92u8)
+        let cred_id: Vec<u8> = b"grace-cred"
+        assert register_passkey(grace_session, "Grace key", "password123", seed, cred_id)?
+        let handle = web.auth.base64url_encode("u_grace")
+
+        // Ten bad signatures burn challenges and fill Grace's failure bucket.
+        for i in 0..10u64 {
+            let opts = fetch_signin_options("")?
+            let bad = assertion_body_signed(entropy(99u8), RP_ID, cred_id, up_uv(), 1u32, opts.challenge.clone(), ORIGIN, .Some(handle.clone()))?
+            let resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", bad, "", ORIGIN))?
+            assert resp.status == 401u16
+        }
+        assert count_challenges()? == 0i64
+        // The email hint is throttled at options and verify too.
+        let blocked_opts = http.Call.execute(post_json_at("/passkeys/sign-in/options", "{\"email\":\"grace@example.com\"}", "", ORIGIN))?
+        assert blocked_opts.status == 429u16 && (blocked_opts.text()?).contains("rate_limited")
+        let opts_blank = fetch_signin_options("")?
+        let valid_but_throttled = assertion_body(RP_ID, seed, cred_id, up_uv(), 1u32, opts_blank.challenge.clone(), ORIGIN, .Some(handle.clone()))?
+        let blocked_verify = http.Call.execute(post_json_at("/passkeys/sign-in/verify", valid_but_throttled, "", ORIGIN))?
+        assert blocked_verify.status == 429u16
+        assert count_challenges()? == 0i64
+        assert stored_sign_count(b64(cred_id))? == 0i64
+        // Bucket keys are hashed: no plaintext email lands in the attempts table.
+        let raw_email = sql"SELECT COUNT(*) FROM passkeys_signin_attempts WHERE attempt_key LIKE '%grace%'".scalar<i64>()?
+        assert raw_email == 0i64
+        let stored_rows = sql"SELECT COUNT(*) FROM passkeys_signin_attempts".scalar<i64>()?
+        assert stored_rows >= 10i64
+
+        // Unknown credential IDs share the 'signin:unknown' bucket and throttle after 10.
+        let unknown_body = assertion_json("unknown-cred", "YQ", "YQ", "YQ", .None)
+        for i in 0..10u64 {
+            let resp = http.Call.execute(post_json_at("/passkeys/sign-in/verify", unknown_body.clone(), "", ORIGIN))?
+            assert resp.status == 401u16
+        }
+        let unknown_blocked = http.Call.execute(post_json_at("/passkeys/sign-in/verify", unknown_body.clone(), "", ORIGIN))?
+        assert unknown_blocked.status == 429u16
+    }
+}
+
+test "options issuance is quota-limited per email and the outstanding challenge cap holds" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_heidi", "Heidi", "heidi@example.com", true)?
+        for i in 0..30u64 {
+            let opts = fetch_signin_options("heidi@example.com")?
+            assert opts.allow_credentials.len() == 1u64
+        }
+        let blocked = http.Call.execute(post_json_at("/passkeys/sign-in/options", "{\"email\":\"heidi@example.com\"}", "", ORIGIN))?
+        assert blocked.status == 429u16 && (blocked.text()?).contains("rate_limited")
+        // A different account is unaffected by Heidi's options bucket.
+        let other = fetch_signin_options("other@example.com")?
+        assert other.allow_credentials.len() == 1u64
+
+        // 512 live challenges fill the global ceiling; new ceremonies are refused until
+        // expired rows are pruned or outstanding rows are consumed.
+        let now = app.identity.now_ms()
+        let expires = now + 60_000i64
+        for i in 0..512u64 {
+            let key = "cap-${i}"
+            let _ = sql"INSERT INTO auth_passkey_challenges (hash_hex, kind, user_id, require_uv, allow_credentials_json, algorithms_json, created_at_ms, expires_at_ms) VALUES (${key}, 'authenticate', NULL, 0, '[]', '[]', ${now}, ${expires})".exec()?
+        }
+        let capped = http.Call.execute(post_json_at("/passkeys/sign-in/options", "{}", "", ORIGIN))?
+        assert capped.status == 429u16 && (capped.text()?).contains("rate_limited")
+        // Cleaning up the live rows re-opens ceremonies.
+        let _ = sql"DELETE FROM auth_passkey_challenges WHERE expires_at_ms > ${now}".exec()?
+        let reopened = fetch_signin_options("")?
+        assert reopened.user_verification == "required"
+    }
+}
+
+test "trusted-proxy options quota isolates by hashed X-Forwarded-For bucket" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(trust_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        for i in 0..30u64 {
+            let req = post_json_with_header("/passkeys/sign-in/options", "{}", ORIGIN, "X-Forwarded-For", "203.0.113.7")?
+            let resp = http.Call.execute(req)?
+            assert resp.status == 200u16
+        }
+        let same_ip = http.Call.execute(post_json_with_header("/passkeys/sign-in/options", "{}", ORIGIN, "X-Forwarded-For", "203.0.113.7"))?
+        assert same_ip.status == 429u16 && (same_ip.text()?).contains("rate_limited")
+        let other_ip = http.Call.execute(post_json_with_header("/passkeys/sign-in/options", "{}", ORIGIN, "X-Forwarded-For", "203.0.113.8"))?
+        assert other_ip.status == 200u16
+        // Malformed or absent X-Forwarded-For never creates an IP bucket (no 500s).
+        let garbage = http.Call.execute(post_json_with_header("/passkeys/sign-in/options", "{}", ORIGIN, "X-Forwarded-For", "not-an-ip; drop"))?
+        assert garbage.status == 200u16
+        let no_header = http.Call.execute(post_json_at("/passkeys/sign-in/options", "{}", "", ORIGIN))?
+        assert no_header.status == 200u16
+        // The IP bucket is stored hashed, never as the raw address.
+        let raw_ip = sql"SELECT COUNT(*) FROM passkeys_option_events WHERE event_key LIKE '%203.0.113%'".scalar<i64>()?
+        assert raw_ip == 0i64
+        let hashed_rows = sql"SELECT COUNT(*) FROM passkeys_option_events".scalar<i64>()?
+        assert hashed_rows >= 30i64
+    }
+}

@@ -1,0 +1,119 @@
+/// Passkeys module request/response shapes, limits, and outcome enums.
+namespace app.modules.passkeys
+
+/// A passkey label is trimmed and must contain 1..=64 characters with no control bytes.
+priv const LABEL_MAX: u64 = 64u64
+
+/// Sign-in and password-confirmation throttles: 10 failures in a rolling 10-minute window.
+priv const ATTEMPT_WINDOW_MS: i64 = 600_000i64
+priv const ATTEMPT_MAX_FAILURES: i64 = 10i64
+
+/// Options-issuance throttle per account bucket / trusted IP: 30 newly issued challenges per
+/// rolling 10-minute window. Bounds challenge-table churn and option-endpoint abuse.
+priv const OPTION_WINDOW_MS: i64 = 600_000i64
+priv const OPTION_MAX_ISSUES: i64 = 30i64
+
+/// Hard ceiling on live (unexpired) WebAuthn challenges across all users; expired rows are
+/// pruned on every begin, and new ceremonies are refused while this many remain outstanding.
+priv const MAX_OUTSTANDING_CHALLENGES: i64 = 512i64
+
+/// WebAuthn ceremony lifetime (options are valid for 2 minutes; single-use and server-side).
+priv const CHALLENGE_TIMEOUT_MS: u64 = 120_000u64
+priv const CHALLENGE_TTL_MS: i64 = 120_000i64
+
+/// Maximum passkeys per account; prevents unbounded row creation from a stolen session.
+priv const MAX_PASSKEYS_PER_USER: u64 = 20u64
+
+/// JSON body ceilings: sign-in assertions are small; registration attestations can be large.
+priv const SIGNIN_JSON_MAX: u64 = 16_384u64
+priv const REGISTER_JSON_MAX: u64 = 131_072u64
+
+/// Labels longer than this are rejected before any SQL or ceremony work.
+priv fn label_problem(raw: str) -> str {
+    let label = raw.trim()
+    if label.is_empty() { return "Enter a name for this passkey." }
+    if std.text.char_count(label) > LABEL_MAX { return "Passkey name must be ${LABEL_MAX} characters or fewer." }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b < 32u8 || b == 127u8 { return "Passkey name contains characters that are not allowed." }
+    }
+    ""
+}
+
+/// Normalized label (trimmed) for storage. Callers must validate with `label_problem` first.
+priv fn clean_label(raw: str) -> str {
+    raw.trim().clone()
+}
+
+/// Optional JSON body for POST /passkeys/sign-in/options. Absent/empty email means discoverable.
+@derive(std.Json)
+priv struct SignInOptionsRequest {
+    pub email: str = ""
+}
+
+/// JSON body for POST /passkeys/register/options. The current password is re-confirmed here.
+@derive(std.Json)
+priv struct RegisterOptionsRequest {
+    pub label: str = ""
+    pub password: str = ""
+    pub current_password: str = ""
+}
+
+/// JSON body for POST /passkeys/register/verify: the label plus the WebAuthn L3 response.
+@derive(std.Json)
+priv struct RegisterVerifyRequest {
+    pub label: str = ""
+    pub response: web.auth.RegistrationResponse
+}
+
+/// Successful JSON response body (`{"redirect":"/dashboard"}` or `/passkeys?...`).
+@derive(std.Json)
+priv struct RedirectResponse {
+    pub redirect: str
+}
+
+/// Generic JSON error body. Messages never mention credential IDs, challenges, or user rows.
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub error: str
+    pub message: str
+}
+
+/// Outcome of starting a sign-in ceremony.
+priv enum BeginSignInOutcome {
+    Started(web.auth.AuthenticationOptions)
+    RateLimited
+    Server
+}
+
+/// Outcome of completing a sign-in ceremony. Only the settled, verified user is returned.
+priv enum SignInOutcome {
+    Verified(app.identity.User)
+    Failed
+    RateLimited
+    Server
+}
+
+/// Outcome of starting a registration ceremony.
+priv enum BeginRegisterOutcome {
+    Started(web.auth.RegistrationOptions)
+    LimitReached
+    RateLimited
+    Server
+}
+
+/// Outcome of completing a registration ceremony.
+priv enum RegisterOutcome {
+    Created
+    Failed
+    Duplicate
+    Server
+}
+
+/// Outcome of re-confirming the signed-in user's password before adding a passkey.
+priv enum PasswordOutcome {
+    Ok
+    Required
+    Incorrect
+    RateLimited
+}

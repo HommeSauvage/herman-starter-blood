@@ -1,6 +1,12 @@
 /// Shared helpers for the auth module native tests. Tests provide Host, sqlite Memory,
-/// web.auth.sql.Store, crypto.Unaudited, a literal AppConfig, app.routes.Site, and Loopback.
+/// web.auth.sql.Store, crypto.awslc.Sys + crypto.awslc.Live, a literal AppConfig with mail
+/// fields, app.routes.Site, and Loopback.
 namespace app.tests.auth_support
+
+/// Deterministic 32-byte test key (64 hex) so TOTP secrets encrypt at rest in tests.
+pub const TEST_APP_KEY: str = "7a1c9e4b2d8f3056a4c7e9b1d3f5082c6e8a0b2d4f61728394a5b6c7d8e9f011"
+
+// --- configs -------------------------------------------------------------------------
 
 pub fn test_config() -> app.config.Config {
     app.config.Config {
@@ -12,9 +18,34 @@ pub fn test_config() -> app.config.Config {
         app_url: "",
         root_dir: ".",
         trust_forwarded: false,
+        mail_transport: "log",
+        mail_from: "noreply@example.com",
+        mail_from_name: "Herman Blood Starter",
+        resend_api_key: "",
+        app_key: TEST_APP_KEY,
     }
 }
 
+/// Local development config with no mail transport (dev link only; forgot unavailable).
+pub fn no_mail_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Herman Blood Starter",
+        env: "local",
+        port: 18080u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+        mail_transport: "none",
+        mail_from: "noreply@example.com",
+        mail_from_name: "Herman Blood Starter",
+        resend_api_key: "",
+        app_key: TEST_APP_KEY,
+    }
+}
+
+/// Production config with resend mail available (no network needed for queue assertions).
 pub fn prod_config() -> app.config.Config {
     app.config.Config {
         app_name: "Herman Blood Starter",
@@ -25,12 +56,56 @@ pub fn prod_config() -> app.config.Config {
         app_url: "https://app.example",
         root_dir: ".",
         trust_forwarded: false,
+        mail_transport: "resend",
+        mail_from: "noreply@example.com",
+        mail_from_name: "Herman Blood Starter",
+        resend_api_key: "re-test-key",
+        app_key: TEST_APP_KEY,
+    }
+}
+
+/// Production config with no mail transport: registration and reset are unavailable.
+pub fn prod_no_mail_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Herman Blood Starter",
+        env: "production",
+        port: 18080u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "https://app.example",
+        root_dir: ".",
+        trust_forwarded: false,
+        mail_transport: "none",
+        mail_from: "noreply@example.com",
+        mail_from_name: "Herman Blood Starter",
+        resend_api_key: "",
+        app_key: TEST_APP_KEY,
+    }
+}
+
+/// Local config that trusts a front proxy (for X-Forwarded-* hardening tests).
+pub fn forwarded_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Herman Blood Starter",
+        env: "local",
+        port: 18080u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: true,
+        mail_transport: "log",
+        mail_from: "noreply@example.com",
+        mail_from_name: "Herman Blood Starter",
+        resend_api_key: "",
+        app_key: TEST_APP_KEY,
     }
 }
 
 pub const ORIGIN: str = "http://app.test"
 
-/// Percent-encodes one form field pair (`key=value`).
+// --- form encoding -------------------------------------------------------------------
+
 pub fn pair(key: str, value: str) -> str {
     let encoded_key = web.percent_encode(key)
     let encoded_value = web.percent_encode(value)
@@ -49,11 +124,24 @@ pub fn form_of_login(email: str, password: str) -> str {
     join_pairs([pair("email", email.clone()), pair("password", password.clone())])
 }
 
+pub fn form_of_login_next(email: str, password: str, next_path: str) -> str {
+    join_pairs([pair("email", email.clone()), pair("password", password.clone()), pair("next", next_path.clone())])
+}
+
 pub fn form_of_register(name: str, email: str, password: str) -> str {
     join_pairs([
         pair("name", name.clone()),
         pair("email", email.clone()),
         pair("password", password.clone()),
+    ])
+}
+
+pub fn form_of_register_next(name: str, email: str, password: str, next_path: str) -> str {
+    join_pairs([
+        pair("name", name.clone()),
+        pair("email", email.clone()),
+        pair("password", password.clone()),
+        pair("next", next_path.clone()),
     ])
 }
 
@@ -75,6 +163,29 @@ pub fn form_of_reset(password: str, confirm: str) -> str {
         pair("confirm_password", confirm.clone()),
     ])
 }
+
+pub fn form_of_code(code: str) -> str {
+    join_pairs([pair("code", code.clone())])
+}
+
+pub fn form_of_two_factor(current: str, code: str) -> str {
+    join_pairs([pair("current_password", current.clone()), pair("code", code.clone())])
+}
+
+pub fn form_of_password_only(current: str) -> str {
+    join_pairs([pair("current_password", current.clone())])
+}
+
+pub fn form_of_cancel() -> str {
+    join_pairs([pair("cancel", "1")])
+}
+
+pub fn form_of_resend(next_path: str) -> str {
+    if next_path.is_empty() { return "".clone() }
+    join_pairs([pair("next", next_path.clone())])
+}
+
+// --- HTTP helpers --------------------------------------------------------------------
 
 pub fn request(method: http.Method, path: str, body: str, cookie: str, origin: str) -> http.ClientRequest fails { http.InvalidHeader } {
     let base = http.ClientRequest.new(method, "http://app.test${path}")
@@ -101,7 +212,7 @@ pub fn post(path: str, body: str, cookie: str) -> http.ClientResponse needs { ht
     send(.Post, path, body, cookie, ORIGIN)?
 }
 
-/// POST without an Origin header; Simulates a cross-site or forged form post.
+/// POST without an Origin header; simulates a cross-site or forged form post.
 pub fn post_no_origin(path: str, body: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
     send(.Post, path, body, cookie, "")?
 }
@@ -118,12 +229,61 @@ pub fn location_of(resp: http.ClientResponse) -> str {
     resp.header("Location") ?? ""
 }
 
+pub fn header_of(resp: http.ClientResponse, name: str) -> str {
+    resp.header(name) ?? ""
+}
+
+pub fn set_cookies(resp: http.ClientResponse) -> Vec<str> {
+    resp.headers.get_all("Set-Cookie")
+}
+
 pub fn cookie_of(resp: http.ClientResponse) -> str {
     let set = resp.header("Set-Cookie") ?? ""
     if set.is_empty() { return "" }
     let end = set.find(";") ?? set.len()
     set[0u64..end].clone()
 }
+
+/// First Set-Cookie header whose name matches `name` (e.g. bw_2fa=...).
+pub fn cookie_named(resp: http.ClientResponse, name: str) -> str {
+    let all = resp.headers.get_all("Set-Cookie")
+    for i in 0..all.len() {
+        let value = all[i]
+        if value.starts_with("${name}=") {
+            let end = value.find(";") ?? value.len()
+            return value[0u64..end].clone()
+        }
+    }
+    ""
+}
+
+/// True when the response carries a clearing Set-Cookie for `name` (Max-Age=0).
+pub fn has_cleared_cookie(resp: http.ClientResponse, name: str) -> bool {
+    let all = resp.headers.get_all("Set-Cookie")
+    for i in 0..all.len() {
+        let value = all[i]
+        if value.starts_with("${name}=;") && value.contains("Max-Age=0") { return true }
+    }
+    false
+}
+
+pub fn query_param(location: str, name: str) -> str {
+    let qmark = location.find("?") ?? location.len()
+    if qmark == location.len() { return "" }
+    let query = location[(qmark + 1u64)..location.len()].clone()
+    let parts = query.split("&")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let eq = part.find("=") ?? part.len()
+        if eq < part.len() {
+            let key = web.percent_decode(part[0u64..eq].clone(), true)
+            if key == name { return web.percent_decode(part[(eq + 1u64)..part.len()].clone(), true) }
+        }
+    }
+    ""
+}
+
+// --- auth flow helpers ---------------------------------------------------------------
 
 pub fn register(name: str, email: str, password: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
     post("/register", form_of_register(name, email, password), "")?
@@ -143,19 +303,42 @@ pub fn register_cookie(name: str, email: str, password: str) -> str needs { http
     cookie_of(resp)
 }
 
-/// Extracts the first `/reset-password/reset_...` path from rendered HTML (dev-mode link).
+/// Registers a local user, follows the dev verification link, and returns the signed-in
+/// verified session cookie. Verification rotates the session, so the rotated Set-Cookie is
+/// preferred when present.
+pub fn register_verified_cookie(name: str, email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let resp = register(name, email, password)?
+    let cookie = cookie_of(resp)
+    let token = query_param(location_of(resp), "dev")
+    if !token.is_empty() {
+        let verified = get("/verify-email/${token}", cookie.clone())?
+        let rotated = cookie_of(verified)
+        if !rotated.is_empty() { return rotated }
+    }
+    cookie
+}
+
+/// Extracts the first `/reset-password/reset_...` path from rendered HTML or email text.
 pub fn reset_path(html: str) -> str {
-    let marker = "/reset-password/reset_"
-    let start = html.find(marker) ?? html.len()
-    if start == html.len() { return "" }
+    return scan_path(html, "/reset-password/reset_")
+}
+
+/// Extracts the first `/verify-email/verify_...` path from rendered HTML or email text.
+pub fn verify_path(html: str) -> str {
+    return scan_path(html, "/verify-email/verify_")
+}
+
+priv fn scan_path(text: str, marker: str) -> str {
+    let start = text.find(marker) ?? text.len()
+    if start == text.len() { return "" }
     let i = start
-    while i < html.len() {
-        let b = html.byte(i)
+    while i < text.len() {
+        let b = text.byte(i)
         let allowed = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '/'
         if !allowed { break }
         i += 1u64
     }
-    html[start..i].clone()
+    text[start..i].clone()
 }
 
 pub fn token_from_path(path: str) -> str {
@@ -163,5 +346,232 @@ pub fn token_from_path(path: str) -> str {
     let start = path.find(marker) ?? path.len()
     if start == path.len() { return "" }
     path[(start + marker.len())..path.len()].clone()
+}
+
+pub fn verify_token_from_path(path: str) -> str {
+    let marker = "/verify-email/"
+    let start = path.find(marker) ?? path.len()
+    if start == path.len() { return "" }
+    path[(start + marker.len())..path.len()].clone()
+}
+
+// --- DB inspection helpers -----------------------------------------------------------
+
+pub fn user_id_of(email: str) -> str needs { sql.Db } {
+    match app.identity.find_user_by_email(email) {
+        .Some(account) => account.id.clone(),
+        .None => "".clone(),
+    }
+}
+
+pub fn verified_at_of(email: str) -> i64 needs { sql.Db } {
+    match app.identity.find_user_by_email(email) {
+        .Some(account) => account.email_verified_at,
+        .None => -1i64,
+    }
+}
+
+pub fn outbox_count() -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) AS n FROM mail_outbox".scalar<i64>() catch { _ => 0i64 }
+}
+
+pub fn outbox_count_kind(kind: str) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) AS n FROM mail_outbox WHERE kind = ${kind}".scalar<i64>() catch { _ => 0i64 }
+}
+
+pub fn outbox_count_kind_to(kind: str, email: str) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) AS n FROM mail_outbox WHERE kind = ${kind} AND to_email = ${email}".scalar<i64>() catch { _ => 0i64 }
+}
+
+pub fn outbox_last_body() -> str needs { sql.Db } {
+    sql"SELECT body_text FROM mail_outbox ORDER BY rowid DESC LIMIT 1".scalar<str>() catch { _ => "" }
+}
+
+pub fn outbox_last_to() -> str needs { sql.Db } {
+    sql"SELECT to_email FROM mail_outbox ORDER BY rowid DESC LIMIT 1".scalar<str>() catch { _ => "" }
+}
+
+pub fn outbox_last_kind() -> str needs { sql.Db } {
+    sql"SELECT kind FROM mail_outbox ORDER BY rowid DESC LIMIT 1".scalar<str>() catch { _ => "" }
+}
+
+pub fn outbox_body_for(kind: str, email: str) -> str needs { sql.Db } {
+    sql"SELECT body_text FROM mail_outbox WHERE kind = ${kind} AND to_email = ${email} ORDER BY rowid DESC LIMIT 1".scalar<str>() catch { _ => "" }
+}
+
+pub fn outbox_last_subject() -> str needs { sql.Db } {
+    sql"SELECT subject FROM mail_outbox ORDER BY rowid DESC LIMIT 1".scalar<str>() catch { _ => "" }
+}
+
+pub fn security_notification_count(email: str, kind: str) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) AS n FROM notifications n JOIN users u ON u.id = n.user_id WHERE u.email = ${email} AND n.category = 'security' AND n.kind = ${kind}".scalar<i64>() catch { _ => 0i64 }
+}
+
+pub fn age_throttles(action: str, subject: str, delta_ms: i64) needs { sql.Db } {
+    let _ = sql"UPDATE auth_action_throttles SET at_ms = at_ms - ${delta_ms} WHERE action = ${action} AND subject = ${subject}".exec() catch { _ => 0i64 }
+}
+
+pub fn age_throttles_for_email(action: str, email: str, delta_ms: i64) needs { sql.Db } {
+    age_throttles(action, user_id_of(email), delta_ms)
+}
+
+pub fn reset_last_used_step(email: str) needs { sql.Db } {
+    let user_id = user_id_of(email)
+    let _ = sql"UPDATE auth_two_factor SET last_used_step = 0 WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+}
+
+pub fn expire_challenges(email: str) needs { sql.Db } {
+    let user_id = user_id_of(email)
+    let _ = sql"UPDATE auth_two_factor_challenges SET expires_at_ms = 1 WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+}
+
+// --- TOTP helpers for tests (independent implementation from RFC 6238) ---------------
+
+pub fn totp_step_now() -> i64 needs { std.sys.Clock } {
+    app.identity.now_ms() / 30_000i64
+}
+
+pub fn totp_code_step(secret: str, step: i64) -> str {
+    let key = std.enc.base32_decode_vec(std.bytes.of_str(secret), .StandardNoPad) catch { _ => return "" }
+    if key.is_empty() { return "" }
+    let message = std.bytes.Bytes.with_capacity(8u64)
+    message.push_u64_be(step.to_u64())
+    let digest = std.crypto.hmac_sha1(key.view_of(), message.view_of())
+    let offset = (digest[19u64] & 0x0fu8).to_u64()
+    let b0 = (digest[offset] & 0x7fu8).to_u32()
+    let b1 = digest[offset + 1u64].to_u32()
+    let b2 = digest[offset + 2u64].to_u32()
+    let b3 = digest[offset + 3u64].to_u32()
+    let binary = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+    let value = binary % 1_000_000u32
+    let text = "${value}"
+    let out = std.text.with_capacity(6u64)
+    let pad = 6u64 - text.len()
+    let i = 0u64
+    while i < pad { out.push("0"); i += 1u64 }
+    out.push(text)
+    out
+}
+
+pub fn totp_code_now(secret: str) -> str needs { std.sys.Clock } {
+    totp_code_step(secret, totp_step_now())
+}
+
+pub fn totp_code_shift(secret: str, shift: i64) -> str needs { std.sys.Clock } {
+    totp_code_step(secret, totp_step_now() + shift)
+}
+
+priv fn find_from(text: str, start: u64, needle: str) -> u64 {
+    let tail = text[start..text.len()]
+    let offset = tail.find(needle) ?? tail.len()
+    if offset >= tail.len() { return text.len() }
+    start + offset
+}
+
+/// Extracts the value of the element with id="totp-secret" from the 2FA setup page.
+pub fn totp_secret_from_html(html: str) -> str {
+    let marker = "id=\"totp-secret\">"
+    let start = html.find(marker) ?? html.len()
+    if start == html.len() { return "" }
+    let content_start = start + marker.len()
+    let close = find_from(html, content_start, "<")
+    if close >= html.len() { return "" }
+    html[content_start..close].clone()
+}
+
+/// A definitely-invalid 6-digit TOTP code for `secret` at the current step window.
+pub fn wrong_totp_code(secret: str) -> str needs { std.sys.Clock } {
+    let candidate = "000000"
+    let now = totp_code_now(secret)
+    if candidate != now { return candidate.clone() }
+    "111111"
+}
+
+pub struct TotpFixture {
+    pub secret: str,
+    pub codes: Vec<str>,
+}
+
+/// Runs begin + enable on the 2FA settings page and returns the secret plus recovery codes.
+pub fn enable_two_factor_for(cookie: str, password: str) -> TotpFixture needs { http.Call, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let began = post("/settings/two-factor/begin", form_of_password_only(password), cookie)?
+    if began.status != 303u16 { return TotpFixture { secret: "".clone(), codes: [] } }
+    let setup = get("/settings/two-factor?setup=1", cookie)?
+    let secret = totp_secret_from_html(body_text(setup))
+    if secret.is_empty() { return TotpFixture { secret: "".clone(), codes: [] } }
+    let code = totp_code_now(secret)
+    let enabled = post("/settings/two-factor/enable", form_of_code(code), cookie)?
+    let codes = if enabled.status == 200u16 { code_values(body_text(enabled)) } else { [] }
+    TotpFixture { secret, codes }
+}
+
+/// Extracts the text of every `<code>...</code>` element in order.
+pub fn code_values(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos = 0u64
+    while pos < html.len() {
+        let open_at = find_from(html, pos, "<code>")
+        if open_at >= html.len() { break }
+        let content_start = open_at + 6u64
+        let close_at = find_from(html, content_start, "</code>")
+        if close_at >= html.len() { break }
+        out.push(html[content_start..close_at].clone())
+        pos = close_at + 7u64
+    }
+    out
+}
+
+// --- security-test helpers (X-Forwarded-For / User-Agent / audit / sessions) ----------
+
+pub fn request_rich(method: http.Method, path: str, body: str, cookie: str, origin: str, xff: str, ua: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = request(method, path, body, cookie, origin)?
+    let with_xff = if xff.is_empty() { base } else { base.with_header("X-Forwarded-For", xff.clone())? }
+    if ua.is_empty() { with_xff } else { with_xff.with_header("User-Agent", ua.clone())? }
+}
+
+pub fn post_rich(path: str, body: str, cookie: str, xff: str, ua: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = request_rich(.Post, path, body, cookie, ORIGIN, xff, ua)?
+    http.Call.execute(req)?
+}
+
+pub fn get_rich(path: str, cookie: str, xff: str, ua: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = request_rich(.Get, path, "", cookie, "", xff, ua)?
+    http.Call.execute(req)?
+}
+
+/// Registers through a trusted-proxy/UA request and follows the dev verification link.
+pub fn register_verified_rich(name: str, email: str, password: str, xff: str, ua: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let resp = post_rich("/register", form_of_register(name, email, password), "", xff.clone(), ua.clone())?
+    let cookie = cookie_of(resp)
+    let token = query_param(location_of(resp), "dev")
+    if !token.is_empty() {
+        let verified = get_rich("/verify-email/${token}", cookie.clone(), xff, ua)?
+        let rotated = cookie_of(verified)
+        if !rotated.is_empty() { return rotated }
+    }
+    cookie
+}
+
+pub fn login_rich(email: str, password: str, xff: str, ua: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    post_rich("/login", form_of_login(email, password), "", xff, ua)?
+}
+
+pub fn audit_count_for_user(email: str, event: str) -> i64 needs { sql.Db } {
+    let uid = user_id_of(email)
+    sql"SELECT COUNT(*) AS n FROM auth_audit_log WHERE user_id = ${uid} AND event = ${event}".scalar<i64>() catch { _ => 0i64 }
+}
+
+pub fn audit_count_anon(event: str) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) AS n FROM auth_audit_log WHERE user_id = '' AND event = ${event}".scalar<i64>() catch { _ => 0i64 }
+}
+
+pub fn auth_sessions_for(email: str) -> i64 needs { sql.Db } {
+    let uid = user_id_of(email)
+    sql"SELECT COUNT(*) AS n FROM auth_sessions WHERE user_id = ${uid}".scalar<i64>() catch { _ => 0i64 }
+}
+
+pub fn session_id_for(email: str) -> str needs { sql.Db } {
+    let uid = user_id_of(email)
+    sql"SELECT id FROM auth_sessions WHERE user_id = ${uid} ORDER BY created_at_ms DESC LIMIT 1".scalar<str>() catch { _ => "" }
 }
 

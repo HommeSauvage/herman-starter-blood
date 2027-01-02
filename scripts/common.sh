@@ -166,6 +166,99 @@ find_wasm_ld() {
     return 1
 }
 
+# Blood 0.0.30 compiler floor for this host. Non-Windows AArch64 (macOS arm64,
+# Linux arm64) requires Clang 18+ or Apple Clang 17+; other hosts keep the
+# Clang 16+ floor. clang_floor_label prints the human-facing requirement;
+# clang_floor_major is the upstream Clang minimum used by check_clang_floor.
+clang_floor_label() {
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64) printf 'Clang 18+ or Apple Clang 17+' ;;
+        Linux-aarch64|Linux-arm64) printf 'Clang 18+' ;;
+        *) printf 'Clang 16+' ;;
+    esac
+}
+
+clang_floor_major() {
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64|Linux-aarch64|Linux-arm64) printf '18' ;;
+        *) printf '16' ;;
+    esac
+}
+
+# Print every clang version banner in "$1 --version" as "<family> <major>"
+# (family Apple or Clang). More than one distinct banner means a conflicting
+# wrapper, which Blood 0.0.30 rejects on non-Windows AArch64.
+clang_version_banners() {
+    local cc_path="$1" out line family major
+    out="$("$cc_path" --version 2>/dev/null || true)"
+    printf '%s\n' "$out" | while IFS= read -r line; do
+        case "$line" in
+            *"Apple clang version "[0-9]*)
+                family="Apple"
+                major="${line#*Apple clang version }"
+                ;;
+            *"clang version "[0-9]*)
+                family="Clang"
+                major="${line#*clang version }"
+                ;;
+            *) continue ;;
+        esac
+        major="${major%%[!0-9]*}"
+        if [ -n "$major" ]; then
+            printf '%s %s\n' "$family" "$major"
+        fi
+    done
+}
+
+# Verify "$1" (clang or BLOOD_CC) meets the Blood 0.0.30 compiler floor for
+# this host. Returns 0 when supported; on failure prints a one-line reason and
+# returns 1. Accepts Apple Clang 17+ or upstream Clang 18+ on Darwin-arm64 and
+# upstream Clang 18+ on Linux arm64; other hosts keep the Clang 16+ floor.
+check_clang_floor() {
+    local cc_path="$1" host floor_major banners family major
+    host="$(uname -s)-$(uname -m)"
+    floor_major="$(clang_floor_major)"
+    banners="$(clang_version_banners "$cc_path" | sort -u)"
+    if [ -z "$banners" ]; then
+        printf "could not determine a clang version from '%s --version' (requires %s on %s)" \
+            "$cc_path" "$(clang_floor_label)" "$host"
+        return 1
+    fi
+    if [ "$(printf '%s\n' "$banners" | wc -l | tr -d ' ')" != "1" ]; then
+        printf "conflicting compiler version banners from '%s --version' (requires %s on non-Windows AArch64)" \
+            "$cc_path" "$(clang_floor_label)"
+        return 1
+    fi
+    case "$banners" in
+        "Apple "*)
+            family="Apple"
+            major="${banners#Apple }"
+            ;;
+        *)
+            family="Clang"
+            major="${banners#Clang }"
+            ;;
+    esac
+    if [ "$host" = "Darwin-arm64" ]; then
+        if [ "$family" = "Apple" ] && [ "$major" -ge 17 ]; then
+            return 0
+        fi
+        if [ "$family" = "Clang" ] && [ "$major" -ge 18 ]; then
+            return 0
+        fi
+    elif [ "$major" -ge "$floor_major" ]; then
+        return 0
+    fi
+    if [ "$family" = "Apple" ]; then
+        printf 'Apple clang %s is below the Blood 0.0.30 floor for %s (requires %s)' \
+            "$major" "$host" "$(clang_floor_label)"
+    else
+        printf 'clang %s is below the Blood 0.0.30 floor for %s (requires %s)' \
+            "$major" "$host" "$(clang_floor_label)"
+    fi
+    return 1
+}
+
 # Read KEY=VALUE lines from .env without executing them. Variables already
 # present in the environment win; surrounding single/double quotes are removed.
 load_env_file() {

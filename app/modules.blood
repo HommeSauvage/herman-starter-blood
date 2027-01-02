@@ -4,6 +4,29 @@ namespace app.modules
 pub const AUTH_ENABLED: bool = true
 pub const ROUTE_BASE: u32 = 100u32
 
+pub fn installed(id: str) -> bool {
+    let ids: [str] = ["auth", "teams", "notes", "posts", "passkeys", "notifications", "mail"]
+    for i in 0..ids.len() {
+        if id == ids[i] { return true }
+    }
+    false
+}
+
+pub fn work(limit: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    let n: u64 = 0u64
+    n += app.modules.mail.work(limit)
+    n
+}
+
+pub fn gate() -> app.authz.Gate {
+    let gate = app.authz.Gate.new()
+    app.modules.teams.register_policies(mut gate)
+    app.modules.notes.register_policies(mut gate)
+    app.modules.posts.register_policies(mut gate)
+    app.modules.passkeys.register_policies(mut gate)
+    gate
+}
+
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     let items: Vec<app.ui.NavItem> = []
     let m = app.modules.auth.nav(signed_in)
@@ -14,6 +37,12 @@ pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     for i in 0..m.len() { items.push(m[i].clone()) }
     let m = app.modules.posts.nav(signed_in)
     for i in 0..m.len() { items.push(m[i].clone()) }
+    let m = app.modules.passkeys.nav(signed_in)
+    for i in 0..m.len() { items.push(m[i].clone()) }
+    let m = app.modules.notifications.nav(signed_in)
+    for i in 0..m.len() { items.push(m[i].clone()) }
+    let m = app.modules.mail.nav(signed_in)
+    for i in 0..m.len() { items.push(m[i].clone()) }
     items
 }
 
@@ -22,6 +51,9 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     app.modules.teams.routes(mut b)?
     app.modules.notes.routes(mut b)?
     app.modules.posts.routes(mut b)?
+    app.modules.passkeys.routes(mut b)?
+    app.modules.notifications.routes(mut b)?
+    app.modules.mail.routes(mut b)?
 }
 
 pub fn migrations() -> Vec<sql.Migration> {
@@ -34,6 +66,12 @@ pub fn migrations() -> Vec<sql.Migration> {
     for i in 0..m.len() { all.push(m[i].clone()) }
     let m = app.modules.posts.migrations()
     for i in 0..m.len() { all.push(m[i].clone()) }
+    let m = app.modules.passkeys.migrations()
+    for i in 0..m.len() { all.push(m[i].clone()) }
+    let m = app.modules.notifications.migrations()
+    for i in 0..m.len() { all.push(m[i].clone()) }
+    let m = app.modules.mail.migrations()
+    for i in 0..m.len() { all.push(m[i].clone()) }
     all
 }
 
@@ -43,6 +81,9 @@ pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Rando
     n += app.modules.teams.seed()
     n += app.modules.notes.seed()
     n += app.modules.posts.seed()
+    n += app.modules.passkeys.seed()
+    n += app.modules.notifications.seed()
+    n += app.modules.mail.seed()
     n
 }
 
@@ -52,5 +93,8 @@ pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.S
     if rid >= 200u32 && rid < 300u32 { return app.modules.teams.handle(mut req) }
     if rid >= 300u32 && rid < 400u32 { return app.modules.notes.handle(mut req) }
     if rid >= 400u32 && rid < 500u32 { return app.modules.posts.handle(mut req) }
+    if rid >= 500u32 && rid < 600u32 { return app.modules.passkeys.handle(mut req) }
+    if rid >= 700u32 && rid < 800u32 { return app.modules.notifications.handle(mut req) }
+    if rid >= 800u32 && rid < 900u32 { return app.modules.mail.handle(mut req) }
     app.ui.error_page(404u16, "Not found", "The page does not exist.")
 }

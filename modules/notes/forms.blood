@@ -5,13 +5,21 @@ namespace app.modules.notes
 priv const TITLE_MAX: u64 = 120u64
 priv const BODY_MAX: u64 = 10_000u64
 
-/// Reads the urlencoded note form body (`title`, `body`) from a POST request.
+/// Reads one urlencoded field from a POST body (`""` when absent).
+priv fn read_field(req: http.Request, key: str) -> str {
+    let raw = std.text.from_utf8_lossy(req.body_bytes())
+    let pairs = http.Form.parse(raw)
+    http.Form.get_cloned(pairs, key) ?? ""
+}
+
+/// Reads the urlencoded note form body (`title`, `body`, `team_id`) from a POST request.
 priv fn read_draft(req: http.Request) -> NoteDraft {
     let raw = std.text.from_utf8_lossy(req.body_bytes())
     let pairs = http.Form.parse(raw)
     NoteDraft {
         title: http.Form.get_cloned(pairs, "title") ?? "",
         body: http.Form.get_cloned(pairs, "body") ?? "",
+        team_id: http.Form.get_cloned(pairs, "team_id") ?? "",
     }
 }
 
@@ -27,23 +35,6 @@ priv fn normalize_newlines(raw: str) -> str {
     raw.replace("\r\n", "\n").replace("\r", "\n")
 }
 
-/// Validates a note draft: title 1..120 characters and body 1..10000 characters after
-/// trimming outer whitespace and normalizing newlines. Lengths count Unicode scalar values.
-/// Returns the stored (trimmed, normalized) text or per-field messages.
-priv fn validate_draft(draft: NoteDraft) -> Result<ValidatedNote, NoteErrors> {
-    let title = draft.title.trim()
-    let body = normalize_newlines(draft.body).trim()
-    let errors = NoteErrors {
-        title: title_error(title),
-        body: body_error(body),
-    }
-    if errors_valid(errors) {
-        .Ok(ValidatedNote { title: title, body: body })
-    } else {
-        .Err(errors)
-    }
-}
-
 priv fn title_error(title: str) -> str {
     let n = std.text.char_count(title)
     if n == 0u64 { return "Title is required." }
@@ -56,4 +47,42 @@ priv fn body_error(body: str) -> str {
     if n == 0u64 { return "Body is required." }
     if n > BODY_MAX { return "Body must be ${BODY_MAX} characters or fewer." }
     ""
+}
+
+/// Validates a create submission: title 1..120 chars, body 1..10000 chars (after trimming
+/// outer whitespace and normalizing newlines), and the visibility team against current
+/// membership. `team_id` "" means Personal and needs no membership.
+priv fn validate_create(draft: NoteDraft, actor: app.authz.Actor, gate: app.authz.Gate) -> Result<ValidatedNote, NoteErrors> needs { sql.Db } {
+    let title = draft.title.trim()
+    let body = normalize_newlines(draft.body).trim()
+    let (team_id, team_problem) = match authorize_visibility(actor, draft.team_id, gate) {
+        .Ok(resolved) => (resolved, ""),
+        .Err(message) => ("", message),
+    }
+    let errors = NoteErrors {
+        title: title_error(title),
+        body: body_error(body),
+        team: team_problem,
+    }
+    if !errors_valid(errors) { return .Err(errors) }
+    .Ok(ValidatedNote { title: title, body: body, team_id: team_id })
+}
+
+/// Validates an update submission. Visibility is fixed for personal notes and notes in an
+/// existing team; only orphaned team notes may change visibility (to Personal or another team
+/// the editor belongs to).
+priv fn validate_update(draft: NoteDraft, note: Note, actor: app.authz.Actor, gate: app.authz.Gate) -> Result<ValidatedNote, NoteErrors> needs { sql.Db } {
+    let title = draft.title.trim()
+    let body = normalize_newlines(draft.body).trim()
+    let (team_id, team_problem) = match edit_team_id(actor, note, draft.team_id, gate) {
+        .Ok(resolved) => (resolved, ""),
+        .Err(message) => ("", message),
+    }
+    let errors = NoteErrors {
+        title: title_error(title),
+        body: body_error(body),
+        team: team_problem,
+    }
+    if !errors_valid(errors) { return .Err(errors) }
+    .Ok(ValidatedNote { title: title, body: body, team_id: team_id })
 }

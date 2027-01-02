@@ -55,6 +55,10 @@ pub struct NavItem {
 /// "/notes/42" also marks "/notes" active. `user` is the signed-in user, if any.
 pub fn page(title: str, user: Option<app.identity.User>, active: str, body: (mut web.View<()>) -> ()) -> http.Response {
     let signed_in = user is .Some(_)
+    let show_verify_banner = match user {
+        .Some(account) => account.email_verified_at == 0i64 && active != "/verify-email",
+        .None => false,
+    }
     let nav = app.modules.nav(signed_in)
     let auth_enabled = app.modules.AUTH_ENABLED
     let head = web.Head {
@@ -75,6 +79,17 @@ pub fn page(title: str, user: Option<app.identity.User>, active: str, body: (mut
             v.attr("id", "main")
             v.attr("class", "container page-shell")
             v.attr("tabindex", "-1")
+            if show_verify_banner {
+                v.el("div") { v =>
+                    v.attr("class", "alert alert-warning verify-banner")
+                    v.el("span") { v => v.text("Your email address is not verified yet. Verify it to unlock all features.") }
+                    v.el("a") { v =>
+                        v.attr("href", "/verify-email")
+                        v.attr("class", "btn btn-sm btn-secondary")
+                        v.text("Verify email")
+                    }
+                }
+            }
             body(mut v)
         }
         draw_footer(mut v)
@@ -319,6 +334,27 @@ pub fn hidden(mut v: web.View<()>, name: str, value: str) {
         v.attr("name", name.clone())
         v.attr("value", value.clone())
     }
+}
+
+/// Renders the branded error page for a denied authorization Decision. Use with Gate.authorize:
+///   let decision = gate.authorize(actor, app.authz.UPDATE, resource)
+///   if !decision.allowed { return app.ui.denied(decision, "Only the owner can update this.") }
+pub fn denied(decision: app.authz.Decision, fallback: str) -> http.Response {
+    if decision.status == 404u16 {
+        error_page(404u16, "Not found", fallback)
+    } else if decision.status == 403u16 {
+        error_page(403u16, "Forbidden", fallback)
+    } else {
+        error_page(decision.status, "Not allowed", fallback)
+    }
+}
+
+pub fn forbidden(message: str) -> http.Response {
+    error_page(403u16, "Forbidden", message)
+}
+
+pub fn not_found(message: str) -> http.Response {
+    error_page(404u16, "Not found", message)
 }
 
 /// Standalone error document (Tier Static) with a seal stamp, title, message and a way home.

@@ -1,0 +1,447 @@
+/// HTTP handlers for the passkeys module. Handlers catch SQL, crypto, store, and random
+/// failures and answer with generic JSON or HTML errors; credential IDs, assertions,
+/// challenges, and email addresses are never logged.
+namespace app.modules.passkeys
+
+// --- JSON and page response helpers --------------------------------------------------
+
+priv fn json_error(status: u16, code: str, message: str) -> http.Response {
+    http.Response.json(status, ErrorResponse { error: code.clone(), message: message.clone() })
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn json_value<T: std.Json>(value: T) -> http.Response {
+    http.Response.json(200u16, value)
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn json_redirect(redirect: str, cookie: Option<str>) -> http.Response {
+    let base = http.Response.json(200u16, RedirectResponse { redirect: redirect.clone() })
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+    match cookie {
+        .Some(header) => base.with_header("Set-Cookie", header),
+        .None => base,
+    }
+}
+
+priv fn json_csrf_error() -> http.Response {
+    json_error(403u16, "csrf_rejected", "The request could not be verified. Refresh the page and try again.")
+}
+
+priv fn json_origin_error() -> http.Response {
+    json_error(403u16, "origin_mismatch", "This request came from an unexpected site address. Refresh the page and try again.")
+}
+
+priv fn json_not_configured() -> http.Response {
+    json_error(503u16, "not_configured", "Passkeys are not configured for this site yet.")
+}
+
+priv fn json_rate_limited() -> http.Response {
+    json_error(429u16, "rate_limited", "Too many attempts. Wait a few minutes and try again.")
+}
+
+priv fn json_server_error() -> http.Response {
+    json_error(500u16, "server_error", "We could not complete that request. Please try again.")
+}
+
+priv fn json_invalid_request() -> http.Response {
+    json_error(400u16, "invalid_request", "The passkey request was not valid. Refresh the page and try again.")
+}
+
+priv fn json_signin_failed() -> http.Response {
+    json_error(401u16, "sign_in_failed", "Passkey sign-in could not be completed. Try again or sign in with your password.")
+}
+
+priv fn json_registration_failed() -> http.Response {
+    json_error(401u16, "registration_failed", "Passkey registration could not be completed. Try again.")
+}
+
+priv fn generic_error_page() -> http.Response {
+    app.ui.error_page(500u16, "Something went wrong", "We could not complete that request. Please try again.")
+}
+
+priv fn passkey_not_found_page() -> http.Response {
+    app.ui.error_page(404u16, "Passkey not found", "The passkey does not exist.")
+}
+
+/// Loads the passkey row and asks the generated authorization Gate whether the ability is
+/// allowed for the account. Foreign and missing rows both deny; SQL failures surface as 500.
+priv fn gate_owned_passkey(account: app.identity.User, passkey_id: str, ability: str) -> Result<bool, http.Response> needs { sql.Db } {
+    let found: Result<Option<web.auth.Passkey>, sql.Error> = try { web.auth.sql.get_passkey(passkey_id.clone())? }
+    let maybe = match found {
+        .Ok(row) => row,
+        .Err(_) => return .Err(generic_error_page()),
+    }
+    let .Some(pk) = maybe else { return .Ok(false) }
+    let resource = app.authz.Resource.owned("passkey", passkey_id.clone(), pk.user_id.clone())
+    let actor = app.authz.Actor.from_user(account)
+    .Ok(app.modules.gate().allows(actor, ability, resource))
+}
+
+/// Maps a Relying Party failure to a JSON error response (POST ceremonies).
+priv fn rp_for_json(req: http.Request, require_origin: bool) -> Result<web.auth.RelyingParty, http.Response> needs { app.config.AppConfig } {
+    let resolved = resolve_rp(req, require_origin)
+    match resolved {
+        .Ok(rp) => .Ok(rp.clone()),
+        .Err(.InvalidConfig) => .Err(json_not_configured()),
+        .Err(.OriginMismatch) => .Err(json_origin_error()),
+    }
+}
+
+/// Maps a Relying Party failure to an HTML error page (sign-in page).
+priv fn rp_for_page(req: http.Request, require_origin: bool) -> Result<web.auth.RelyingParty, http.Response> needs { app.config.AppConfig } {
+    let resolved = resolve_rp(req, require_origin)
+    match resolved {
+        .Ok(rp) => .Ok(rp.clone()),
+        .Err(.InvalidConfig) => .Err(app.ui.error_page(503u16, "Passkeys are not configured", "Set APP_URL to this site's public origin to enable passkey sign-in.")),
+        .Err(.OriginMismatch) => .Err(app.ui.error_page(400u16, "Site address not allowed", "Passkeys are only available from the site's configured address.")),
+    }
+}
+
+// --- request parsing -----------------------------------------------------------------
+
+priv fn form_pairs(req: http.Request) -> Vec<(str, str)> {
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    http.Form.parse(body)
+}
+
+priv fn field(pairs: [(str, str)], key: str) -> str {
+    http.Form.get_cloned(pairs, key) ?? ""
+}
+
+/// Reads one query-string value from a GET request (`""` when absent or undecodable).
+priv fn query_value(req: http.Request, key: str) -> str {
+    let raw = std.text.from_utf8_lossy(req.query())
+    let pairs = http.Form.parse(raw)
+    http.Form.get_cloned(pairs, key) ?? ""
+}
+
+priv fn query_flag(req: http.Request, name: str, value: str) -> bool {
+    let query = std.text.from_utf8_lossy(req.query())
+    let parts = query.split("&")
+    for i in 0..parts.len() {
+        if parts[i] == "${name}=${value}" { return true }
+    }
+    false
+}
+
+/// Decodes a bounded JSON body, returning the shared 413/400 JSON errors on failure.
+priv fn read_json<T: std.Json>(req: http.Request, max_bytes: u64) -> Result<T, http.Response> {
+    if req.body_bytes().len() > max_bytes {
+        return .Err(json_error(413u16, "payload_too_large", "The passkey request was too large."))
+    }
+    let raw = std.text.from_utf8_lossy(req.body_bytes())
+    let decoded = std.json.decode<T>(raw) catch { _ => return .Err(json_invalid_request()) }
+    .Ok(decoded)
+}
+
+// --- identity, sessions, and trusted-proxy keys ---------------------------------------
+
+/// Resolves the signed-in, verified user for a JSON management endpoint. Auth/CSRF/verified
+/// guard failures are translated into JSON errors so fetch() can display them.
+priv fn guard_api_user(req: http.Request) -> Result<app.identity.User, http.Response> needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Ok(account) => .Ok(account),
+        .Err(resp) => {
+            if resp.status == 303u16 {
+                let loc = resp.header("Location") ?? ""
+                if loc == "/verify-email" {
+                    return .Err(json_error(403u16, "email_not_verified", "Verify your email address before adding or managing passkeys."))
+                }
+                return .Err(json_error(401u16, "unauthenticated", "Sign in again to manage your passkeys."))
+            }
+            if resp.status == 403u16 {
+                return .Err(json_error(403u16, "forbidden", "The request could not be verified. Refresh the page and try again."))
+            }
+            return .Err(json_server_error())
+        },
+    }
+}
+
+/// Trusted-proxy client IP bucket for rate limiting (`X-Forwarded-For` only when
+/// TRUST_FORWARDED_HOST=1, matching web.http.check_csrf's trust model). The token must look
+/// like an IPv4/IPv6 literal and is stored only as a SHA-256 hash, never in plaintext.
+priv fn client_ip_key(req: http.Request) -> Option<str> needs { app.config.AppConfig } {
+    if !app.config.AppConfig.trust_forwarded_host() { return .None }
+    let raw = req.header("X-Forwarded-For") ?? ""
+    let parts = raw.split(",")
+    if parts.len() == 0u64 { return .None }
+    let token = parts[0u64].trim().clone()
+    if token.is_empty() || token.len() > 45u64 { return .None }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '.' || b == ':'
+        if !ok { return .None }
+    }
+    let digest = web.auth.hash_token("passkeys|ip|${lower_ascii(token)}")
+    .Some("ip:${digest}")
+}
+
+/// Mints a full human session for a verified passkey sign-in. Any session cookie presented
+/// with this request is revoked first (session rotation on privilege use). Uses the core
+/// identity helper so the new session records trusted-proxy IP / user agent / created /
+/// last_seen metadata and shares sliding idle + absolute TTLs with password sessions.
+priv fn start_session(req: http.Request, user_id: str) -> Option<str> needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let old_id = match app.identity.current_principal(req) {
+        .Some(principal) => principal.session_id.clone(),
+        .None => "".clone(),
+    }
+    let issued: Result<app.identity.SessionIssue, web.auth.Error> = try { app.identity.rotate_session(req, user_id, old_id)? }
+    match issued {
+        .Ok(issue) => .Some(issue.token_raw),
+        .Err(_) => .None,
+    }
+}
+
+/// Sends a mandatory security alert through the notifications module (always in-app; email
+/// when the mail module has a configured transport). Action path is the passkeys page.
+/// Failures are swallowed so an alert problem never blocks a completed passkey change.
+priv fn notify_security_event(req: http.Request, user_id: str, kind: str, title: str, body: str) needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    app.modules.auth.audit_event(req, user_id.clone(), kind.clone(), "ok")
+    let _ = app.modules.notifications.notify_security(req, user_id.clone(), kind.clone(), title.clone(), body.clone(), "/passkeys")
+}
+
+priv fn load_passkeys(account_id: str) -> Result<Vec<web.auth.Passkey>, http.Response> needs { sql.Db } {
+    let loaded: Result<Vec<web.auth.Passkey>, sql.Error> = try { web.auth.sql.list_user_passkeys(account_id)? }
+    match loaded {
+        .Ok(passkeys) => .Ok(passkeys),
+        .Err(_) => .Err(generic_error_page()),
+    }
+}
+
+/// Re-renders the management page with an inline error after an invalid rename/delete.
+priv fn manage_rerender(account: app.identity.User, error_msg: str, status: u16) -> http.Response needs { sql.Db } {
+    let passkeys = match load_passkeys(account.id.clone()) {
+        .Ok(found) => found,
+        .Err(resp) => return resp,
+    }
+    page_manage(account, passkeys, error_msg, "", status)
+}
+
+// --- GET pages ------------------------------------------------------------------------
+
+/// GET /passkeys/sign-in: guest page; signed-in users go to management.
+priv fn handle_signin_page(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    if app.identity.signed_in(req) { return web.http.see_other("/passkeys") }
+    match rp_for_page(req, false) {
+        .Err(resp) => return resp,
+        .Ok(_) => (),
+    }
+    let raw_email = query_value(req, "email").trim().clone()
+    let email = if raw_email.len() <= 254u64 { raw_email } else { "".clone() }
+    page_signin(email)
+}
+
+/// GET /passkeys: signed-in, verified management page listing owned passkeys.
+priv fn handle_manage_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let account = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(resp) => return resp,
+    }
+    let passkeys = match load_passkeys(account.id.clone()) {
+        .Ok(found) => found,
+        .Err(resp) => return resp,
+    }
+    let notice: str = if query_flag(req, "added", "1") {
+        "Passkey added. You can now sign in with it.".clone()
+    } else if query_flag(req, "renamed", "1") {
+        "Passkey renamed.".clone()
+    } else if query_flag(req, "deleted", "1") {
+        "Passkey deleted.".clone()
+    } else {
+        "".clone()
+    }
+    page_manage(account, passkeys, "", notice, 200u16)
+}
+
+// --- sign-in JSON endpoints -----------------------------------------------------------
+
+/// POST /passkeys/sign-in/options: guest JSON endpoint, CSRF protected, returns WebAuthn
+/// request options. A blank email starts discoverable authentication.
+priv fn handle_signin_options(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, app.config.AppConfig } {
+    if !web.http.check_csrf(req, "", app.config.AppConfig.trust_forwarded_host()) { return json_csrf_error() }
+    let rp = match rp_for_json(req, true) {
+        .Ok(rp) => rp,
+        .Err(resp) => return resp,
+    }
+    let payload = if req.body_bytes().len() == 0u64 {
+        SignInOptionsRequest { email: "" }
+    } else {
+        match read_json<SignInOptionsRequest>(req, SIGNIN_JSON_MAX) {
+            .Ok(parsed) => parsed,
+            .Err(resp) => return resp,
+        }
+    }
+    let raw_email = payload.email.trim().clone()
+    if raw_email.len() > 254u64 {
+        return json_error(400u16, "invalid_email", "Enter a valid email address, or leave it blank.")
+    }
+    let ip_key = client_ip_key(req)
+    let now = app.identity.now_ms()
+    match begin_signin(rp, payload.email.clone(), ip_key, now) {
+        .Started(options) => json_value(options),
+        .RateLimited => json_rate_limited(),
+        .Server => json_server_error(),
+    }
+}
+
+/// POST /passkeys/sign-in/verify: verifies the assertion, advances the sign count, mints a
+/// full session, sets the HttpOnly session cookie, and returns `{"redirect":"/dashboard"}`.
+priv fn handle_signin_verify(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    if !web.http.check_csrf(req, "", app.config.AppConfig.trust_forwarded_host()) { return json_csrf_error() }
+    let rp = match rp_for_json(req, true) {
+        .Ok(rp) => rp,
+        .Err(resp) => return resp,
+    }
+    let assertion = match read_json<web.auth.AuthenticationResponse>(req, SIGNIN_JSON_MAX) {
+        .Ok(parsed) => parsed,
+        .Err(resp) => return resp,
+    }
+    let ip_key = client_ip_key(req)
+    let now = app.identity.now_ms()
+    match complete_signin(rp, assertion, ip_key, now) {
+        .Verified(account) => {
+            app.modules.auth.audit_event(req, account.id.clone(), "passkey_login", "ok")
+            let token_raw = match start_session(req, account.id.clone()) {
+                .Some(raw) => raw,
+                .None => return json_server_error(),
+            }
+            match web.http.session_cookie_header(token_raw, app.config.AppConfig.cookie_options()) {
+                .Some(header) => json_redirect("/dashboard", .Some(header)),
+                .None => json_server_error(),
+            }
+        },
+        .Failed => {
+            app.modules.auth.audit_event(req, "".clone(), "passkey_login_failed", "fail")
+            json_signin_failed()
+        },
+        .RateLimited => json_rate_limited(),
+        .Server => json_server_error(),
+    }
+}
+
+// --- registration JSON endpoints ------------------------------------------------------
+
+/// POST /passkeys/register/options: signed-in + verified + CSRF + current password, then
+/// begins registration and returns WebAuthn creation options.
+priv fn handle_register_options(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let account = match guard_api_user(req) {
+        .Ok(user) => user,
+        .Err(resp) => return resp,
+    }
+    let rp = match rp_for_json(req, true) {
+        .Ok(rp) => rp,
+        .Err(resp) => return resp,
+    }
+    let payload = match read_json<RegisterOptionsRequest>(req, SIGNIN_JSON_MAX) {
+        .Ok(parsed) => parsed,
+        .Err(resp) => return resp,
+    }
+    let problem = label_problem(payload.label.clone())
+    if !problem.is_empty() { return json_error(400u16, "invalid_label", problem) }
+    let password = if !payload.password.is_empty() { payload.password.clone() } else { payload.current_password.clone() }
+    let ip_key = client_ip_key(req)
+    let now = app.identity.now_ms()
+    match confirm_current_password(account.clone(), password, ip_key, now) {
+        .Required => return json_error(400u16, "password_required", "Enter your current password to add a passkey."),
+        .Incorrect => return json_error(403u16, "invalid_password", "Your current password is incorrect."),
+        .RateLimited => return json_rate_limited(),
+        .Ok => (),
+    }
+    match begin_registration_ceremony(rp, account.clone(), ip_key, now) {
+        .Started(options) => json_value(options),
+        .LimitReached => json_error(400u16, "passkey_limit", "You can add up to 20 passkeys to an account."),
+        .RateLimited => json_rate_limited(),
+        .Server => json_server_error(),
+    }
+}
+
+/// POST /passkeys/register/verify: verifies the attestation against the signed-in user's
+/// single-use challenge, stores the passkey, and returns `{"redirect":"/passkeys?added=1"}`.
+priv fn handle_register_verify(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let account = match guard_api_user(req) {
+        .Ok(user) => user,
+        .Err(resp) => return resp,
+    }
+    let rp = match rp_for_json(req, true) {
+        .Ok(rp) => rp,
+        .Err(resp) => return resp,
+    }
+    let payload = match read_json<RegisterVerifyRequest>(req, REGISTER_JSON_MAX) {
+        .Ok(parsed) => parsed,
+        .Err(resp) => return resp,
+    }
+    let problem = label_problem(payload.label.clone())
+    if !problem.is_empty() { return json_error(400u16, "invalid_label", problem) }
+    let now = app.identity.now_ms()
+    let clean = clean_label(payload.label.clone())
+    let outcome = complete_registration(rp, account.clone(), clean.clone(), payload.response.clone(), now)
+    match outcome {
+        .Created => {
+            notify_security_event(req, account.id.clone(), "passkey_added", "Passkey added", "A new passkey named \"${clean}\" was added to your account.")
+            json_redirect("/passkeys?added=1", .None)
+        },
+        .Failed => {
+            record_attempt(register_key(account.id.clone()), now)
+            json_registration_failed()
+        },
+        .Duplicate => json_error(409u16, "credential_exists", "This passkey is already registered."),
+        .Server => json_server_error(),
+    }
+}
+
+// --- management form POSTs ------------------------------------------------------------
+
+/// POST /passkeys/{id}/rename: owner-scoped rename of one passkey (CSRF via guard).
+priv fn handle_rename(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let account = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(resp) => return resp,
+    }
+    let pairs = form_pairs(req)
+    let raw_label = field(pairs, "label")
+    let problem = label_problem(raw_label.clone())
+    if !problem.is_empty() { return manage_rerender(account, problem, 422u16) }
+    let passkey_id = req.param(0u64) ?? ""
+    if passkey_id.is_empty() { return passkey_not_found_page() }
+    let allowed = match gate_owned_passkey(account.clone(), passkey_id.clone(), app.authz.UPDATE) {
+        .Ok(ok) => ok,
+        .Err(resp) => return resp,
+    }
+    if !allowed { return passkey_not_found_page() }
+    let renamed = web.auth.sql.rename_passkey(account.id.clone(), passkey_id.clone(), clean_label(raw_label.clone())) catch { _ => return generic_error_page() }
+    if !renamed { return passkey_not_found_page() }
+    let clean = clean_label(raw_label.clone())
+    notify_security_event(req, account.id.clone(), "passkey_renamed", "Passkey renamed", "A passkey on your account was renamed to \"${clean}\".")
+    web.http.see_other("/passkeys?renamed=1")
+}
+
+/// POST /passkeys/{id}/delete: owner-scoped delete after the `confirm=delete` field check.
+priv fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let account = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(resp) => return resp,
+    }
+    let pairs = form_pairs(req)
+    let confirm = field(pairs, "confirm")
+    if confirm != "delete" {
+        return manage_rerender(account, "Confirm that you want to delete this passkey.", 422u16)
+    }
+    let passkey_id = req.param(0u64) ?? ""
+    if passkey_id.is_empty() { return passkey_not_found_page() }
+    let allowed = match gate_owned_passkey(account.clone(), passkey_id.clone(), app.authz.DELETE) {
+        .Ok(ok) => ok,
+        .Err(resp) => return resp,
+    }
+    if !allowed { return passkey_not_found_page() }
+    let deleted = web.auth.sql.delete_passkey(account.id.clone(), passkey_id.clone()) catch { _ => return generic_error_page() }
+    if !deleted { return passkey_not_found_page() }
+    notify_security_event(req, account.id.clone(), "passkey_removed", "Passkey removed", "A passkey was removed from your account. If this was not you, change your password and review your passkeys.")
+    web.http.see_other("/passkeys?deleted=1")
+}

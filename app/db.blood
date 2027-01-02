@@ -8,15 +8,30 @@ priv fn core_migrations() -> Vec<sql.Migration> {
             name: "create_users",
             up: "CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, email_verified_at BIGINT NOT NULL DEFAULT 0, created_at_ms BIGINT NOT NULL)",
         },
+        sql.Migration {
+            version: 9201i64,
+            name: "create_auth_session_meta",
+            up: "CREATE TABLE IF NOT EXISTS auth_session_meta (session_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '', ua TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, last_seen_at_ms BIGINT NOT NULL)",
+        },
+        sql.Migration {
+            version: 9202i64,
+            name: "index_auth_session_meta_user",
+            up: "CREATE INDEX IF NOT EXISTS idx_auth_session_meta_user ON auth_session_meta (user_id)",
+        },
     ]
 }
 
+/// All core + module migrations sorted by strictly ascending version. sql.migrate requires
+/// ascending input and rejects pending versions below the highest applied one, so new
+/// migrations for existing modules use a high version band (v0.2: 9000+) rather than
+/// reusing their old module band. Sorting lets core, module, and high-band migrations mix.
 pub fn all_migrations() -> Vec<sql.Migration> {
     let all = core_migrations()
     let module_migrations = app.modules.migrations()
     for i in 0..module_migrations.len() {
         all.push(module_migrations[i].clone())
     }
+    all.sort_by({ (a: sql.Migration, b: sql.Migration) -> std.Ordering => a.version.cmp(b.version) })
     all
 }
 

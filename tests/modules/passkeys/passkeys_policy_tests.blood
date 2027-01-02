@@ -1,0 +1,35 @@
+/// Passkeys native tests: the app.authz ownership policy registered in app.modules.gate().
+namespace tests.modules.passkeys
+
+priv fn policy_user(id: str) -> app.identity.User {
+    app.identity.User {
+        id: id.clone(),
+        name: "Policy User",
+        email: "${id}@example.com",
+        password_hash: "not-used",
+        email_verified_at: 1i64,
+        created_at_ms: 1i64,
+    }
+}
+
+test "passkey gate policy allows owners and treats foreign or guest actors as not found" {
+    let gate = app.modules.gate()
+    let alice = app.authz.Actor.from_user(policy_user("u_alice"))
+    let bob = app.authz.Actor.from_user(policy_user("u_bob"))
+    let guest = app.authz.Actor.guest()
+    let passkey = app.authz.Resource.owned("passkey", "cred-1", "u_alice")
+    assert gate.allows(alice.clone(), app.authz.VIEW, passkey.clone())
+    assert gate.allows(alice.clone(), app.authz.UPDATE, passkey.clone())
+    assert gate.allows(alice.clone(), app.authz.DELETE, passkey.clone())
+    assert gate.denies(bob.clone(), app.authz.VIEW, passkey.clone())
+    let foreign = gate.authorize(bob.clone(), app.authz.UPDATE, passkey.clone())
+    assert !foreign.allowed && foreign.status == 404u16
+    let foreign_delete = gate.authorize(bob, app.authz.DELETE, passkey.clone())
+    assert !foreign_delete.allowed && foreign_delete.status == 404u16
+    let guest_decision = gate.authorize(guest, app.authz.VIEW, passkey.clone())
+    assert !guest_decision.allowed && guest_decision.status == 404u16
+    // Unregistered resource kinds and unowned passkey resources stay closed.
+    assert gate.denies(alice.clone(), app.authz.UPDATE, app.authz.Resource.owned("unknown_kind", "x1", "u_alice"))
+    let unowned = app.authz.Resource.owned("passkey", "cred-2", "")
+    assert gate.denies(alice, app.authz.DELETE, unowned)
+}

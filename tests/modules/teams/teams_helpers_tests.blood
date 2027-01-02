@@ -1,0 +1,182 @@
+/// Tests for the exported teams helper API consumed by other modules (notes).
+namespace tests.modules.teams
+
+test "helper API lists a user's teams sorted by name with roles" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Admin", "bob@example.com")
+        make_user("u_carol", "Carol Member", "carol@example.com")
+        let alice = sign_in("u_alice")?
+        let bob = sign_in("u_bob")?
+        let carol = sign_in("u_carol")?
+        let zeta_path = create_team(alice, "zeta")?
+        let alpha_path = create_team(alice, "Alpha")?
+        let beta_path = create_team(alice, "beta")?
+        let _ = beta_path
+        let _ = create_team(carol, "Carol+Team")?
+        let alpha_id = team_id_of(alpha_path)
+        add_member(alpha_path, alice, bob, "bob@example.com", "admin")?
+        add_member(alpha_path, alice, carol, "carol@example.com", "member")?
+        let choices = app.modules.teams.choices_for_user("u_alice")
+        assert choices.len() == 3u64
+        assert choices[0u64].name == "Alpha"
+        assert choices[0u64].role == "owner"
+        assert choices[0u64].id == alpha_id
+        assert choices[1u64].name == "beta"
+        assert choices[1u64].role == "owner"
+        assert choices[2u64].name == "zeta"
+        assert choices[2u64].role == "owner"
+        let bob_choices = app.modules.teams.choices_for_user("u_bob")
+        assert bob_choices.len() == 1u64
+        assert bob_choices[0u64].id == alpha_id
+        assert bob_choices[0u64].name == "Alpha"
+        assert bob_choices[0u64].role == "admin"
+        let carol_choices = app.modules.teams.choices_for_user("u_carol")
+        assert carol_choices.len() == 2u64
+        assert carol_choices[0u64].name == "Alpha"
+        assert carol_choices[0u64].role == "member"
+        assert carol_choices[1u64].name == "Carol Team"
+        assert carol_choices[1u64].role == "owner"
+        let promote = post_as("http://app.test${alpha_path}/members/u_carol/role", alice, "http://app.test", "role=admin")?
+        assert promote.status == 303u16
+        match app.modules.teams.role_for(alpha_id, "u_carol") {
+            .Some(role) => assert role == "admin",
+            .None => assert false,
+        }
+        let remove = post_as("http://app.test${alpha_path}/members/u_carol/remove", alice, "http://app.test", "confirm=yes")?
+        assert remove.status == 303u16
+        assert app.modules.teams.role_for(alpha_id, "u_carol").is_none()
+        let after_remove = app.modules.teams.choices_for_user("u_carol")
+        assert after_remove.len() == 1u64
+        assert after_remove[0u64].name == "Carol Team"
+        assert app.modules.teams.choices_for_user("u_ghost").len() == 0u64
+        assert app.modules.teams.role_for("missing", "u_alice").is_none()
+        assert app.modules.teams.role_for("", "u_alice").is_none()
+        assert app.modules.teams.role_for(alpha_id, "").is_none()
+        assert app.modules.teams.team_name("missing").is_none()
+        assert app.modules.teams.team_name("").is_none()
+    }
+}
+
+test "helper API tracks team name, renames, and deletions" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Admin", "bob@example.com")
+        make_user("u_carol", "Carol Member", "carol@example.com")
+        let alice = sign_in("u_alice")?
+        let bob = sign_in("u_bob")?
+        let carol = sign_in("u_carol")?
+        let team_path = create_team(alice, "Alpha")?
+        let team_id = team_id_of(team_path)
+        add_member(team_path, alice, bob, "bob@example.com", "admin")?
+        add_member(team_path, alice, carol, "carol@example.com", "member")?
+        match app.modules.teams.team_name(team_id) {
+            .Some(name) => assert name == "Alpha",
+            .None => assert false,
+        }
+        match app.modules.teams.role_for(team_id, "u_alice") {
+            .Some(role) => assert role == "owner",
+            .None => assert false,
+        }
+        match app.modules.teams.role_for(team_id, "u_bob") {
+            .Some(role) => assert role == "admin",
+            .None => assert false,
+        }
+        match app.modules.teams.role_for(team_id, "u_carol") {
+            .Some(role) => assert role == "member",
+            .None => assert false,
+        }
+        assert app.modules.teams.role_for(team_id, "u_ghost").is_none()
+        let rename = post_as("http://app.test${team_path}/rename", alice, "http://app.test", "name=Renamed+Team")?
+        assert rename.status == 303u16
+        match app.modules.teams.team_name(team_id) {
+            .Some(name) => assert name == "Renamed Team",
+            .None => assert false,
+        }
+        let del = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("Renamed Team"))?
+        assert del.status == 303u16
+        assert app.modules.teams.team_name(team_id).is_none()
+        assert app.modules.teams.role_for(team_id, "u_alice").is_none()
+        assert app.modules.teams.choices_for_user("u_alice").len() == 0u64
+        assert app.modules.teams.choices_for_user("u_bob").len() == 0u64
+    }
+}
+
+test "helper API catches SQL failures as empty results or None" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        assert app.modules.teams.choices_for_user("u_alice").len() == 0u64
+        assert app.modules.teams.role_for("team", "u_alice").is_none()
+        assert app.modules.teams.team_name("team").is_none()
+    }
+}
+
+test "exported role helpers gate owner and manager checks" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Admin", "bob@example.com")
+        make_user("u_carol", "Carol Member", "carol@example.com")
+        let alice = sign_in("u_alice")?
+        let bob = sign_in("u_bob")?
+        let carol = sign_in("u_carol")?
+        let team_path = create_team(alice, "Acme")?
+        let team_id = team_id_of(team_path)
+        add_member(team_path, alice, bob, "bob@example.com", "admin")?
+        add_member(team_path, alice, carol, "carol@example.com", "member")?
+        assert app.modules.teams.is_team_owner(team_id, "u_alice")
+        assert !app.modules.teams.is_team_owner(team_id, "u_bob")
+        assert !app.modules.teams.is_team_owner(team_id, "u_carol")
+        assert app.modules.teams.can_manage_team(team_id, "u_alice")
+        assert app.modules.teams.can_manage_team(team_id, "u_bob")
+        assert !app.modules.teams.can_manage_team(team_id, "u_carol")
+        assert !app.modules.teams.can_manage_team(team_id, "u_ghost")
+        assert !app.modules.teams.is_team_owner("missing", "u_alice")
+        assert !app.modules.teams.can_manage_team("missing", "u_alice")
+        assert !app.modules.teams.is_team_owner("", "u_alice")
+        assert !app.modules.teams.can_manage_team(team_id, "")
+        let rename = post_as("http://app.test${team_path}/rename", bob, "http://app.test", "name=Acme+Two")?
+        assert rename.status == 303u16
+        assert app.modules.teams.can_manage_team(team_id, "u_bob")
+        let leave = post_as("http://app.test${team_path}/members/u_bob/remove", bob, "http://app.test", "confirm=yes")?
+        assert leave.status == 303u16
+        assert !app.modules.teams.can_manage_team(team_id, "u_bob")
+        let del = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("Acme Two"))?
+        assert del.status == 303u16
+        assert !app.modules.teams.is_team_owner(team_id, "u_alice")
+        assert !app.modules.teams.can_manage_team(team_id, "u_alice")
+    }
+}

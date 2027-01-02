@@ -1,0 +1,36 @@
+/// Authorization policy for passkey resources (app.authz): only the owner may view, update,
+/// or delete a passkey. Handlers still enforce ownership atomically in SQL
+/// (web.auth.sql.rename_passkey/delete_passkey scope by user_id AND id); the Gate policy gives
+/// one reusable ownership decision and consistent 404s for foreign resources.
+namespace app.modules.passkeys
+
+priv struct PasskeyPolicy {}
+
+/// Owners are allowed; guests, foreign actors, and unowned resources get 404 (not 403),
+/// matching the handler's indistinguishable-from-missing behavior.
+priv fn owner_decision(actor: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision {
+    if actor.is_guest() { return app.authz.not_found() }
+    if r.owner_id.is_empty() { return app.authz.not_found() }
+    if actor.id == r.owner_id { app.authz.allow() } else { app.authz.not_found() }
+}
+
+impl app.authz.Policy for PasskeyPolicy {
+    fn view(actor: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision {
+        owner_decision(actor, r)
+    }
+
+    fn update(actor: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision {
+        owner_decision(actor, r)
+    }
+
+    fn delete(actor: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision {
+        owner_decision(actor, r)
+    }
+}
+
+/// Registers passkey ownership checks with the generated app.modules.gate().
+pub fn register_policies(mut gate: app.authz.Gate) {
+    gate.define("passkey", app.authz.VIEW, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => PasskeyPolicy.view(a, r) })
+    gate.define("passkey", app.authz.UPDATE, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => PasskeyPolicy.update(a, r) })
+    gate.define("passkey", app.authz.DELETE, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => PasskeyPolicy.delete(a, r) })
+}

@@ -1,0 +1,222 @@
+/// Relying Party and origin derivation for WebAuthn ceremonies.
+///
+/// The Relying Party comes from `APP_URL` (scheme/host/port) when configured; otherwise from
+/// the request's `Origin` (POST ceremonies) or `Host` plus request scheme (GET pages). Every
+/// ceremony POST must carry an `Origin` that matches the Relying Party origin exactly, and the
+/// request Host must agree with that origin. Mismatches fail closed before any challenge is
+/// created or consumed.
+namespace app.modules.passkeys
+
+priv enum RpFailure {
+    OriginMismatch
+    InvalidConfig
+}
+
+priv struct Authority {
+    pub host: str
+    pub port: str
+}
+
+priv struct ParsedOrigin {
+    pub scheme: str
+    pub host: str
+    pub port: str
+    pub authority: str
+    pub origin: str
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push_byte(web.to_lower_ascii(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn valid_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253u64 { return false }
+    let label_len: u64 = 0u64
+    let prev_hyphen = false
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == '.' {
+            if label_len == 0u64 || label_len > 63u64 || prev_hyphen { return false }
+            label_len = 0u64
+            prev_hyphen = false
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            label_len += 1u64
+            prev_hyphen = false
+        } else if b == '-' {
+            if label_len == 0u64 { return false }
+            label_len += 1u64
+            prev_hyphen = true
+        } else {
+            return false
+        }
+    }
+    label_len > 0u64 && label_len <= 63u64 && !prev_hyphen
+}
+
+/// Parses a canonical port suffix (digits, no leading zero, 1..=65535).
+priv fn valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5u64 || port.byte(0u64) == '0' { return false }
+    let val: u64 = 0u64
+    for i in 0..port.len() {
+        let b = port.byte(i)
+        if b < '0' || b > '9' { return false }
+        val = val * 10u64 + (b - '0').to_u64()
+    }
+    val >= 1u64 && val <= 65535u64
+}
+
+/// Splits a `host[:port]` authority, lowercasing the host. Rejects IPv6 literals, userinfo,
+/// whitespace, paths, queries, fragments, and invalid labels/ports.
+priv fn parse_authority(raw: str) -> Option<Authority> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 300u64 { return .None }
+    if s.byte(0u64) == '[' { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' { return .None }
+    }
+    let colon_at: Option<u64> = try { .Some(s.find(":")?) } catch { std.NotFound { .. } => .None }
+    let host_raw: str = s.clone()
+    let port: str = "".clone()
+    if colon_at is .Some(at) {
+        host_raw = s[0u64..at].clone()
+        port = s[(at + 1u64)..s.len()].clone()
+        if !valid_port(port.clone()) { return .None }
+    }
+    let host = lower_ascii(host_raw.clone())
+    if !valid_host(host.clone()) { return .None }
+    .Some(Authority { host, port })
+}
+
+/// Canonical `host[:port]` for `a` under `scheme`, dropping default ports.
+priv fn authority_for(scheme: str, a: Authority) -> str {
+    let port = a.port.clone()
+    if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+        port = ""
+    }
+    if port.is_empty() { a.host.clone() } else { "${a.host}:${port}" }
+}
+
+priv fn cut_authority_end(rest: str) -> u64 {
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { return i }
+    }
+    rest.len()
+}
+
+/// Parses an absolute http(s) origin such as `https://app.example` or `http://localhost:8080`.
+priv fn parse_origin(raw: str) -> Option<ParsedOrigin> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 2048u64 { return .None }
+    let sep: Option<u64> = try { .Some(s.find("://")?) } catch { std.NotFound { .. } => .None }
+    let .Some(sep_at) = sep else { return .None }
+    if sep_at == 0u64 { return .None }
+    let scheme = lower_ascii(s[0u64..sep_at].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest = s[(sep_at + 3u64)..s.len()].clone()
+    let cut = cut_authority_end(rest.clone())
+    let authority_raw = rest[0u64..cut].clone()
+    let .Some(auth) = parse_authority(authority_raw) else { return .None }
+    let authority = authority_for(scheme.clone(), Authority { host: auth.host.clone(), port: auth.port.clone() })
+    let port = if authority == auth.host { "".clone() } else { auth.port.clone() }
+    .Some(ParsedOrigin {
+        scheme: scheme.clone(),
+        host: auth.host,
+        port,
+        authority: authority.clone(),
+        origin: "${scheme}://${authority}",
+    })
+}
+
+priv fn first_header_token(req: http.Request, name: str) -> str {
+    match req.header(name) {
+        .Some(raw) => {
+            let parts = raw.split(",")
+            if parts.len() == 0u64 { return "" }
+            parts[0u64].trim().clone()
+        },
+        .None => "".clone(),
+    }
+}
+
+/// Request scheme: `X-Forwarded-Proto` only when a trusted proxy is configured, otherwise
+/// `https` in production and `http` locally.
+priv fn request_scheme(req: http.Request) -> str needs { app.config.AppConfig } {
+    if app.config.AppConfig.trust_forwarded_host() {
+        let proto = lower_ascii(first_header_token(req, "X-Forwarded-Proto"))
+        if proto == "http" || proto == "https" { return proto }
+    }
+    if app.config.AppConfig.env() == "production" { "https".clone() } else { "http".clone() }
+}
+
+/// Host authority the request reached: `X-Forwarded-Host` only when a trusted proxy is
+/// configured, otherwise the `Host` header.
+priv fn request_host_header(req: http.Request) -> str needs { app.config.AppConfig } {
+    if app.config.AppConfig.trust_forwarded_host() {
+        let forwarded = first_header_token(req, "X-Forwarded-Host")
+        if !forwarded.is_empty() { return forwarded }
+    }
+    req.header("Host") ?? ""
+}
+
+/// Derives and validates the Relying Party for this request. `require_origin` must be true
+/// for POST ceremonies; GET pages derive from Host when no Origin is present.
+priv fn resolve_rp(req: http.Request, require_origin: bool) -> Result<web.auth.RelyingParty, RpFailure> needs { app.config.AppConfig } {
+    let configured_name = app.config.AppConfig.app_name().trim().clone()
+    let rp_name = if configured_name.is_empty() { "Herman Blood Starter".clone() } else { configured_name }
+    let app_url = app.config.AppConfig.app_url().trim().clone()
+    let origin_header = req.header("Origin") ?? ""
+    let host_header = request_host_header(req)
+    // Production must configure APP_URL: never derive the Relying Party from Host or
+    // X-Forwarded-Host there (Host-header poisoning would change the RP or cause a DoS).
+    if app_url.is_empty() && app.config.AppConfig.env() == "production" {
+        return .Err(.InvalidConfig)
+    }
+    if !app_url.is_empty() {
+        let .Some(expected) = parse_origin(app_url.clone()) else { return .Err(.InvalidConfig) }
+        let .Some(req_auth) = parse_authority(host_header) else { return .Err(.OriginMismatch) }
+        if authority_for(expected.scheme.clone(), req_auth) != expected.authority { return .Err(.OriginMismatch) }
+        if !origin_header.trim().is_empty() {
+            let .Some(actual) = parse_origin(origin_header) else { return .Err(.OriginMismatch) }
+            if actual.origin != expected.origin { return .Err(.OriginMismatch) }
+        } else if require_origin {
+            return .Err(.OriginMismatch)
+        }
+        let rp = web.auth.RelyingParty { id: expected.host.clone(), name: rp_name, origins: [expected.origin.clone()] }
+        let checked: Result<(), web.auth.WebAuthnError> = try { rp.validate()? }
+        match checked {
+            .Ok(_) => return .Ok(rp),
+            .Err(_) => return .Err(.InvalidConfig),
+        }
+    }
+    let scheme = request_scheme(req)
+    if !origin_header.trim().is_empty() {
+        let .Some(actual) = parse_origin(origin_header) else { return .Err(.OriginMismatch) }
+        let .Some(req_auth) = parse_authority(host_header) else { return .Err(.OriginMismatch) }
+        if authority_for(actual.scheme.clone(), req_auth) != actual.authority { return .Err(.OriginMismatch) }
+        let rp = web.auth.RelyingParty { id: actual.host.clone(), name: rp_name, origins: [actual.origin.clone()] }
+        let checked: Result<(), web.auth.WebAuthnError> = try { rp.validate()? }
+        match checked {
+            .Ok(_) => return .Ok(rp),
+            .Err(_) => return .Err(.InvalidConfig),
+        }
+    }
+    if require_origin { return .Err(.OriginMismatch) }
+    let .Some(req_auth) = parse_authority(host_header) else { return .Err(.OriginMismatch) }
+    let authority = authority_for(scheme.clone(), Authority { host: req_auth.host.clone(), port: req_auth.port.clone() })
+    let rp = web.auth.RelyingParty {
+        id: req_auth.host.clone(),
+        name: rp_name,
+        origins: ["${scheme}://${authority}"],
+    }
+    let checked: Result<(), web.auth.WebAuthnError> = try { rp.validate()? }
+    match checked {
+        .Ok(_) => .Ok(rp),
+        .Err(_) => .Err(.InvalidConfig),
+    }
+}

@@ -1,5 +1,6 @@
-/// SQL helpers for the auth module tables (login attempts, password resets) and the core
-/// users / auth_sessions tables. Every read helper degrades to a safe default on SQL failure.
+/// SQL helpers for the auth module tables (login attempts, password resets, email
+/// verifications, TOTP, recovery codes, 2FA challenges, action throttles) and the core
+/// users / auth_sessions tables. Read helpers degrade to safe defaults on SQL failure.
 namespace app.modules.auth
 
 @derive(sql.Row)
@@ -12,9 +13,50 @@ priv struct ResetRow {
     pub used_at_ms: i64,
 }
 
+@derive(sql.Row)
+priv struct VerifyRow {
+    pub id: str,
+    pub user_id: str,
+    pub email: str,
+    pub token_hash: str,
+    pub next_path: str,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub used_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct TwoFactorRow {
+    pub user_id: str,
+    pub secret: str,
+    pub enabled: i64,
+    pub last_used_step: i64,
+    pub created_at_ms: i64,
+    pub enabled_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct ChallengeRow {
+    pub id: str,
+    pub user_id: str,
+    pub token_hash: str,
+    pub next_path: str,
+    pub attempts: i64,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub consumed_at_ms: i64,
+}
+
 priv const LOGIN_WINDOW_MS: i64 = 600_000i64
 priv const LOGIN_MAX_FAILURES: i64 = 10i64
 priv const RESET_TTL_MS: i64 = 1_800_000i64
+priv const VERIFY_TTL_MS: i64 = 86_400_000i64
+priv const CHALLENGE_TTL_MS: i64 = 600_000i64
+priv const RESEND_WINDOW_MS: i64 = 60_000i64
+priv const ACTION_PRUNE_MS: i64 = 3_600_000i64
+priv const TWO_FACTOR_MAX_ATTEMPTS: i64 = 5i64
+priv const TWO_FACTOR_FAIL_MAX: i64 = 10i64
+priv const TWO_FACTOR_FAIL_WINDOW_MS: i64 = 600_000i64
 
 // --- login throttling ----------------------------------------------------------------
 
@@ -37,6 +79,31 @@ priv fn clear_login_failures(email: str) needs { sql.Db } {
     let _ = sql"DELETE FROM auth_login_attempts WHERE email = ${email}".exec() catch { _ => 0i64 }
 }
 
+// --- generic per-action throttles ----------------------------------------------------
+
+priv fn throttle_count(action: str, subject: str, window_ms: i64, now_ms: i64) -> i64 needs { sql.Db } {
+    let cutoff = now_ms - window_ms
+    sql"SELECT COUNT(*) AS n FROM auth_action_throttles WHERE action = ${action} AND subject = ${subject} AND at_ms > ${cutoff}".scalar<i64>() catch { _ => 0i64 }
+}
+
+priv fn throttle_recent(action: str, subject: str, window_ms: i64, now_ms: i64) -> bool needs { sql.Db } {
+    throttle_count(action, subject, window_ms, now_ms) > 0i64
+}
+
+priv fn throttle_blocked(action: str, subject: str, window_ms: i64, max_count: i64, now_ms: i64) -> bool needs { sql.Db } {
+    throttle_count(action, subject, window_ms, now_ms) >= max_count
+}
+
+priv fn throttle_record(action: str, subject: str, now_ms: i64) needs { sql.Db } {
+    let _ = sql"INSERT INTO auth_action_throttles (action, subject, at_ms) VALUES (${action}, ${subject}, ${now_ms})".exec() catch { _ => 0i64 }
+    let cutoff = now_ms - ACTION_PRUNE_MS
+    let _ = sql"DELETE FROM auth_action_throttles WHERE at_ms <= ${cutoff}".exec() catch { _ => 0i64 }
+}
+
+priv fn throttle_clear(action: str, subject: str) needs { sql.Db } {
+    let _ = sql"DELETE FROM auth_action_throttles WHERE action = ${action} AND subject = ${subject}".exec() catch { _ => 0i64 }
+}
+
 // --- users ---------------------------------------------------------------------------
 
 priv fn insert_user(id: str, name: str, email: str, password_hash: str, email_verified_at: i64, created_at_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -49,6 +116,10 @@ priv fn update_user_profile(user_id: str, name: str, email: str, email_verified_
 
 priv fn update_user_password(user_id: str, password_hash: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"UPDATE users SET password_hash = ${password_hash} WHERE id = ${user_id}".exec()?
+}
+
+priv fn set_email_verified(user_id: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE users SET email_verified_at = ${now_ms} WHERE id = ${user_id}".exec()?
 }
 
 /// Counts unexpired sessions for `user_id`; used only for the account summary.
@@ -82,3 +153,131 @@ priv fn purge_password_resets(user_id: str) needs { sql.Db } {
     let _ = sql"DELETE FROM auth_password_resets WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
 }
 
+// --- email verification --------------------------------------------------------------
+
+/// Replaces outstanding verification tokens for the user with one fresh hashed token.
+priv fn create_email_verification(id: str, user_id: str, email: str, token_hash: str, next_path: str, now_ms: i64) -> bool needs { sql.Db } {
+    let _ = sql"DELETE FROM auth_email_verifications WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+    let expires_at_ms = now_ms + VERIFY_TTL_MS
+    let inserted = sql"INSERT INTO auth_email_verifications (id, user_id, email, token_hash, next_path, created_at_ms, expires_at_ms, used_at_ms) VALUES (${id}, ${user_id}, ${email}, ${token_hash}, ${next_path}, ${now_ms}, ${expires_at_ms}, ${0i64})".exec() catch { _ => return false }
+    inserted > 0i64
+}
+
+priv fn find_email_verification(token_hash: str, now_ms: i64) -> Option<VerifyRow> needs { sql.Db } {
+    let found: Option<VerifyRow> = sql"SELECT id, user_id, email, token_hash, next_path, created_at_ms, expires_at_ms, used_at_ms FROM auth_email_verifications WHERE token_hash = ${token_hash}".query_opt<VerifyRow>() catch { _ => return .None }
+    let .Some(row) = found else { return .None }
+    if !web.auth.ct_eq_str(row.token_hash, token_hash) { return .None }
+    if row.used_at_ms != 0i64 || now_ms >= row.expires_at_ms { return .None }
+    .Some(row)
+}
+
+priv fn consume_email_verification(id: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE auth_email_verifications SET used_at_ms = ${now_ms} WHERE id = ${id} AND used_at_ms = 0".exec()?
+}
+
+priv fn purge_email_verifications(user_id: str) needs { sql.Db } {
+    let _ = sql"DELETE FROM auth_email_verifications WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+}
+
+// --- TOTP secrets + recovery codes ---------------------------------------------------
+
+priv fn load_two_factor(user_id: str) -> Option<TwoFactorRow> needs { sql.Db, app.config.AppConfig } {
+    let found = sql"SELECT user_id, secret, enabled, last_used_step, created_at_ms, enabled_at_ms FROM auth_two_factor WHERE user_id = ${user_id}".query_opt<TwoFactorRow>() catch { _ => return .None }
+    let .Some(row) = found else { return .None }
+    // Secrets are AES-256-GCM encrypted at rest (v1.<nonce>.<sealed>); fail closed on a
+    // legacy plaintext row, wrong key, or tampered ciphertext.
+    let decrypted = decrypt_totp_secret(user_id, row.secret.clone())
+    let .Some(plain) = decrypted else { return .None }
+    let out = row.clone()
+    out.secret = plain
+    .Some(out)
+}
+
+priv fn two_factor_enabled(user_id: str) -> bool needs { sql.Db, app.config.AppConfig } {
+    match load_two_factor(user_id) {
+        .Some(row) => row.enabled != 0i64 && !row.secret.is_empty(),
+        .None => false,
+    }
+}
+
+/// Stores (or replaces) a pending, not-yet-enabled TOTP secret. Returns false if enabled.
+priv fn save_pending_totp_secret(user_id: str, secret: str, now_ms: i64) -> bool needs { sql.Db, std.sys.Random, app.config.AppConfig } {
+    match load_two_factor(user_id) {
+        .Some(row) => { if row.enabled != 0i64 { return false } },
+        .None => {},
+    }
+    let _ = sql"DELETE FROM auth_two_factor WHERE user_id = ${user_id} AND enabled = 0".exec() catch { _ => 0i64 }
+    let encrypted = encrypt_totp_secret(user_id, secret)
+    let .Some(sealed) = encrypted else { return false }
+    let inserted = sql"INSERT INTO auth_two_factor (user_id, secret, enabled, last_used_step, created_at_ms, enabled_at_ms) VALUES (${user_id}, ${sealed}, ${0i64}, ${0i64}, ${now_ms}, ${0i64})".exec() catch { _ => return false }
+    inserted > 0i64
+}
+
+priv fn enable_two_factor(user_id: str, now_ms: i64) -> bool needs { sql.Db } {
+    let updated = sql"UPDATE auth_two_factor SET enabled = 1, enabled_at_ms = ${now_ms}, last_used_step = 0 WHERE user_id = ${user_id} AND enabled = 0".exec() catch { _ => 0i64 }
+    updated > 0i64
+}
+
+priv fn disable_two_factor(user_id: str) needs { sql.Db } {
+    let _ = sql"DELETE FROM auth_two_factor WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+    let _ = sql"DELETE FROM auth_recovery_codes WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+    purge_two_factor_challenges(user_id)
+}
+
+/// Atomically records that `step` was consumed for TOTP login verification. Returns false
+/// when the step is not newer than last_used_step (replay) or 2FA is not enabled.
+priv fn consume_totp_step(user_id: str, step: i64) -> bool needs { sql.Db } {
+    let updated = sql"UPDATE auth_two_factor SET last_used_step = ${step} WHERE user_id = ${user_id} AND enabled = 1 AND last_used_step < ${step}".exec() catch { _ => 0i64 }
+    updated > 0i64
+}
+
+/// Replaces the user's recovery codes with hashed values (raw codes are never stored).
+priv fn replace_recovery_codes(user_id: str, hashes: [str], now_ms: i64) -> bool needs { sql.Db, std.sys.Random } {
+    let _ = sql"DELETE FROM auth_recovery_codes WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+    for i in 0..hashes.len() {
+        let id = app.identity.new_id() catch { _ => return false }
+        let inserted = sql"INSERT INTO auth_recovery_codes (id, user_id, code_hash, used_at_ms, created_at_ms) VALUES (${id}, ${user_id}, ${hashes[i]}, ${0i64}, ${now_ms})".exec() catch { _ => return false }
+        if inserted <= 0i64 { return false }
+    }
+    true
+}
+
+/// Marks a matching unused recovery code as used; returns true only for the first use.
+priv fn consume_recovery_code(user_id: str, code_hash: str, now_ms: i64) -> bool needs { sql.Db } {
+    let updated = sql"UPDATE auth_recovery_codes SET used_at_ms = ${now_ms} WHERE user_id = ${user_id} AND code_hash = ${code_hash} AND used_at_ms = 0".exec() catch { _ => 0i64 }
+    updated > 0i64
+}
+
+priv fn count_unused_recovery_codes(user_id: str) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) AS n FROM auth_recovery_codes WHERE user_id = ${user_id} AND used_at_ms = 0".scalar<i64>() catch { _ => 0i64 }
+}
+
+// --- 2FA login challenges ------------------------------------------------------------
+
+priv fn create_two_factor_challenge(id: str, user_id: str, token_hash: str, next_path: str, now_ms: i64) -> bool needs { sql.Db } {
+    let _ = sql"DELETE FROM auth_two_factor_challenges WHERE user_id = ${user_id} AND (consumed_at_ms != 0 OR expires_at_ms <= ${now_ms})".exec() catch { _ => 0i64 }
+    let expires_at_ms = now_ms + CHALLENGE_TTL_MS
+    let inserted = sql"INSERT INTO auth_two_factor_challenges (id, user_id, token_hash, next_path, attempts, created_at_ms, expires_at_ms, consumed_at_ms) VALUES (${id}, ${user_id}, ${token_hash}, ${next_path}, ${0i64}, ${now_ms}, ${expires_at_ms}, ${0i64})".exec() catch { _ => return false }
+    inserted > 0i64
+}
+
+priv fn find_two_factor_challenge(token_hash: str, now_ms: i64) -> Option<ChallengeRow> needs { sql.Db } {
+    let found: Option<ChallengeRow> = sql"SELECT id, user_id, token_hash, next_path, attempts, created_at_ms, expires_at_ms, consumed_at_ms FROM auth_two_factor_challenges WHERE token_hash = ${token_hash}".query_opt<ChallengeRow>() catch { _ => return .None }
+    let .Some(row) = found else { return .None }
+    if !web.auth.ct_eq_str(row.token_hash, token_hash) { return .None }
+    if row.consumed_at_ms != 0i64 || now_ms >= row.expires_at_ms || row.attempts >= TWO_FACTOR_MAX_ATTEMPTS { return .None }
+    .Some(row)
+}
+
+priv fn increment_two_factor_attempts(challenge_id: str) -> i64 needs { sql.Db } {
+    let _ = sql"UPDATE auth_two_factor_challenges SET attempts = attempts + 1 WHERE id = ${challenge_id}".exec() catch { _ => 0i64 }
+    sql"SELECT attempts FROM auth_two_factor_challenges WHERE id = ${challenge_id}".scalar<i64>() catch { _ => TWO_FACTOR_MAX_ATTEMPTS }
+}
+
+priv fn consume_two_factor_challenge(challenge_id: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE auth_two_factor_challenges SET consumed_at_ms = ${now_ms} WHERE id = ${challenge_id} AND consumed_at_ms = 0".exec()?
+}
+
+priv fn purge_two_factor_challenges(user_id: str) needs { sql.Db } {
+    let _ = sql"DELETE FROM auth_two_factor_challenges WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+}

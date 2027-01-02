@@ -1,0 +1,228 @@
+/// Invitation delivery tests: notifications handoff, mail outbox, honest fallbacks, and login-next UX.
+namespace tests.modules.teams
+
+@derive(sql.Row)
+priv struct OutboxRow {
+    pub to_email: str
+    pub subject: str
+    pub body_text: str
+    pub status: str
+    pub attempts: i64
+    pub sent_at_ms: i64
+}
+
+priv fn outbox_rows() -> Vec<OutboxRow> needs { sql.Db } {
+    let rows: Vec<OutboxRow> = sql"SELECT to_email, subject, body_text, status, attempts, sent_at_ms FROM mail_outbox ORDER BY created_at_ms ASC".query_as<OutboxRow>() catch { _ => [] }
+    rows
+}
+
+test "invitation notifications queue an absolute-link email in the mail outbox" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Builder", "bob@example.com")
+        let alice = sign_in("u_alice")?
+        let team_path = create_team(alice, "Acme")?
+        let invite_resp = invite_email(team_path, alice, "bob@example.com", "admin")?
+        assert invite_resp.status == 303u16
+        let loc = invite_resp.header("Location") ?? ""
+        assert loc.contains("mail=queued")
+        let token = invited_token(invite_resp)
+        assert token.starts_with("inv_")
+        let rows = outbox_rows()
+        assert rows.len() == 1u64
+        assert rows[0u64].to_email == "bob@example.com"
+        assert rows[0u64].status == "queued"
+        assert rows[0u64].attempts == 0i64
+        assert rows[0u64].sent_at_ms == 0i64
+        assert !rows[0u64].subject.is_empty()
+        let link = "http://app.test/invitations/${token}"
+        assert rows[0u64].body_text.contains(link)
+        assert rows[0u64].body_text.contains("Acme")
+        assert rows[0u64].body_text.contains("Alice Owner")
+        let in_app: i64 = sql"SELECT COUNT(*) FROM notifications WHERE user_id = 'u_bob' AND category = 'team'".scalar<i64>()?
+        assert in_app == 1i64
+        let action_path: str = sql"SELECT action_path FROM notifications WHERE user_id = 'u_bob'".scalar<str>()?
+        assert action_path == "/invitations/${token}"
+        let with_link = get_as("http://app.test${loc}", alice)?
+        assert with_link.status == 200u16
+        let link_html = with_link.text()?
+        assert link_html.contains("/invitations/${token}")
+        assert link_html.contains("queued for delivery")
+        let plain_html = (get_as("http://app.test${team_path}", alice)?).text()?
+        assert !plain_html.contains(token)
+        let hash: str = sql"SELECT token_hash FROM team_invitations".scalar<str>()?
+        assert hash == web.auth.hash_token(token)
+        assert hash != token
+    }
+}
+
+test "invitation email links use APP_URL when configured" {
+    let cfg = test_config()
+    cfg.app_url = "https://teams.example".clone()
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(cfg),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        let alice = sign_in("u_alice")?
+        let team_path = create_team(alice, "Acme")?
+        let invite_resp = invite_email(team_path, alice, "carol@example.com", "member")?
+        assert invite_resp.status == 303u16
+        let token = invited_token(invite_resp)
+        let rows = outbox_rows()
+        assert rows.len() == 1u64
+        assert rows[0u64].to_email == "carol@example.com"
+        let link = "https://teams.example/invitations/${token}"
+        assert rows[0u64].body_text.contains(link)
+        assert !rows[0u64].body_text.contains("http://app.test/invitations/")
+        let in_app: i64 = sql"SELECT COUNT(*) FROM notifications".scalar<i64>()?
+        assert in_app == 0i64
+    }
+}
+
+test "invitations skip email honestly when mail is unavailable" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config_with_mail("none")),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Builder", "bob@example.com")
+        let alice = sign_in("u_alice")?
+        let team_path = create_team(alice, "Acme")?
+        // Non-user invitee: no email, no in-app account -> false, no outbox row.
+        let dave_inv = invite_email(team_path, alice, "dave@example.com", "member")?
+        assert dave_inv.status == 303u16
+        let dave_loc = dave_inv.header("Location") ?? ""
+        assert dave_loc.contains("mail=not_queued")
+        let dave_token = invited_token(dave_inv)
+        assert outbox_rows().len() == 0u64
+        let dave_page = get_as("http://app.test${dave_loc}", alice)?
+        let dave_html = dave_page.text()?
+        assert dave_html.contains("/invitations/${dave_token}")
+        assert dave_html.contains("email delivery may not be configured")
+        let invites: i64 = sql"SELECT COUNT(*) FROM team_invitations".scalar<i64>()?
+        assert invites == 1i64
+        // Existing account: notifications can still create an in-app row, but still no email.
+        let bob_inv = invite_email(team_path, alice, "bob@example.com", "member")?
+        assert bob_inv.status == 303u16
+        let bob_loc = bob_inv.header("Location") ?? ""
+        assert bob_loc.contains("mail=queued")
+        assert outbox_rows().len() == 0u64
+        let in_app: i64 = sql"SELECT COUNT(*) FROM notifications WHERE user_id = 'u_bob' AND category = 'team'".scalar<i64>()?
+        assert in_app == 1i64
+        let invites_after: i64 = sql"SELECT COUNT(*) FROM team_invitations".scalar<i64>()?
+        assert invites_after == 2i64
+    }
+}
+
+test "invitation notification failure is reported honestly without losing the invitation" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        let alice = sign_in("u_alice")?
+        let team_path = create_team(alice, "Acme")?
+        let _ = sql"DROP TABLE mail_outbox".exec()?
+        let invite_resp = invite_email(team_path, alice, "dave@example.com", "member")?
+        assert invite_resp.status == 303u16
+        let loc = invite_resp.header("Location") ?? ""
+        assert loc.contains("mail=not_queued")
+        let token = invited_token(invite_resp)
+        let page = get_as("http://app.test${loc}", alice)?
+        let html = page.text()?
+        assert html.contains("/invitations/${token}")
+        assert html.contains("email delivery may not be configured")
+        let invites: i64 = sql"SELECT COUNT(*) FROM team_invitations".scalar<i64>()?
+        assert invites == 1i64
+        let invite_page = get_as("http://app.test/invitations/${token}", "")?
+        assert invite_page.status == 200u16
+        assert invite_page.text()?.contains("Join Acme")
+    }
+}
+
+test "invitation guests get login links with next and mismatched accounts get a sign-out option" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Builder", "bob@example.com")
+        make_user("u_carol", "Carol Member", "carol@example.com")
+        let alice = sign_in("u_alice")?
+        let bob = sign_in("u_bob")?
+        let carol = sign_in("u_carol")?
+        let team_path = create_team(alice, "Acme")?
+        let team_id = team_id_of(team_path)
+        let invite_resp = invite_email(team_path, alice, "bob@example.com", "member")?
+        let token = invited_token(invite_resp)
+        let encoded_next = web.percent_encode("/invitations/${token}")
+        let anon = get_as("http://app.test/invitations/${token}", "")?
+        assert anon.status == 200u16
+        let anon_html = anon.text()?
+        assert anon_html.contains("/login?next=${encoded_next}")
+        assert anon_html.contains("/register?next=${encoded_next}")
+        assert anon_html.contains("Sign in")
+        assert anon_html.contains("Create account")
+        assert anon_html.contains("Join Acme")
+        assert anon_html.contains("bring you back to this invitation")
+        assert !anon_html.contains("Accept invitation")
+        let carol_page = get_as("http://app.test/invitations/${token}", carol)?
+        assert carol_page.status == 200u16
+        let carol_html = carol_page.text()?
+        assert carol_html.contains("sent to bob@example.com")
+        assert carol_html.contains("signed in as carol@example.com")
+        assert carol_html.contains("Sign out")
+        assert carol_html.contains("Sign out, then sign in with bob@example.com")
+        assert carol_html.contains("action=\"/logout\"")
+        assert carol_html.contains("Go to your teams")
+        assert !carol_html.contains("Accept invitation")
+        assert !carol_html.contains("Decline")
+        let bob_page = get_as("http://app.test/invitations/${token}", bob)?
+        assert bob_page.status == 200u16
+        let bob_html = bob_page.text()?
+        assert bob_html.contains("Accept invitation")
+        assert bob_html.contains("Decline")
+        assert bob_html.contains("You are signed in as bob@example.com")
+        assert !bob_html.contains("Sign out, then sign in with")
+        assert !bob_html.contains("/login?next=")
+        let accept = post_as("http://app.test/invitations/${token}/accept", bob, "http://app.test", "")?
+        assert accept.status == 303u16
+        assert (accept.header("Location") ?? "") == "/teams/${team_id}?notice=accepted"
+        let bob_role: str = sql"SELECT role FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_bob'".scalar<str>()?
+        assert bob_role == "member"
+    }
+}

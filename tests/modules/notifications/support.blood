@@ -1,0 +1,116 @@
+/// Shared helpers for notifications native tests.
+namespace app.tests.notifications_support
+
+pub fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Herman Blood Starter",
+        env: "local",
+        port: 18080u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+        mail_transport: "log",
+        mail_from: "noreply@example.com",
+        mail_from_name: "Herman Blood Starter",
+        resend_api_key: "",
+    }
+}
+
+pub const ORIGIN: str = "http://app.test"
+
+pub fn pair(key: str, value: str) -> str {
+    let encoded_key = web.percent_encode(key)
+    let encoded_value = web.percent_encode(value)
+    "${encoded_key}=${encoded_value}"
+}
+
+pub fn join_pairs(parts: Vec<str>) -> str {
+    std.text.join(parts, "&")
+}
+
+pub fn form_of_login(email: str, password: str) -> str {
+    join_pairs([pair("email", email.clone()), pair("password", password.clone())])
+}
+
+pub fn request(method: http.Method, path: str, body: str, cookie: str, origin: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = http.ClientRequest.new(method, "http://app.test${path}")
+    let shaped = if body.is_empty() {
+        base
+    } else {
+        base.with_header("Content-Type", "application/x-www-form-urlencoded")?.with_text_body(body)
+    }
+    let with_cookie = if cookie.is_empty() { shaped } else { shaped.with_header("Cookie", cookie.clone())? }
+    if origin.is_empty() { with_cookie } else { with_cookie.with_header("Origin", origin.clone())? }
+}
+
+pub fn send(method: http.Method, path: str, body: str, cookie: str, origin: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = request(method, path, body, cookie, origin)?
+    http.Call.execute(req)?
+}
+
+pub fn get(path: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    send(.Get, path, "", cookie, "")?
+}
+
+pub fn post(path: str, body: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    send(.Post, path, body, cookie, ORIGIN)?
+}
+
+pub fn post_no_origin(path: str, body: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    send(.Post, path, body, cookie, "")?
+}
+
+pub fn body_text(resp: http.ClientResponse) -> str {
+    resp.text() ?? ""
+}
+
+pub fn location_of(resp: http.ClientResponse) -> str {
+    resp.header("Location") ?? ""
+}
+
+pub fn cookie_of(resp: http.ClientResponse) -> str {
+    let set = resp.header("Set-Cookie") ?? ""
+    if set.is_empty() { return "" }
+    let end = set.find(";") ?? set.len()
+    set[0u64..end].clone()
+}
+
+pub fn login(email: str, password: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    post("/login", form_of_login(email, password), "")?
+}
+
+pub fn login_cookie(email: str, password: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let resp = login(email, password)?
+    cookie_of(resp)
+}
+
+/// Inserts a user with a fixed salt (no Random dependency) and returns true on success.
+pub fn create_user(id: str, email: str, password: str, verified: bool) -> bool needs { sql.Db, crypto.Crypto } {
+    let salt: Vec<u8> = [7u8, 11u8, 13u8, 17u8, 19u8, 23u8, 29u8, 31u8, 37u8, 41u8, 43u8, 47u8, 53u8, 59u8, 61u8, 67u8].to_vec()
+    let hashed: Result<str, web.auth.Error> = try { web.auth.hash_password(password, salt)? }
+    let password_hash = match hashed { .Ok(h) => h, .Err(_) => return false }
+    let normalized = app.identity.normalize_email(email)
+    let verified_at: i64 = if verified { 1000i64 } else { 0i64 }
+    let inserted = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${"Test User"}, ${normalized}, ${password_hash}, ${verified_at}, ${1000i64})".exec() catch { _ => return false }
+    inserted > 0i64
+}
+
+pub fn count_notifications(user_id: str) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) FROM notifications WHERE user_id = ${user_id}".scalar<i64>() catch { _ => -1i64 }
+}
+
+pub fn count_mail() -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) FROM mail_outbox".scalar<i64>() catch { _ => -1i64 }
+}
+
+pub fn unread_count(user_id: str) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) FROM notifications WHERE user_id = ${user_id} AND read_at_ms = 0".scalar<i64>() catch { _ => -1i64 }
+}
+
+pub fn seeded_notification(user_id: str, id: str, title: str, body: str, category: str, action_path: str, read: bool) -> bool needs { sql.Db } {
+    let read_at: i64 = if read { 1000i64 } else { 0i64 }
+    let inserted = sql"INSERT INTO notifications (id, user_id, category, kind, title, body, action_path, read_at_ms, emailed, created_at_ms) VALUES (${id}, ${user_id}, ${category}, ${"test"}, ${title}, ${body}, ${action_path}, ${read_at}, ${0i64}, ${2000i64})".exec() catch { _ => return false }
+    inserted > 0i64
+}

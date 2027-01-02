@@ -1,0 +1,297 @@
+/// TOTP two-factor authentication handlers: settings, enable/disable, recovery codes, and
+/// the short-lived login challenge with replay prevention.
+namespace app.modules.auth
+
+/// Verifies a TOTP code (+-1 window) or a single-use recovery code. When `enforce_replay` is
+/// true (login challenge), the matched step must be strictly newer than last_used_step and is
+/// consumed atomically. Management actions validate the window and consume recovery codes.
+priv fn verify_second_factor(user_id: str, code_raw: str, now_ms: i64, enforce_replay: bool) -> bool needs { sql.Db, app.config.AppConfig } {
+    let loaded = load_two_factor(user_id)
+    let .Some(tf) = loaded else { return false }
+    if tf.enabled == 0i64 || tf.secret.is_empty() { return false }
+    let totp_input = normalize_totp_input(code_raw)
+    if totp_input.len() == 6u64 {
+        match totp_match_step(tf.secret, totp_input, now_ms) {
+            .Some(step) => {
+                if enforce_replay {
+                    if consume_totp_step(user_id, step.to_i64()) { return true }
+                } else {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    let normalized = normalize_recovery_code(code_raw)
+    if normalized.len() >= 8u64 && normalized.len() <= 16u64 {
+        let hash = recovery_code_hash(normalized)
+        if consume_recovery_code(user_id, hash, now_ms) { return true }
+    }
+    false
+}
+
+priv fn two_factor_failures_blocked(user_id: str, now_ms: i64) -> bool needs { sql.Db } {
+    throttle_blocked("two_factor", user_id, TWO_FACTOR_FAIL_WINDOW_MS, TWO_FACTOR_FAIL_MAX, now_ms)
+}
+
+priv fn record_two_factor_failure(user_id: str, now_ms: i64) needs { sql.Db } {
+    throttle_record("two_factor", user_id, now_ms)
+}
+
+priv fn clear_two_factor_failures(user_id: str) needs { sql.Db } {
+    throttle_clear("two_factor", user_id)
+}
+
+/// Re-renders the 2FA settings page from current DB state (used for POST error states).
+priv fn two_factor_state_page(req: http.Request, account: app.identity.User, notice: str, error: str, status: u16) -> http.Response needs { sql.Db, std.sys.Clock, app.config.AppConfig } {
+    let enabled = false
+    let pending_secret = ""
+    match load_two_factor(account.id) {
+        .Some(row) => {
+            if row.enabled != 0i64 && !row.secret.is_empty() {
+                enabled = true
+            } else if !row.secret.is_empty() {
+                pending_secret = row.secret.clone()
+            }
+        },
+        .None => {},
+    }
+    let recovery_left = if enabled { count_unused_recovery_codes(account.id) } else { 0i64 }
+    two_factor_settings_page(req, account, enabled, pending_secret, recovery_left, notice, error, status)
+}
+
+priv fn handle_two_factor_settings_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Err(resp) => resp,
+        .Ok(account) => {
+            let notice = ""
+            if query_flag(req, "enabled", "1") {
+                notice = "Two-factor authentication is enabled."
+            } else if query_flag(req, "disabled", "1") {
+                notice = "Two-factor authentication has been disabled."
+            } else if query_flag(req, "recovery_regenerated", "1") {
+                notice = "Recovery codes regenerated. Previous recovery codes no longer work."
+            }
+            two_factor_state_page(req, account, notice, "", 200u16)
+        },
+    }
+}
+
+priv fn handle_two_factor_begin_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Err(resp) => resp,
+        .Ok(account) => {
+            if two_factor_enabled(account.id) {
+                return two_factor_state_page(req, account, "", "Two-factor authentication is already enabled. Disable it before setting up a new authenticator.", 200u16)
+            }
+            let pairs = form_pairs(req)
+            let current = first_field(pairs, ["current_password", "current"])
+            if !current.is_empty() && !password_matches(current, account.password_hash) {
+                return two_factor_state_page(req, account, "", "Your current password is incorrect.", 200u16)
+            }
+            let secret = match new_totp_secret() { .Some(s) => s, .None => return server_error() }
+            let now = app.identity.now_ms()
+            if !save_pending_totp_secret(account.id, secret, now) { return server_error() }
+            web.http.see_other("/settings/two-factor?setup=1")
+        },
+    }
+}
+
+priv fn handle_two_factor_enable_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Err(resp) => resp,
+        .Ok(account) => {
+            let now = app.identity.now_ms()
+            if two_factor_failures_blocked(account.id, now) {
+                return two_factor_state_page(req, account, "", "Too many failed second-factor attempts. Wait a few minutes and try again.", 429u16)
+            }
+            let pairs = form_pairs(req)
+            let code = first_field(pairs, ["code", "totp_code", "authentication_code"])
+            let loaded = load_two_factor(account.id)
+            let .Some(tf) = loaded else {
+                return two_factor_state_page(req, account, "", "Start two-factor setup first.", 200u16)
+            }
+            if tf.enabled != 0i64 || tf.secret.is_empty() {
+                return two_factor_state_page(req, account, "", "Two-factor authentication is already enabled.", 200u16)
+            }
+            match totp_match_step(tf.secret, code, now) {
+                .None => {
+                    record_two_factor_failure(account.id, now)
+                    audit_event(req, account.id.clone(), "two_factor_failed", "fail")
+                    two_factor_state_page(req, account, "", "Enter a valid 6-digit code from your authenticator app.", 200u16)
+                },
+                .Some(_step) => {
+                    if !enable_two_factor(account.id, now) { return server_error() }
+                    let codes = generate_recovery_codes()
+                    if codes.len() != 10u64 { return server_error() }
+                    let hashes: Vec<str> = []
+                    for i in 0..codes.len() { hashes.push(recovery_code_hash(codes[i])) }
+                    if !replace_recovery_codes(account.id, hashes.view_of(), now) { return server_error() }
+                    clear_two_factor_failures(account.id)
+                    notify_security_alert(req, account.id, "two_factor_enabled", "Two-factor authentication was enabled", "Two-factor authentication was turned on for your account. If you did not do this, disable it and reset your password immediately.", "/settings/security")
+                    recovery_codes_page(account, codes, "Save your recovery codes", "Two-factor authentication is now enabled. These recovery codes are shown only once and each works a single time. Store them somewhere safe.", "/settings/two-factor?enabled=1")
+                },
+            }
+        },
+    }
+}
+
+priv fn handle_two_factor_disable_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Err(resp) => resp,
+        .Ok(account) => {
+            let now = app.identity.now_ms()
+            if two_factor_failures_blocked(account.id, now) {
+                return two_factor_state_page(req, account, "", "Too many failed second-factor attempts. Wait a few minutes and try again.", 429u16)
+            }
+            if !two_factor_enabled(account.id) {
+                return two_factor_state_page(req, account, "", "Two-factor authentication is not enabled.", 200u16)
+            }
+            let pairs = form_pairs(req)
+            let current = first_field(pairs, ["current_password", "current"])
+            let code = first_field(pairs, ["code", "totp_code", "authentication_code", "recovery_code"])
+            if current.is_empty() || code.is_empty() {
+                return two_factor_state_page(req, account, "", "Enter your current password and a valid authentication or recovery code.", 200u16)
+            }
+            if !password_matches(current, account.password_hash) {
+                record_two_factor_failure(account.id, now)
+                audit_event(req, account.id.clone(), "two_factor_failed", "fail")
+                return two_factor_state_page(req, account, "", "Your current password is incorrect.", 200u16)
+            }
+            if !verify_second_factor(account.id, code, now, false) {
+                record_two_factor_failure(account.id, now)
+                audit_event(req, account.id.clone(), "two_factor_failed", "fail")
+                return two_factor_state_page(req, account, "", "Enter a valid authentication or recovery code.", 200u16)
+            }
+            clear_two_factor_failures(account.id)
+            disable_two_factor(account.id)
+            notify_security_alert(req, account.id, "two_factor_disabled", "Two-factor authentication was disabled", "Two-factor authentication was turned off for your account. If you did not do this, reset your password and contact the site administrator immediately.", "/settings/security")
+            let _ = app.identity.revoke_other_sessions(account.id.clone(), current_session_id(req))
+            web.http.see_other("/settings/two-factor?disabled=1")
+        },
+    }
+}
+
+priv fn handle_two_factor_recovery_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Err(resp) => resp,
+        .Ok(account) => {
+            let now = app.identity.now_ms()
+            if two_factor_failures_blocked(account.id, now) {
+                return two_factor_state_page(req, account, "", "Too many failed second-factor attempts. Wait a few minutes and try again.", 429u16)
+            }
+            if !two_factor_enabled(account.id) {
+                return two_factor_state_page(req, account, "", "Enable two-factor authentication before generating recovery codes.", 200u16)
+            }
+            let pairs = form_pairs(req)
+            let current = first_field(pairs, ["current_password", "current"])
+            let code = first_field(pairs, ["code", "totp_code", "authentication_code", "recovery_code"])
+            if current.is_empty() || code.is_empty() {
+                return two_factor_state_page(req, account, "", "Enter your current password and a valid authentication or recovery code.", 200u16)
+            }
+            if !password_matches(current, account.password_hash) {
+                record_two_factor_failure(account.id, now)
+                audit_event(req, account.id.clone(), "two_factor_failed", "fail")
+                return two_factor_state_page(req, account, "", "Your current password is incorrect.", 200u16)
+            }
+            if !verify_second_factor(account.id, code, now, false) {
+                record_two_factor_failure(account.id, now)
+                audit_event(req, account.id.clone(), "two_factor_failed", "fail")
+                return two_factor_state_page(req, account, "", "Enter a valid authentication or recovery code.", 200u16)
+            }
+            clear_two_factor_failures(account.id)
+            let codes = generate_recovery_codes()
+            if codes.len() != 10u64 { return server_error() }
+            let hashes: Vec<str> = []
+            for i in 0..codes.len() { hashes.push(recovery_code_hash(codes[i])) }
+            if !replace_recovery_codes(account.id, hashes.view_of(), now) { return server_error() }
+            notify_security_alert(req, account.id, "recovery_codes_regenerated", "Recovery codes were regenerated", "New two-factor recovery codes were generated for your account. Previous recovery codes no longer work. If you did not do this, reset your password immediately.", "/settings/security")
+            recovery_codes_page(account, codes, "New recovery codes", "Previous recovery codes no longer work. These codes are shown only once and each works a single time. Store them somewhere safe.", "/settings/two-factor?recovery_regenerated=1")
+        },
+    }
+}
+
+// --- login challenge -----------------------------------------------------------------
+
+priv fn handle_two_factor_challenge_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    if query_flag(req, "cancel", "1") { return handle_two_factor_challenge_cancel(req) }
+    let token = two_factor_cookie_from(req)
+    if token.is_empty() { return cleared_two_factor_redirect("/login") }
+    let now = app.identity.now_ms()
+    let token_hash = web.auth.hash_token(token)
+    match find_two_factor_challenge(token_hash, now) {
+        .None => cleared_two_factor_redirect("/login"),
+        .Some(row) => {
+            match app.identity.find_user_by_id(row.user_id) {
+                .Some(account) => two_factor_challenge_page(account.email.clone(), "", 200u16),
+                .None => cleared_two_factor_redirect("/login"),
+            }
+        },
+    }
+}
+
+priv fn handle_two_factor_challenge_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    if !csrf_ok(req) { return forbidden_response() }
+    let rate_now = app.identity.now_ms()
+    let ip_key = rate_ip(req)
+    if rate_blocked("twofa_ip", ip_key.clone(), 10, 600_000i64, rate_now) {
+        return cleared_two_factor_redirect("/login?challenge=locked")
+    }
+    let token = two_factor_cookie_from(req)
+    if token.is_empty() { return cleared_two_factor_redirect("/login") }
+    let now = app.identity.now_ms()
+    let token_hash = web.auth.hash_token(token)
+    let challenge = find_two_factor_challenge(token_hash, now)
+    let .Some(row) = challenge else { return cleared_two_factor_redirect("/login") }
+    let pairs = form_pairs(req)
+    let cancel = first_field(pairs, ["cancel"])
+    if !cancel.is_empty() {
+        let _ = consume_two_factor_challenge(row.id, now) catch { _ => 0i64 }
+        return cleared_two_factor_redirect("/login")
+    }
+    let found_account = app.identity.find_user_by_id(row.user_id)
+    let .Some(account) = found_account else { return cleared_two_factor_redirect("/login") }
+    let code = first_field(pairs, ["code", "totp_code", "authentication_code", "recovery_code"])
+    if code.is_empty() {
+        return two_factor_challenge_page(account.email.clone(), "Enter an authentication or recovery code.", 200u16)
+    }
+    if !verify_second_factor(account.id, code, now, true) {
+        rate_record("twofa_ip", ip_key.clone(), now)
+        audit_event(req, account.id.clone(), "two_factor_failed", "fail")
+        let attempts = increment_two_factor_attempts(row.id)
+        if attempts >= TWO_FACTOR_MAX_ATTEMPTS {
+            let _ = consume_two_factor_challenge(row.id, now) catch { _ => 0i64 }
+            return cleared_two_factor_redirect("/login?challenge=locked")
+        }
+        return two_factor_challenge_page(account.email.clone(), "Invalid authentication or recovery code.", 200u16)
+    }
+    let consumed = consume_two_factor_challenge(row.id, now) catch { _ => return server_error() }
+    if consumed <= 0i64 { return cleared_two_factor_redirect("/login") }
+    rate_clear("twofa_ip", ip_key.clone())
+    let code_trimmed = code.trim().clone()
+    let is_totp = code_trimmed.len() == 6u64 && !code_trimmed.contains("-") && !code_trimmed.contains(" ")
+    audit_event(req, account.id.clone(), if is_totp { "two_factor_succeeded" } else { "recovery_code_used" }, "ok")
+    audit_event(req, account.id.clone(), "login_success", "ok")
+    let next_path = safe_next(row.next_path, "")
+    let target = if account.email_verified_at <= 0i64 {
+        if next_path.is_empty() { "/verify-email" } else { "/verify-email?next=${web.percent_encode(next_path)}" }
+    } else if next_path.is_empty() {
+        "/dashboard"
+    } else {
+        next_path.clone()
+    }
+    start_session_and_clear_two_factor(req, account.id, target)
+}
+
+priv fn handle_two_factor_challenge_cancel(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let token = two_factor_cookie_from(req)
+    if !token.is_empty() {
+        let now = app.identity.now_ms()
+        let token_hash = web.auth.hash_token(token)
+        match find_two_factor_challenge(token_hash, now) {
+            .Some(row) => { let _ = consume_two_factor_challenge(row.id, now) catch { _ => 0i64 } },
+            .None => {},
+        }
+    }
+    cleared_two_factor_redirect("/login")
+}

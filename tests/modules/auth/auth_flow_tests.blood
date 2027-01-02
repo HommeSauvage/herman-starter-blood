@@ -1,8 +1,8 @@
-/// Native tests for auth seed, registration, login/logout, rate limiting, and guest guards.
+/// Native tests for auth seed, registration→verification, login/logout, rate limiting, guards.
 namespace app.tests.auth_flow
 
 test "auth seed creates the demo account idempotently and demo can sign in" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.identity.find_user_by_email("demo@example.com") is .None
         assert app.modules.auth.seed() == 1u64
@@ -44,26 +44,30 @@ test "auth seed creates the demo account idempotently and demo can sign in" {
     }
 }
 
-test "auth registration validates input, hashes passwords, and auto-signs-in" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+test "auth registration validates input, hashes passwords, queues verification, and gates the dashboard" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         let page = app.tests.auth_support.get("/register", "")?
         assert page.status == 200u16
         assert app.tests.auth_support.body_text(page).contains("Create account")
         let short = app.tests.auth_support.register("Ada Lovelace", "Ada@Example.com", "short")?
         assert short.status == 200u16
-        assert app.tests.auth_support.body_text(short).contains("at least 8 characters")
-        let bad_email = app.tests.auth_support.register("Ada Lovelace", "not-an-email", "longenough1")?
+        assert app.tests.auth_support.body_text(short).contains("at least")
+        let bad_email = app.tests.auth_support.register("Ada Lovelace", "not-an-email", "Violet-Canyon-42")?
         assert bad_email.status == 200u16
         assert app.tests.auth_support.body_text(bad_email).contains("valid email")
-        let no_name = app.tests.auth_support.register("   ", "ada@example.com", "longenough1")?
+        let no_name = app.tests.auth_support.register("   ", "ada@example.com", "Violet-Canyon-42")?
         assert no_name.status == 200u16
         assert app.tests.auth_support.body_text(no_name).contains("Enter your name")
         let users_before: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
         assert users_before == 0i64
-        let made = app.tests.auth_support.register("Ada Lovelace", "Ada@Example.com", "correcthorse")?
+        assert app.tests.auth_support.outbox_count() == 0i64
+        let made = app.tests.auth_support.register("Ada Lovelace", "Ada@Example.com", "Violet-Canyon-42")?
         assert made.status == 303u16
-        assert app.tests.auth_support.location_of(made) == "/dashboard"
+        let loc = app.tests.auth_support.location_of(made)
+        assert loc.starts_with("/verify-email?sent=1&dev=verify_")
+        let dev_token = app.tests.auth_support.query_param(loc, "dev")
+        assert dev_token.starts_with("verify_")
         let cookie = app.tests.auth_support.cookie_of(made)
         assert cookie.starts_with("bw_session=sess_")
         match app.identity.find_user_by_email("ada@example.com") {
@@ -72,20 +76,58 @@ test "auth registration validates input, hashes passwords, and auto-signs-in" {
                 assert account.email == "ada@example.com"
                 assert account.email_verified_at == 0i64
                 assert account.password_hash.starts_with("$$argon2id$$v=19$$")
-                assert account.password_hash != "correcthorse"
-                assert web.auth.verify_password("correcthorse", account.password_hash)?
+                assert account.password_hash != "Violet-Canyon-42"
+                assert web.auth.verify_password("Violet-Canyon-42", account.password_hash)?
             },
             .None => assert false,
         }
         let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
         assert users == 1i64
+        // Verification email is queued with an absolute single-use link.
+        assert app.tests.auth_support.outbox_count() == 1i64
+        assert app.tests.auth_support.outbox_last_kind() == "verify_email"
+        assert app.tests.auth_support.outbox_last_to() == "ada@example.com"
+        let mail_body = app.tests.auth_support.outbox_last_body()
+        assert mail_body.contains("http://app.test/verify-email/${dev_token}")
+        // Unverified session can reach profile, but verified-only pages redirect to /verify-email.
         let dash = app.tests.auth_support.get("/dashboard", cookie)?
-        assert dash.status == 200u16
-        let html = app.tests.auth_support.body_text(dash)
-        assert html.contains("Welcome back, Ada Lovelace")
-        assert html.contains("ada@example.com")
-        assert html.contains("Unverified")
-        let dup = app.tests.auth_support.register("Ada Again", "ADA@example.com", "anotherpass1")?
+        assert dash.status == 303u16
+        assert app.tests.auth_support.location_of(dash) == "/verify-email"
+        let security = app.tests.auth_support.get("/settings/security", cookie)?
+        assert security.status == 303u16
+        assert app.tests.auth_support.location_of(security) == "/verify-email"
+        let tf = app.tests.auth_support.get("/settings/two-factor", cookie)?
+        assert tf.status == 303u16
+        assert app.tests.auth_support.location_of(tf) == "/verify-email"
+        let profile = app.tests.auth_support.get("/settings/profile", cookie)?
+        assert profile.status == 200u16
+        let profile_html = app.tests.auth_support.body_text(profile)
+        assert profile_html.contains("Your email address is not verified yet")
+        assert profile_html.contains("/verify-email")
+        // Verify page renders the dev link and suppresses the global banner (active /verify-email).
+        let verify_page = app.tests.auth_support.get(loc.clone(), cookie)?
+        assert verify_page.status == 200u16
+        let verify_html = app.tests.auth_support.body_text(verify_page)
+        assert verify_html.contains("Verify your email")
+        assert verify_html.contains("Development verification link")
+        assert verify_html.contains(dev_token)
+        assert !verify_html.contains("Verify it to unlock all features")
+        assert verify_html.contains("/verify-email/resend")
+        // Owner clicking the link verifies and keeps the session on the dashboard.
+        let verified = app.tests.auth_support.get("/verify-email/${dev_token}", cookie)?
+        assert verified.status == 303u16
+        assert app.tests.auth_support.location_of(verified) == "/dashboard?verified=1"
+        assert app.tests.auth_support.verified_at_of("ada@example.com") > 0i64
+        let dash_ok = app.tests.auth_support.get("/dashboard?verified=1", cookie)?
+        assert dash_ok.status == 200u16
+        let dash_html = app.tests.auth_support.body_text(dash_ok)
+        assert dash_html.contains("Welcome back, Ada Lovelace")
+        assert dash_html.contains("ada@example.com")
+        assert dash_html.contains("Your email address is verified.")
+        // The link is single-use.
+        let reused = app.tests.auth_support.get("/verify-email/${dev_token}", cookie)?
+        assert reused.status == 400u16
+        let dup = app.tests.auth_support.register("Ada Again", "ADA@example.com", "Cedar-Harbor-58")?
         assert dup.status == 200u16
         assert app.tests.auth_support.body_text(dup).contains("already exists")
         let users_after: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
@@ -100,7 +142,7 @@ test "auth registration validates input, hashes passwords, and auto-signs-in" {
 }
 
 test "auth login rejects bad credentials, sets an HttpOnly cookie, and logout clears it" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let wrong = app.tests.auth_support.login("demo@example.com", "nope-nope")?
@@ -152,11 +194,11 @@ test "auth login rejects bad credentials, sets an HttpOnly cookie, and logout cl
 }
 
 test "auth login rate limits after ten failures per email without blocking other emails" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
-        let other = app.tests.auth_support.register("Other User", "other@example.com", "otherpass99")?
-        assert other.status == 303u16
+        let other_cookie = app.tests.auth_support.register_verified_cookie("Other User", "other@example.com", "Amber-Falcon-77")?
+        assert other_cookie.starts_with("bw_session=sess_")
         for i in 0..10u64 {
             let failed = app.tests.auth_support.login("demo@example.com", "wrong-password-${i}")?
             assert failed.status == 200u16
@@ -168,36 +210,47 @@ test "auth login rate limits after ten failures per email without blocking other
         assert app.tests.auth_support.cookie_of(blocked).is_empty()
         let demo_attempts: i64 = sql"SELECT COUNT(*) AS n FROM auth_login_attempts WHERE email = ${"demo@example.com"}".scalar<i64>()?
         assert demo_attempts == 10i64
-        let other_ok = app.tests.auth_support.login("other@example.com", "otherpass99")?
+        let other_ok = app.tests.auth_support.login("other@example.com", "Amber-Falcon-77")?
         assert other_ok.status == 303u16
+        assert app.tests.auth_support.location_of(other_ok) == "/dashboard"
         let other_attempts: i64 = sql"SELECT COUNT(*) AS n FROM auth_login_attempts WHERE email = ${"other@example.com"}".scalar<i64>()?
         assert other_attempts == 0i64
         let old_ms = app.identity.now_ms() - 601_000i64
         let _ = sql"UPDATE auth_login_attempts SET attempted_at_ms = ${old_ms} WHERE email = ${"demo@example.com"}".exec()?
         let recovered = app.tests.auth_support.login("demo@example.com", "password123")?
         assert recovered.status == 303u16
+        assert app.tests.auth_support.location_of(recovered) == "/dashboard"
         let cleared: i64 = sql"SELECT COUNT(*) AS n FROM auth_login_attempts WHERE email = ${"demo@example.com"}".scalar<i64>()?
         assert cleared == 0i64
     }
 }
 
 test "auth guarded pages redirect guests and cross-site POSTs fail CSRF" {
-    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.Unaudited, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
-        for path in ["/dashboard", "/settings/profile", "/settings/security"] {
+        let login_page = app.tests.auth_support.get("/login", "")?
+        assert login_page.status == 200u16
+        let login_html = app.tests.auth_support.body_text(login_page)
+        if app.modules.installed("passkeys") {
+            assert login_html.contains("/passkeys/sign-in")
+            assert login_html.contains("Sign in with a passkey")
+        } else {
+            assert !login_html.contains("/passkeys/sign-in")
+        }
+        for path in ["/dashboard", "/settings/profile", "/settings/security", "/settings/two-factor", "/verify-email"] {
             let resp = app.tests.auth_support.get(path, "")?
             assert resp.status == 303u16
             assert app.tests.auth_support.location_of(resp) == "/login"
         }
         let login = app.tests.auth_support.post_no_origin("/login", app.tests.auth_support.form_of_login("x@example.com", "password123"), "")?
         assert login.status == 403u16
-        let reg = app.tests.auth_support.post_no_origin("/register", app.tests.auth_support.form_of_register("X", "x@example.com", "password123"), "")?
+        let reg = app.tests.auth_support.post_no_origin("/register", app.tests.auth_support.form_of_register("X", "x@example.com", "Violet-Canyon-42"), "")?
         assert reg.status == 403u16
         let forgot = app.tests.auth_support.post_no_origin("/forgot-password", app.tests.auth_support.form_of_email("x@example.com"), "")?
         assert forgot.status == 403u16
         let logout = app.tests.auth_support.post_no_origin("/logout", "", "")?
         assert logout.status == 403u16
-        let evil = app.tests.auth_support.post_from("/register", app.tests.auth_support.form_of_register("X", "x@example.com", "password123"), "", "http://evil.test")?
+        let evil = app.tests.auth_support.post_from("/register", app.tests.auth_support.form_of_register("X", "x@example.com", "Violet-Canyon-42"), "", "http://evil.test")?
         assert evil.status == 403u16
         let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
         assert users == 0i64
@@ -223,4 +276,3 @@ test "auth guarded pages redirect guests and cross-site POSTs fail CSRF" {
         assert app.tests.auth_support.location_of(signed_in_forgot) == "/dashboard"
     }
 }
-

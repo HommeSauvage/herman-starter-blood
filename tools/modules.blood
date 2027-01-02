@@ -1,0 +1,1199 @@
+/// Starter-local module manager for the Herman Blood starter.
+///
+/// Runs through the starter's existing Blood 0.0.30 toolchain:
+///   ./scripts/modules.sh list | installed | status | validate [--strict]
+///   ./scripts/modules.sh remove <id> [--yes] [--force] [--strict]
+///
+/// No private catalog, no Bun, no network. It reads modules.lock.json, removes
+/// only files recorded there, never deletes untracked files, regenerates
+/// app/modules.blood (installed() + work() + registry), updates or deletes
+/// modules.lock.json, prunes empty module/test directories, and never touches
+/// the database or data/. Reinstall removed modules from the blood-modules
+/// catalog with: bun run src/cli.ts install <id> --target <starter>.
+namespace tools.modules
+
+const WORKER_NEEDS: str = "{ sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig }"
+
+// ---------------------------------------------------------------- lockfile schema
+
+@derive(std.Json)
+pub struct StarterPins {
+    pub name: str,
+    pub toolchain: str,
+    pub bloodWeb: str,
+}
+
+@derive(std.Json)
+pub struct CompatStarter {
+    pub name: str,
+    pub testedCommit: str,
+}
+
+@derive(std.Json)
+pub struct CompatPair {
+    pub required: str,
+    pub actual: str,
+}
+
+@derive(std.Json)
+pub struct Compatibility {
+    pub starter: CompatStarter,
+    pub toolchain: CompatPair,
+    pub bloodWeb: CompatPair,
+}
+
+@derive(std.Json)
+pub struct SourceInfo {
+    pub repository: str,
+    pub commit: Option<str>,
+    pub dirty: bool,
+}
+
+@derive(std.Json)
+pub struct RequiresInfo {
+    pub toolchain: str,
+    pub bloodWeb: str,
+    pub modules: std.BTreeMap<str, str>,
+}
+
+@derive(std.Json)
+pub struct LockModule {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub routeBase: u64,
+    pub routeLimit: u64,
+    pub providesAuth: bool,
+    @std.Json(default)
+    pub worker: bool,
+    @std.Json(default)
+    pub policies: bool,
+    pub checksum: str,
+    pub manifestSha256: str,
+    @std.Json(rename: "requires")
+    pub dependencies: RequiresInfo,
+    pub compatibility: Compatibility,
+    pub source: SourceInfo,
+    pub files: std.BTreeMap<str, str>,
+}
+
+@derive(std.Json)
+pub struct ModulesLock {
+    pub schemaVersion: u64,
+    pub starter: StarterPins,
+    pub modules: std.BTreeMap<str, LockModule>,
+}
+
+pub struct Pins {
+    pub toolchain: str,
+    pub bloodWeb: str,
+}
+
+pub struct Analysis {
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+// ---------------------------------------------------------------- output helpers
+
+fn out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+}
+
+fn outln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${s}\n") ?? ()
+}
+
+fn errln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    outln("Starter-local module manager (no catalog needed; pure Blood via scripts/modules.sh)")
+    outln("")
+    outln("Usage:")
+    outln("  ./scripts/modules.sh list")
+    outln("  ./scripts/modules.sh installed")
+    outln("  ./scripts/modules.sh status")
+    outln("  ./scripts/modules.sh validate [--strict]")
+    outln("  ./scripts/modules.sh remove <id> [--yes] [--force] [--strict]")
+    outln("  ./scripts/modules.sh help")
+    outln("")
+    outln("Commands:")
+    outln("  list       Installed modules from modules.lock.json in routeBase order")
+    outln("  installed  One installed module id per line")
+    outln("  status     Short summary: modules, registry sync, drift/residue warnings")
+    outln("  validate   Read-only checks of lockfile, owned files, registry, dependencies,")
+    outln("             route ranges, starter pins and untracked residue (exit 1 on errors)")
+    outln("  remove     Remove one installed module (only files recorded in modules.lock.json)")
+    outln("")
+    outln("Options:")
+    outln("  --yes      Confirm remove without prompting")
+    outln("  --force    With remove: delete locally modified OWNED files (never untracked files)")
+    outln("  --strict   Treat warnings as errors (exit 1) after printing them")
+    outln("")
+    outln("Locally modified or missing owned files are lock drift WARNINGS in validate;")
+    outln("structural problems (bad lockfile, stale registry, dependency, route range,")
+    outln("starter pin) are ERRORS. Untracked files are never deleted. Database tables,")
+    outln("rows and migrations are never touched by this tool.")
+}
+
+// ---------------------------------------------------------------- filesystem helpers
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+fn read_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let empty: Vec<u8> = []
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => empty }
+    data
+}
+
+fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let empty: Vec<std.sys.DirEntry> = []
+    std.sys.Fs.list(path) ?? empty
+}
+
+fn write_text(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try { std.sys.Fs.write(path, std.bytes.of_str(content))?; true } catch { _ => false }
+    ok
+}
+
+fn remove_path(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+    ok
+}
+
+fn file_kind(path: str) -> str needs { std.sys.Fs } {
+    if !file_exists(path) { return "missing".clone() }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+    match st {
+        .Some(s) => match s.kind {
+            .File => "file".clone(),
+            .Dir => "dir".clone(),
+            .Symlink => "symlink".clone(),
+            .Other => "other".clone(),
+        },
+        .None => "missing".clone(),
+    }
+}
+
+fn root_dir() -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(".") ?? ".".clone()
+}
+
+fn parent_path(path: str) -> str {
+    let idx: u64 = try { std.text.rfind(path, "/")? } catch { _ => path.len() + 1u64 }
+    if idx > path.len() || idx == 0u64 { return "".clone() }
+    path[0u64..idx].clone()
+}
+
+fn sha256_value(data: Vec<u8>) -> str {
+    let hash: [u8; 32] = std.crypto.sha256(data)
+    "sha256:${std.enc.hex_32(hash)}"
+}
+
+fn read_stdin_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let guard = 0u64
+    while guard < 128u64 {
+        let got = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => 0u64 }
+        if got == 0u64 { break }
+        let view = buf.view_of()
+        if view.len() > 0u64 && view[view.len() - 1u64] == 10u8 { break }
+        guard += 1u64
+    }
+    let text = try { buf.to_str()? } catch { _ => "".clone() }
+    text.trim().clone()
+}
+
+// ---------------------------------------------------------------- small data helpers
+
+fn in_list(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+fn pad10(n: u64) -> str {
+    let digits = "${n}"
+    let out = std.text.with_capacity(12u64)
+    let k = digits.len()
+    while k < 10u64 {
+        out.push("0")
+        k += 1u64
+    }
+    out.push(digits)
+    out
+}
+
+fn valid_module_id(id: str) -> bool {
+    if id.len() == 0u64 { return false }
+    let first = id.byte(0u64)
+    if first < 97u8 || first > 122u8 { return false }
+    for i in 1u64..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn is_hex_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn is_sha256(s: str) -> bool {
+    if !s.starts_with("sha256:") || s.len() != 71u64 { return false }
+    for i in 7u64..71u64 {
+        if !is_hex_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn safe_owned_path(module_id: str, path: str) -> bool {
+    if path.starts_with("/") || path.contains("..") || path.contains("\\") { return false }
+    let mod_prefix = "modules/${module_id}/"
+    let test_prefix = "tests/modules/${module_id}/"
+    if !path.starts_with(mod_prefix) && !path.starts_with(test_prefix) { return false }
+    path.ends_with(".blood")
+}
+
+fn fmt_range(base: u64, limit: u64) -> str {
+    let end = if limit >= 1u64 { base + limit - 1u64 } else { base }
+    "${base}..${end}"
+}
+
+fn quoted_after(line: str, key: str) -> Option<str> {
+    let key_pos = match std.text.find_sub_in(line, 0u64, line.len(), key) {
+        .Some(pos) => pos,
+        .None => return .None,
+    }
+    let after = key_pos + key.len()
+    let open = match std.text.find_sub_in(line, after, line.len(), "\"") {
+        .Some(pos) => pos,
+        .None => return .None,
+    }
+    let close = match std.text.find_sub_in(line, open + 1u64, line.len(), "\"") {
+        .Some(pos) => pos,
+        .None => return .None,
+    }
+    .Some(line[open + 1u64..close].clone())
+}
+
+fn read_pins() -> Pins needs { std.sys.Fs } {
+    let toolchain = ""
+    let web = ""
+    if !file_exists("package.blood") {
+        return Pins { toolchain: toolchain, bloodWeb: web }
+    }
+    let text = read_text("package.blood")
+    for line in text.split("\n") {
+        let ln = line.trim()
+        if ln.contains("toolchain:") {
+            match quoted_after(ln, "toolchain:") {
+                .Some(value) => { toolchain = value },
+                .None => (),
+            }
+        }
+        if ln.contains("blood-web.git") && ln.contains("rev:") {
+            match quoted_after(ln, "rev:") {
+                .Some(value) => { web = value },
+                .None => (),
+            }
+        }
+    }
+    Pins { toolchain: toolchain, bloodWeb: web }
+}
+
+fn decode_lock(text: str) -> Option<ModulesLock> {
+    let parsed: Option<ModulesLock> = try { .Some(std.json.decode<ModulesLock>(text)?) } catch { _ => .None }
+    parsed
+}
+
+fn synthetic_empty_lock(pins: Pins) -> ModulesLock {
+    let empty: std.BTreeMap<str, LockModule> = std.BTreeMap.new()
+    ModulesLock {
+        schemaVersion: 1u64,
+        starter: StarterPins { name: "herman-blood-starter".clone(), toolchain: pins.toolchain.clone(), bloodWeb: pins.bloodWeb.clone() },
+        modules: empty,
+    }
+}
+
+// ---------------------------------------------------------------- semver (constraints used by requires)
+
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub parts: u64,
+    pub pre: str,
+    pub valid: bool,
+}
+
+fn mk_ver(major: u64, minor: u64, patch: u64) -> SemVer {
+    SemVer { major: major, minor: minor, patch: patch, parts: 3u64, pre: "".clone(), valid: true }
+}
+
+fn to_u64(s: str) -> Option<u64> {
+    let out: Option<u64> = try { .Some(std.num.parse_u64(s.trim())?) } catch { _ => .None }
+    out
+}
+
+fn parse_ver(raw_in: str) -> SemVer {
+    let raw = raw_in.trim()
+    let s0 = raw.clone()
+    let s1 = if s0.starts_with("v") || s0.starts_with("V") { s0[1u64..s0.len()].clone() } else { s0.clone() }
+    let s2 = match std.text.find_sub_in(s1, 0u64, s1.len(), "-") {
+        .Some(pos) => s1[0u64..pos].clone(),
+        .None => s1.clone(),
+    }
+    let pre = match std.text.find_sub_in(s1, 0u64, s1.len(), "-") {
+        .Some(pos) => {
+            let tail = s1[pos + 1u64..s1.len()].clone()
+            match std.text.find_sub_in(tail, 0u64, tail.len(), "+") {
+                .Some(plus) => tail[0u64..plus].clone(),
+                .None => tail,
+            }
+        },
+        .None => "".clone(),
+    }
+    let s3 = match std.text.find_sub_in(s2, 0u64, s2.len(), "+") {
+        .Some(pos) => s2[0u64..pos].clone(),
+        .None => s2.clone(),
+    }
+    let pieces = s3.split(".")
+    let major = 0u64
+    let minor = 0u64
+    let patch = 0u64
+    let count = 0u64
+    let valid = pieces.len() >= 1u64 && pieces.len() <= 3u64
+    let i = 0u64
+    while i < pieces.len() && i < 3u64 {
+        match to_u64(pieces[i]) {
+            .Some(v) => {
+                if i == 0u64 { major = v } else if i == 1u64 { minor = v } else { patch = v }
+                count += 1u64
+            },
+            .None => { return SemVer { major: 0u64, minor: 0u64, patch: 0u64, parts: 0u64, pre: "".clone(), valid: false } },
+        }
+        i += 1u64
+    }
+    if !valid || count != pieces.len() {
+        return SemVer { major: 0u64, minor: 0u64, patch: 0u64, parts: 0u64, pre: "".clone(), valid: false }
+    }
+    SemVer { major: major, minor: minor, patch: patch, parts: count, pre: pre, valid: true }
+}
+
+fn cmp_ver(a: SemVer, b: SemVer) -> i64 {
+    if a.major != b.major { return if a.major < b.major { -1i64 } else { 1i64 } }
+    if a.minor != b.minor { return if a.minor < b.minor { -1i64 } else { 1i64 } }
+    if a.patch != b.patch { return if a.patch < b.patch { -1i64 } else { 1i64 } }
+    if a.pre == b.pre { return 0i64 }
+    if a.pre == "" { return 1i64 }
+    if b.pre == "" { return -1i64 }
+    if a.pre < b.pre { return -1i64 }
+    1i64
+}
+
+fn satisfies_token(v: SemVer, token_in: str) -> bool {
+    let token = token_in.trim()
+    if token == "" { return false }
+    let op = ""
+    let rest = token.clone()
+    if token.starts_with(">=") { op = ">="; rest = token[2u64..token.len()].clone() }
+    else if token.starts_with("<=") { op = "<="; rest = token[2u64..token.len()].clone() }
+    else if token.starts_with("==") { op = "="; rest = token[2u64..token.len()].clone() }
+    else if token.starts_with(">") { op = ">"; rest = token[1u64..token.len()].clone() }
+    else if token.starts_with("<") { op = "<"; rest = token[1u64..token.len()].clone() }
+    else if token.starts_with("=") { op = "="; rest = token[1u64..token.len()].clone() }
+    else if token.starts_with("^") { op = "^"; rest = token[1u64..token.len()].clone() }
+    else if token.starts_with("~") { op = "~"; rest = token[1u64..token.len()].clone() }
+    if rest == "*" || rest == "x" || rest == "X" { return true }
+    if rest.contains("*") || rest.contains("x") || rest.contains("X") {
+        let pieces = rest.split(".")
+        let nums: Vec<u64> = []
+        for i in 0..pieces.len() {
+            let piece = pieces[i].trim()
+            if piece == "*" || piece == "x" || piece == "X" { break }
+            match to_u64(piece) {
+                .Some(n) => { nums.push(n) },
+                .None => { return false },
+            }
+        }
+        if nums.len() == 0u64 { return true }
+        let lower = mk_ver(nums[0u64], if nums.len() > 1u64 { nums[1u64] } else { 0u64 }, if nums.len() > 2u64 { nums[2u64] } else { 0u64 })
+        let upper = if nums.len() == 1u64 { mk_ver(nums[0u64] + 1u64, 0u64, 0u64) } else if nums.len() == 2u64 { mk_ver(nums[0u64], nums[1u64] + 1u64, 0u64) } else { mk_ver(nums[0u64], nums[1u64], nums[2u64] + 1u64) }
+        return cmp_ver(v, lower) >= 0i64 && cmp_ver(v, upper) < 0i64
+    }
+    let target = parse_ver(rest)
+    if !target.valid { return false }
+    let cmp = cmp_ver(v, target)
+    if op == "^" {
+        if cmp < 0i64 { return false }
+        let upper = if target.major > 0u64 { mk_ver(target.major + 1u64, 0u64, 0u64) } else if target.parts == 1u64 { mk_ver(1u64, 0u64, 0u64) } else if target.minor > 0u64 || target.parts == 2u64 { mk_ver(0u64, target.minor + 1u64, 0u64) } else { mk_ver(0u64, 0u64, target.patch + 1u64) }
+        return cmp_ver(v, upper) < 0i64
+    }
+    if op == "~" {
+        if cmp < 0i64 { return false }
+        let upper = if target.parts >= 3u64 { mk_ver(target.major, target.minor + 1u64, 0u64) } else { mk_ver(target.major + 1u64, 0u64, 0u64) }
+        return cmp_ver(v, upper) < 0i64
+    }
+    if op == "" || op == "=" { return cmp == 0i64 }
+    if op == ">=" { return cmp >= 0i64 }
+    if op == ">" { return cmp > 0i64 }
+    if op == "<=" { return cmp <= 0i64 }
+    if op == "<" { return cmp < 0i64 }
+    false
+}
+
+fn satisfies_group(v: SemVer, group: str) -> bool {
+    let cleaned = group.trim().replace(",", " ")
+    let raw = std.text.split_whitespace(cleaned)
+    let tokens: Vec<str> = []
+    let i = 0u64
+    while i < raw.len() {
+        let tk = raw[i].trim()
+        if tk == ">=" || tk == "<=" || tk == ">" || tk == "<" || tk == "=" || tk == "==" || tk == "^" || tk == "~" {
+            if i + 1u64 >= raw.len() { return false }
+            tokens.push("${tk}${raw[i + 1u64].trim()}")
+            i += 2u64
+        } else {
+            tokens.push(tk.clone())
+            i += 1u64
+        }
+    }
+    for j in 0..tokens.len() {
+        if !satisfies_token(v, tokens[j]) { return false }
+    }
+    true
+}
+
+fn satisfies(version: str, constraint: str) -> bool {
+    let v = parse_ver(version)
+    if !v.valid { return false }
+    let con = constraint.trim()
+    if con == "" { return false }
+    for group in con.split("||") {
+        if satisfies_group(v, group) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- registry rendering (mirrors installer output)
+
+fn ordered_ids(lock: ModulesLock) -> Vec<str> {
+    let ids = lock.modules.keys_cloned()
+    let keys: Vec<str> = []
+    for i in 0..ids.len() {
+        match lock.modules.get_view(ids[i]) {
+            .Some(m) => { keys.push("${pad10(m.routeBase)}:${ids[i]}") },
+            .None => { keys.push("${pad10(9999999999u64)}:${ids[i]}") },
+        }
+    }
+    keys.sort()
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key.len() > 11u64 { out.push(key[11u64..key.len()].clone()) }
+    }
+    out
+}
+
+fn empty_registry() -> str {
+    let out = std.text.with_capacity(1400u64)
+    out.push("/// Generated module registry. Placeholder until blood-modules installs modules.\n")
+    out.push("namespace app.modules\n\n")
+    out.push("pub const AUTH_ENABLED: bool = false\n")
+    out.push("pub const ROUTE_BASE: u32 = 100u32\n\n")
+    out.push("pub fn installed(id: str) -> bool {\n")
+    out.push("    let ids: [str] = []\n")
+    out.push("    for i in 0..ids.len() {\n")
+    out.push("        if id == ids[i] { return true }\n")
+    out.push("    }\n")
+    out.push("    false\n")
+    out.push("}\n\n")
+    out.push("pub fn work(limit: u64) -> u64 needs ${WORKER_NEEDS} {\n")
+    out.push("    let _ = limit\n")
+    out.push("    0u64\n")
+    out.push("}\n\n")
+    out.push("pub fn gate() -> app.authz.Gate {\n")
+    out.push("    app.authz.Gate.new()\n")
+    out.push("}\n\n")
+    out.push("pub fn nav(_signed_in: bool) -> Vec<app.ui.NavItem> { [] }\n\n")
+    out.push("pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { let _ = b }\n\n")
+    out.push("pub fn migrations() -> Vec<sql.Migration> { [] }\n\n")
+    out.push("pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } { 0u64 }\n\n")
+    out.push("pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {\n")
+    out.push("    app.ui.error_page(404u16, \"Not found\", \"The page does not exist.\")\n")
+    out.push("}\n")
+    out
+}
+
+fn render_registry(lock: ModulesLock) -> str {
+    let ids = ordered_ids(lock)
+    if ids.len() == 0u64 { return empty_registry() }
+    let auth_enabled = false
+    for i in 0..ids.len() {
+        match lock.modules.get_view(ids[i]) {
+            .Some(m) => { if m.providesAuth { auth_enabled = true } },
+            .None => (),
+        }
+    }
+    let auth_lit = if auth_enabled { "true".clone() } else { "false".clone() }
+    let out = std.text.with_capacity(6000u64)
+    out.push("/// Generated by blood-modules. Do not edit by hand; run blood-modules install or remove.\n")
+    out.push("namespace app.modules\n\n")
+    out.push("pub const AUTH_ENABLED: bool = ${auth_lit}\n")
+    out.push("pub const ROUTE_BASE: u32 = 100u32\n\n")
+    out.push("pub fn installed(id: str) -> bool {\n")
+    out.push("    let ids: [str] = [")
+    for i in 0..ids.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("\"${ids[i]}\"")
+    }
+    out.push("]\n")
+    out.push("    for i in 0..ids.len() {\n        if id == ids[i] { return true }\n    }\n    false\n}\n\n")
+    let worker_count = 0u64
+    for i in 0..ids.len() {
+        match lock.modules.get_view(ids[i]) {
+            .Some(m) => { if m.worker { worker_count += 1u64 } },
+            .None => (),
+        }
+    }
+    out.push("pub fn work(limit: u64) -> u64 needs ${WORKER_NEEDS} {\n")
+    if worker_count == 0u64 {
+        out.push("    let _ = limit\n    0u64\n}\n\n")
+    } else {
+        out.push("    let n: u64 = 0u64\n")
+        for i in 0..ids.len() {
+            match lock.modules.get_view(ids[i]) {
+                .Some(m) => { if m.worker { out.push("    n += app.modules.${ids[i]}.work(limit)\n") } },
+                .None => (),
+            }
+        }
+        out.push("    n\n}\n\n")
+    }
+    let policy_count = 0u64
+    for i in 0..ids.len() {
+        match lock.modules.get_view(ids[i]) {
+            .Some(m) => { if m.policies { policy_count += 1u64 } },
+            .None => (),
+        }
+    }
+    out.push("pub fn gate() -> app.authz.Gate {\n")
+    if policy_count == 0u64 {
+        out.push("    app.authz.Gate.new()\n}\n\n")
+    } else {
+        out.push("    let gate = app.authz.Gate.new()\n")
+        for i in 0..ids.len() {
+            match lock.modules.get_view(ids[i]) {
+                .Some(m) => { if m.policies { out.push("    app.modules.${ids[i]}.register_policies(mut gate)\n") } },
+                .None => (),
+            }
+        }
+        out.push("    gate\n}\n\n")
+    }
+    out.push("pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {\n")
+    out.push("    let items: Vec<app.ui.NavItem> = []\n")
+    for i in 0..ids.len() {
+        out.push("    let m = app.modules.${ids[i]}.nav(signed_in)\n")
+        out.push("    for i in 0..m.len() { items.push(m[i].clone()) }\n")
+    }
+    out.push("    items\n}\n\n")
+    out.push("pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {\n")
+    for i in 0..ids.len() { out.push("    app.modules.${ids[i]}.routes(mut b)?\n") }
+    out.push("}\n\n")
+    out.push("pub fn migrations() -> Vec<sql.Migration> {\n")
+    out.push("    let all: Vec<sql.Migration> = []\n")
+    for i in 0..ids.len() {
+        out.push("    let m = app.modules.${ids[i]}.migrations()\n")
+        out.push("    for i in 0..m.len() { all.push(m[i].clone()) }\n")
+    }
+    out.push("    all\n}\n\n")
+    out.push("pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {\n")
+    out.push("    let n: u64 = 0u64\n")
+    for i in 0..ids.len() { out.push("    n += app.modules.${ids[i]}.seed()\n") }
+    out.push("    n\n}\n\n")
+    out.push("pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {\n")
+    out.push("    let rid = req.route_id()\n")
+    for i in 0..ids.len() {
+        match lock.modules.get_view(ids[i]) {
+            .Some(m) => {
+                let end = m.routeBase + m.routeLimit
+                out.push("    if rid >= ${m.routeBase}u32 && rid < ${end}u32 { return app.modules.${ids[i]}.handle(mut req) }\n")
+            },
+            .None => (),
+        }
+    }
+    out.push("    app.ui.error_page(404u16, \"Not found\", \"The page does not exist.\")\n")
+    out.push("}\n")
+    out
+}
+
+// ---------------------------------------------------------------- validation analysis
+
+fn owner_of(paths: Vec<str>, owners: Vec<str>, needle: str) -> str {
+    for i in 0..paths.len() {
+        if paths[i] == needle { return owners[i].clone() }
+    }
+    "".clone()
+}
+
+fn analyze(lock: ModulesLock, pins: Pins) -> Analysis needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    let ids = lock.modules.keys_cloned()
+    if lock.schemaVersion != 1u64 {
+        errors.push("modules.lock.json uses an unsupported schema version (expected 1).")
+        return Analysis { errors: errors, warnings: warnings }
+    }
+    if lock.starter.toolchain != pins.toolchain || lock.starter.bloodWeb != pins.bloodWeb {
+        errors.push("modules.lock.json starter pins (toolchain ${lock.starter.toolchain}, bloodWeb ${lock.starter.bloodWeb}) differ from the target package.blood (toolchain ${pins.toolchain}, bloodWeb ${pins.bloodWeb}); reinstall the installed modules.")
+    }
+    let seen_paths: Vec<str> = []
+    let seen_owners: Vec<str> = []
+    let none_owned: Vec<str> = []
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        match lock.modules.get_view(id.clone()) {
+            .Some(m) => {
+                if m.id != id { errors.push("${id}: lock entry id does not match its key.") }
+                if m.routeBase < 100u64 || m.routeLimit < 1u64 || m.routeBase + m.routeLimit > 4294967295u64 {
+                    errors.push("${id}: lock route range is invalid.")
+                }
+                if !is_sha256(m.checksum.clone()) { errors.push("${id}: lock checksum must be sha256:<hex>.") }
+                if !is_sha256(m.manifestSha256.clone()) { errors.push("${id}: lock manifestSha256 must be sha256:<hex>.") }
+                if m.files.len() == 0u64 { errors.push("${id}: lock entry has no files.") }
+                if m.compatibility.toolchain.required != m.dependencies.toolchain || m.compatibility.toolchain.actual != pins.toolchain || m.compatibility.bloodWeb.required != m.dependencies.bloodWeb || m.compatibility.bloodWeb.actual != pins.bloodWeb {
+                    errors.push("${id}: lock compatibility record differs from the manifest and target pins; reinstall ${id}.")
+                }
+                if !satisfies(pins.toolchain.clone(), m.dependencies.toolchain.clone()) {
+                    errors.push("module \"${id}\" requires toolchain ${m.dependencies.toolchain}, but the target starter pins ${pins.toolchain}.")
+                }
+                if m.dependencies.bloodWeb != pins.bloodWeb {
+                    errors.push("module \"${id}\" requires bloodWeb ${m.dependencies.bloodWeb}, but the target starter pins ${pins.bloodWeb}.")
+                }
+                let file_paths = m.files.keys_cloned()
+                for k in 0..file_paths.len() {
+                    let path = file_paths[k].clone()
+                    if !safe_owned_path(id.clone(), path.clone()) {
+                        errors.push("${id}: lock file path is outside modules/${id}/ or tests/modules/${id}/: ${path}")
+                    }
+                    match m.files.get_view(path.clone()) {
+                        .Some(view_hash) => {
+                            let hash = view_hash.to_owned()
+                            if !is_sha256(hash.clone()) { errors.push("${id}: lock hash for ${path} is malformed.") }
+                            if in_list(seen_paths.clone(), path.clone()) {
+                                let other = owner_of(seen_paths.clone(), seen_owners.clone(), path.clone())
+                                errors.push("modules.lock.json lists ${path} for both \"${other}\" and \"${id}\"; refusing to guess.")
+                            } else {
+                                seen_paths.push(path.clone())
+                                seen_owners.push(id.clone())
+                            }
+                            let kind = file_kind(path.clone())
+                            if kind == "missing" {
+                                warnings.push("${id}: installed file is missing (lock drift): ${path}")
+                            } else if kind != "file" {
+                                warnings.push("${id}: installed file was modified locally (lock drift): ${path}")
+                            } else {
+                                let data = read_bytes(path.clone())
+                                if sha256_value(data) != hash {
+                                    warnings.push("${id}: installed file was modified locally (lock drift): ${path}")
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                let owned_paths = m.files.keys_cloned()
+                let extra_mod = find_untracked("modules/${id}", owned_paths.clone())
+                for k in 0..extra_mod.len() {
+                    warnings.push("${id}: untracked file in module directory (not owned by modules.lock.json): ${extra_mod[k]}")
+                }
+                let extra_tests = find_untracked("tests/modules/${id}", owned_paths.clone())
+                for k in 0..extra_tests.len() {
+                    warnings.push("${id}: untracked file in module test directory (not owned by modules.lock.json): ${extra_tests[k]}")
+                }
+            },
+            .None => { errors.push("${id}: missing lock entry.") },
+        }
+    }
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        match lock.modules.get_view(id.clone()) {
+            .Some(m) => {
+                let deps = m.dependencies.modules.keys_cloned()
+                for k in 0..deps.len() {
+                    let dep = deps[k].clone()
+                    let constraint = match m.dependencies.modules.get_view(dep.clone()) { .Some(c) => c.to_owned(), .None => "".clone() }
+                    if !lock.modules.contains(dep.clone()) {
+                        errors.push("Installed module \"${id}\" requires module \"${dep}\" (${constraint}), which is not installed. Install ${dep} first.")
+                    } else {
+                        match lock.modules.get_view(dep.clone()) {
+                            .Some(dm) => {
+                                if !satisfies(dm.version.clone(), constraint.clone()) {
+                                    errors.push("Installed module \"${id}\" requires module \"${dep}\" (${constraint}), but installed ${dep}@${dm.version} does not satisfy it.")
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    let route_keys: Vec<str> = []
+    for i in 0..ids.len() {
+        match lock.modules.get_view(ids[i]) {
+            .Some(m) => { route_keys.push("${pad10(m.routeBase)}:${ids[i]}") },
+            .None => (),
+        }
+    }
+    route_keys.sort()
+    for i in 0..route_keys.len() {
+        for j in i + 1u64..route_keys.len() {
+            let a_id = route_keys[i][11u64..route_keys[i].len()].clone()
+            let b_id = route_keys[j][11u64..route_keys[j].len()].clone()
+            match lock.modules.get_view(a_id.clone()) {
+                .Some(a) => match lock.modules.get_view(b_id.clone()) {
+                    .Some(b) => {
+                        if a.routeBase < b.routeBase + b.routeLimit && b.routeBase < a.routeBase + a.routeLimit {
+                            errors.push("Route range conflict between \"${a_id}\" (${fmt_range(a.routeBase, a.routeLimit)}) and \"${b_id}\" (${fmt_range(b.routeBase, b.routeLimit)}).")
+                        }
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+    }
+    let expected = render_registry(lock)
+    if !file_exists("app/modules.blood") {
+        errors.push("app/modules.blood is missing; reinstall the installed modules or run remove/install to regenerate it.")
+    } else {
+        let current = read_text("app/modules.blood")
+        if current != expected {
+            errors.push("app/modules.blood does not match modules.lock.json; reinstall the installed modules or remove one to regenerate it.")
+        }
+    }
+    let installed_ids: Vec<str> = ids.clone()
+    let roots: [str; 2] = ["modules".clone(), "tests/modules".clone()]
+    for r in 0..roots.len() {
+        let root = roots[r].clone()
+        let root_kind = file_kind(root.clone())
+        if root_kind == "missing" { continue }
+        if root_kind != "dir" {
+            warnings.push("untracked residue left in ${root} (not owned by modules.lock.json; files were not deleted): ${root}")
+            continue
+        }
+        let entries = list_dir(root.clone())
+        let names: Vec<str> = []
+        for k in 0..entries.len() { names.push(entries[k].name.clone()) }
+        names.sort()
+        let stray: Vec<str> = []
+        for k in 0..names.len() {
+            let name = names[k].clone()
+            if name == ".DS_Store" { continue }
+            let rel = "${root}/${name}"
+            let kind = file_kind(rel.clone())
+            if kind == "dir" {
+                if in_list(installed_ids.clone(), name.clone()) { continue }
+                let files = find_untracked(rel.clone(), none_owned.clone())
+                if files.len() > 0u64 {
+                    warnings.push("untracked residue left in ${rel} (not owned by modules.lock.json; files were not deleted): ${std.text.join(files, ", ")}")
+                }
+            } else {
+                stray.push(rel.clone())
+            }
+        }
+        if stray.len() > 0u64 {
+            warnings.push("untracked residue left in ${root} (not owned by modules.lock.json; files were not deleted): ${std.text.join(stray, ", ")}")
+        }
+    }
+    Analysis { errors: errors, warnings: warnings }
+}
+
+// ---------------------------------------------------------------- commands
+
+fn plural(n: u64, singular: str, many: str) -> str {
+    if n == 1u64 { singular.clone() } else { many.clone() }
+}
+
+fn read_lock_or_error() -> Option<ModulesLock> needs { std.sys.Fs, std.sys.Stdio } {
+    if !file_exists("modules.lock.json") { return .None }
+    match decode_lock(read_text("modules.lock.json")) {
+        .Some(lock) => .Some(lock),
+        .None => {
+            errln("Error: modules.lock.json is malformed or uses an unsupported schema version.")
+            .None
+        },
+    }
+}
+
+fn cmd_list() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !file_exists("modules.lock.json") { outln("No modules installed."); return 0u8 }
+    let maybe = read_lock_or_error()
+    let lock = match maybe { .Some(l) => l, .None => return 1u8 }
+    let ids = ordered_ids(lock)
+    if ids.len() == 0u64 { outln("No modules installed."); return 0u8 }
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        match lock.modules.get_view(id.clone()) {
+            .Some(m) => {
+                let flags = "routes ${fmt_range(m.routeBase, m.routeLimit)}"
+                if m.providesAuth { flags.push(", provides auth") }
+                if m.worker { flags.push(", worker") }
+                if m.policies { flags.push(", policies") }
+                outln("${id}@${m.version}  ${m.name}  (${flags})  files=${m.files.len()}")
+                if m.dependencies.modules.len() > 0u64 {
+                    let dep_ids = m.dependencies.modules.keys_cloned()
+                    let parts: Vec<str> = []
+                    for k in 0..dep_ids.len() {
+                        let c = match m.dependencies.modules.get_view(dep_ids[k]) { .Some(v) => v.to_owned(), .None => "".clone() }
+                        parts.push("${dep_ids[k]} ${c}")
+                    }
+                    outln("  requires: ${std.text.join(parts, ", ")}")
+                }
+            },
+            .None => (),
+        }
+    }
+    0u8
+}
+
+fn cmd_installed() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !file_exists("modules.lock.json") { return 0u8 }
+    let maybe = read_lock_or_error()
+    let lock = match maybe { .Some(l) => l, .None => return 1u8 }
+    let ids = ordered_ids(lock)
+    for i in 0..ids.len() { outln(ids[i].clone()) }
+    0u8
+}
+
+fn cmd_status() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let root = root_dir()
+    let pins = read_pins()
+    let lock = if file_exists("modules.lock.json") {
+        let maybe = read_lock_or_error()
+        match maybe { .Some(l) => l, .None => return 1u8 }
+    } else {
+        synthetic_empty_lock(pins.clone())
+    }
+    let ids = ordered_ids(lock)
+    let expected = render_registry(lock)
+    let registry_state = if !file_exists("app/modules.blood") { "missing".clone() } else if read_text("app/modules.blood") == expected { "in sync with modules.lock.json".clone() } else { "out of sync with modules.lock.json".clone() }
+    let analysis = analyze(lock, pins)
+    outln("Target: ${root}")
+    if ids.len() == 0u64 {
+        outln("Installed modules: 0 (none)")
+    } else {
+        outln("Installed modules: ${ids.len()} (${std.text.join(ids.clone(), ", ")})")
+    }
+    outln("Registry: ${registry_state}")
+    outln("Warnings: ${analysis.warnings.len()} (lock drift, untracked files, residue)")
+    outln("Errors: ${analysis.errors.len()}")
+    outln("Run ./scripts/modules.sh validate for details; remove <id> --yes to uninstall; install from the blood-modules catalog to add or reinstall.")
+    0u8
+}
+
+fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let strict = false
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index].trim()
+        if arg == "--strict" { strict = true }
+        else if arg == "--help" || arg == "-h" { print_usage(); return 0u8 }
+        else if arg.starts_with("-") { errln("Error: unknown option: ${arg}."); print_usage(); return 2u8 }
+        else { errln("Error: unexpected argument: ${arg}."); print_usage(); return 2u8 }
+        index += 1u64
+    }
+    if !file_exists("package.blood") {
+        errln("Error: target does not look like a Herman Blood starter (missing package.blood).")
+        return 1u8
+    }
+    let pins = read_pins()
+    if pins.toolchain == "" || pins.bloodWeb == "" {
+        errln("Error: target package.blood does not pin a toolchain and blood-web commit.")
+        return 1u8
+    }
+    let lock = if file_exists("modules.lock.json") {
+        let maybe = read_lock_or_error()
+        match maybe { .Some(l) => l, .None => return 1u8 }
+    } else {
+        synthetic_empty_lock(pins.clone())
+    }
+    let analysis = analyze(lock, pins)
+    for i in 0..analysis.warnings.len() { outln("Warning: ${analysis.warnings[i]}") }
+    if analysis.errors.len() > 0u64 {
+        for i in 0..analysis.errors.len() { errln("Error: ${analysis.errors[i]}") }
+        return 1u8
+    }
+    let warning_count = analysis.warnings.len()
+    if strict && warning_count > 0u64 {
+        errln("Error: ${warning_count} ${plural(warning_count, "warning", "warnings")} reported (--strict treats warnings as errors).")
+        return 1u8
+    }
+    let warning_note = ""
+    if warning_count > 0u64 { warning_note = " with ${warning_count} ${plural(warning_count, "warning", "warnings")}" }
+    let ids = lock.modules.keys_cloned()
+    if ids.len() == 0u64 {
+        outln("Target OK${warning_note}: 0 installed modules; app/modules.blood is the empty registry.")
+        return 0u8
+    }
+    outln("Target OK${warning_note}: ${ids.len()} installed ${plural(ids.len(), "module", "modules")} match modules.lock.json.")
+    for i in 0..ids.len() {
+        match lock.modules.get_view(ids[i]) {
+            .Some(m) => { outln("  ${ids[i]}@${m.version} (${m.files.len()} files)") },
+            .None => (),
+        }
+    }
+    0u8
+}
+
+fn cmd_remove(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let yes = false
+    let force = false
+    let strict = false
+    let module_id = ""
+    let index = 1u64
+    while index < args.len() {
+        let arg = args[index].trim()
+        if arg == "--yes" || arg == "-y" { yes = true }
+        else if arg == "--force" { force = true }
+        else if arg == "--strict" { strict = true }
+        else if arg == "--help" || arg == "-h" { print_usage(); return 0u8 }
+        else if arg.starts_with("-") { errln("Error: unknown option: ${arg}."); print_usage(); return 2u8 }
+        else if module_id == "" { module_id = arg.clone() }
+        else { errln("Error: unexpected argument: ${arg}."); print_usage(); return 2u8 }
+        index += 1u64
+    }
+    if module_id == "" { errln("Error: missing module id."); print_usage(); return 2u8 }
+    if !valid_module_id(module_id.clone()) {
+        errln("Error: invalid module id \"${module_id}\": use lowercase letters, digits or underscores.")
+        return 1u8
+    }
+    let root = root_dir()
+    if !file_exists("modules.lock.json") {
+        outln("${module_id} is not installed in ${root}; nothing to remove.")
+        return 0u8
+    }
+    let maybe_lock = read_lock_or_error()
+    let lock = match maybe_lock { .Some(l) => l, .None => return 1u8 }
+    if !lock.modules.contains(module_id.clone()) {
+        outln("${module_id} is not installed in ${root}; nothing to remove.")
+        return 0u8
+    }
+    let all_ids = lock.modules.keys_cloned()
+    let dependents: Vec<str> = []
+    for k in 0..all_ids.len() {
+        let id = all_ids[k].clone()
+        if id == module_id { continue }
+        match lock.modules.get_view(id.clone()) {
+            .Some(m) => {
+                if m.dependencies.modules.contains(module_id.clone()) {
+                    let constraint = match m.dependencies.modules.get_view(module_id.clone()) { .Some(c) => c.to_owned(), .None => "".clone() }
+                    dependents.push("${id}@${m.version} requires it (${constraint})")
+                }
+            },
+            .None => (),
+        }
+    }
+    if dependents.len() > 0u64 {
+        errln("Error: Cannot remove ${module_id}: installed ${std.text.join(dependents, "; ")}. Remove or upgrade the dependent module first.")
+        return 1u8
+    }
+    let version = ""
+    let owned_paths: Vec<str> = []
+    let locked_hashes: Vec<str> = []
+    match lock.modules.get_view(module_id.clone()) {
+        .Some(m) => {
+            version = m.version.clone()
+            owned_paths = m.files.keys_cloned()
+            for k in 0..owned_paths.len() {
+                let h = match m.files.get_view(owned_paths[k].clone()) { .Some(v) => v.to_owned(), .None => "".clone() }
+                locked_hashes.push(h)
+            }
+        },
+        .None => (),
+    }
+    let to_delete: Vec<str> = []
+    for k in 0..owned_paths.len() {
+        let path = owned_paths[k].clone()
+        let hash = locked_hashes[k].clone()
+        if !safe_owned_path(module_id.clone(), path.clone()) {
+            errln("Error: modules.lock.json lists unsafe path ${path}; refusing to remove ${module_id}.")
+            return 1u8
+        }
+        let owner = ""
+        for o in 0..all_ids.len() {
+            let other_id = all_ids[o].clone()
+            if other_id == module_id { continue }
+            match lock.modules.get_view(other_id.clone()) {
+                .Some(om) => { if om.files.contains(path.clone()) { owner = other_id.clone() } },
+                .None => (),
+            }
+        }
+        if owner != "" {
+            errln("Error: modules.lock.json lists ${path} for both \"${module_id}\" and \"${owner}\"; refusing to guess.")
+            return 1u8
+        }
+        let kind = file_kind(path.clone())
+        if kind == "missing" { continue }
+        if kind == "dir" {
+            errln("Error: installed path ${path} is now a directory; refusing to remove it.")
+            return 1u8
+        }
+        let removable = force
+        if !force && kind == "file" {
+            let data = read_bytes(path.clone())
+            if sha256_value(data) == hash { removable = true }
+        }
+        if !removable {
+            errln("Error: Refusing to remove modified file: ${path}. Re-run with --force to remove it with the module, or move your changes elsewhere.")
+            return 1u8
+        }
+        to_delete.push(path.clone())
+    }
+    if !yes {
+        out("Remove ${module_id}@${version} from ${root} (${to_delete.len()} file(s) to delete)? [y/N] ")
+        let answer = read_stdin_line()
+        if answer != "y" && answer != "Y" && answer != "yes" && answer != "YES" && answer != "Yes" {
+            outln("Aborted; pass --yes to confirm removal.")
+            return 1u8
+        }
+    }
+    let deleted = 0u64
+    for k in 0..to_delete.len() {
+        let path = to_delete[k].clone()
+        if remove_path(path.clone()) {
+            deleted += 1u64
+        } else {
+            errln("Error: failed to delete ${path}.")
+            return 1u8
+        }
+    }
+    prune_empty_dirs(to_delete.clone())
+    let _ = lock.modules.remove(module_id.clone())
+    let pins = read_pins()
+    if pins.toolchain != "" { lock.starter.toolchain = pins.toolchain.clone() }
+    if pins.bloodWeb != "" { lock.starter.bloodWeb = pins.bloodWeb.clone() }
+    let remaining = lock.modules.keys_cloned()
+    if remaining.len() > 0u64 {
+        match lock.modules.get_view(remaining[0u64].clone()) {
+            .Some(m) => { if m.compatibility.starter.name != "" { lock.starter.name = m.compatibility.starter.name.clone() } },
+            .None => (),
+        }
+    }
+    let registry = render_registry(lock)
+    if !write_text("app/modules.blood", registry) {
+        errln("Error: failed to write app/modules.blood.")
+        return 1u8
+    }
+    if remaining.len() == 0u64 {
+        if file_exists("modules.lock.json") {
+            if !remove_path("modules.lock.json") {
+                errln("Error: failed to remove modules.lock.json.")
+                return 1u8
+            }
+        }
+    } else {
+        let lock_text = "${std.json.encode_pretty(lock)}\n"
+        if !write_text("modules.lock.json", lock_text) {
+            errln("Error: failed to write modules.lock.json.")
+            return 1u8
+        }
+    }
+    let warnings: Vec<str> = []
+    let residue_dirs: [str; 2] = ["modules/${module_id}".clone(), "tests/modules/${module_id}".clone()]
+    let none_owned: Vec<str> = []
+    for r in 0..residue_dirs.len() {
+        let dir = residue_dirs[r].clone()
+        let files = find_untracked(dir.clone(), none_owned.clone())
+        if files.len() > 0u64 {
+            warnings.push("untracked residue left in ${dir} (not owned by modules.lock.json; files were not deleted): ${std.text.join(files, ", ")}")
+        }
+    }
+    outln("Removed ${module_id}@${version} from ${root} (${deleted} ${plural(deleted, "file", "files")} deleted).")
+    if remaining.len() == 0u64 {
+        outln("No modules remain installed; modules.lock.json was removed and app/modules.blood is the empty registry.")
+    } else {
+        outln("Remaining modules: ${std.text.join(remaining.clone(), ", ")}.")
+    }
+    outln("Note: database tables, data and migration history remain untouched; module source files were removed.")
+    for w in 0..warnings.len() { outln("Warning: ${warnings[w]}") }
+    if strict && warnings.len() > 0u64 {
+        errln("Error: ${warnings.len()} ${plural(warnings.len(), "warning", "warnings")} reported for remove ${module_id} (--strict treats warnings as errors).")
+        return 1u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0u64 { print_usage(); return 2u8 }
+    let cmd = args[0u64].trim()
+    if cmd == "help" || cmd == "--help" || cmd == "-h" { print_usage(); return 0u8 }
+    if cmd == "list" { return cmd_list() }
+    if cmd == "installed" || cmd == "ids" { return cmd_installed() }
+    if cmd == "status" { return cmd_status() }
+    if cmd == "validate" { return cmd_validate(args) }
+    if cmd == "remove" || cmd == "uninstall" { return cmd_remove(args) }
+    errln("Error: unknown command: ${cmd}.")
+    print_usage()
+    2u8
+}
+
+
+// ---------------------------------------------------------------- residue + pruning helpers
+
+fn find_untracked(dir: str, owned: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let kind = file_kind(dir.clone())
+    if kind == "missing" { return out }
+    if kind != "dir" {
+        if !in_list(owned.clone(), dir.clone()) { out.push(dir.clone()) }
+        return out
+    }
+    let entries = list_dir(dir.clone())
+    let names: Vec<str> = []
+    for i in 0..entries.len() { names.push(entries[i].name.clone()) }
+    names.sort()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        if name == ".DS_Store" { continue }
+        let rel = "${dir}/${name}"
+        let child_kind = file_kind(rel.clone())
+        if child_kind == "dir" {
+            let child = find_untracked(rel.clone(), owned.clone())
+            for j in 0..child.len() { out.push(child[j].clone()) }
+        } else if !in_list(owned.clone(), rel.clone()) {
+            out.push(rel.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+fn prune_empty_dirs(deleted: Vec<str>) needs { std.sys.Fs } {
+    for i in 0..deleted.len() {
+        let dir = parent_path(deleted[i].clone())
+        let guard = 0u64
+        while guard < 32u64 {
+            if dir == "" || dir == "." || dir == "modules" || dir == "tests" { break }
+            if file_kind(dir.clone()) != "dir" { break }
+            let entries = list_dir(dir.clone())
+            if entries.len() > 0u64 { break }
+            if !remove_path(dir.clone()) { break }
+            dir = parent_path(dir.clone())
+            guard += 1u64
+        }
+    }
+}

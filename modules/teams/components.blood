@@ -37,7 +37,17 @@ priv fn notice_message(code: str) -> str {
         "role" => "Member role updated.",
         "removed" => "Member removed.",
         "accepted" => "You joined the team.",
+        "transferred" => "Ownership transferred.",
         _ => "",
+    }
+}
+
+/// Honest invitation-email status shown with the one-time invite link on the team page.
+priv fn invite_mail_message(state: str) -> str {
+    match state {
+        "queued" => "Invitation created and queued for delivery. You can also share this link manually.",
+        "not_queued" => "Invitation created, but no email or notification was queued (email delivery may not be configured). Share this link manually.",
+        _ => "Invitation created. Share this link with the invitee.",
     }
 }
 

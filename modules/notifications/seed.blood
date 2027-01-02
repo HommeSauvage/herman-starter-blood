@@ -1,0 +1,25 @@
+/// Idempotent demo notification seed: one product welcome for the demo account.
+namespace app.modules.notifications
+
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    let raw_email = match std.sys.Env.var("DEMO_EMAIL") {
+        .Some(value) => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() { "demo@example.com".clone() } else { trimmed.clone() }
+        },
+        .None => "demo@example.com".clone(),
+    }
+    let email = app.identity.normalize_email(raw_email)
+    let .Some(user) = app.identity.find_user_by_email(email) else { return 0u64 }
+    if notification_exists_kind(user.id, "welcome") { return 0u64 }
+    let id = app.identity.new_id() catch { _ => return 0u64 }
+    let now = app.identity.now_ms()
+    let app_name = app.config.AppConfig.app_name()
+    let title = "Welcome to ${app_name}"
+    let body = "Your account is ready. Team invitations, security alerts, and product updates land here. Choose what reaches your email under Preferences."
+    if insert_notification(id, user.id, CAT_PRODUCT, "welcome", title, body, "/notifications", false, now) {
+        1u64
+    } else {
+        0u64
+    }
+}

@@ -2,6 +2,7 @@ target/
 data/
 *.db
 *.db-*
+*.key
 .env
 node_modules/
 bun.lock

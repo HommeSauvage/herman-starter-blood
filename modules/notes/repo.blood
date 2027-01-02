@@ -1,43 +1,43 @@
-/// SQL repository for notes. Every single-note write is scoped by `user_id` in SQL, and
-/// `find_by_id` is deliberately unscoped so `policy.find_owned` is the one visibility decision.
+/// SQL repository for notes. Visibility is decided in `policy`; list candidates are scoped to
+/// notes the user authored or can reach through current teams, and single-note writes run only
+/// after `policy.find_visible` has authorized the caller.
 namespace app.modules.notes
 
-/// Lists a user's notes newest first. `rowid` breaks same-millisecond ties by insertion order.
-priv fn list_for_user(user_id: str) -> Vec<Note> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, user_id, title, body, created_at_ms, updated_at_ms FROM notes WHERE user_id = ${user_id} ORDER BY created_at_ms DESC, rowid DESC".query_as<Note>()?
+/// Candidate notes for `user_id`: every note they authored plus every note in teams they are a
+/// current member of, newest first. `policy.visible_notes` filters this to what they may see.
+/// `rowid` breaks same-millisecond ties by insertion order.
+priv fn list_candidates(user_id: str, team_ids: Vec<str>) -> Vec<Note> needs { sql.Db } fails { sql.Error } {
+    let team_scope = sql.in_list(sql.frag("n.team_id"), team_ids)
+    sql"SELECT n.id AS id, n.user_id AS user_id, n.team_id AS team_id, n.title AS title, n.body AS body, n.created_at_ms AS created_at_ms, n.updated_at_ms AS updated_at_ms, COALESCE(u.name, 'Unknown author') AS author_name FROM notes n LEFT JOIN users u ON u.id = n.user_id WHERE n.user_id = ${user_id} OR (n.team_id != '' AND ${team_scope}) ORDER BY n.created_at_ms DESC, n.rowid DESC".query_as<Note>()?
 }
 
-/// Finds a note by id alone (no owner filter). Callers must go through `policy.find_owned`.
+/// Finds a note by id alone (no visibility filter), with its author's display name.
+/// Callers must go through `policy.find_visible`.
 priv fn find_by_id(id: str) -> Option<Note> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, user_id, title, body, created_at_ms, updated_at_ms FROM notes WHERE id = ${id}".query_opt<Note>()?
+    sql"SELECT n.id AS id, n.user_id AS user_id, n.team_id AS team_id, n.title AS title, n.body AS body, n.created_at_ms AS created_at_ms, n.updated_at_ms AS updated_at_ms, COALESCE(u.name, 'Unknown author') AS author_name FROM notes n LEFT JOIN users u ON u.id = n.user_id WHERE n.id = ${id}".query_opt<Note>()?
 }
 
-/// Inserts a note owned by `user_id` and returns the stored row.
-priv fn insert_note(user_id: str, id: str, note: ValidatedNote, now_ms: i64) -> Note needs { sql.Db } fails { sql.Error } {
+/// Inserts a note authored by `user_id` with the validated visibility team id.
+priv fn insert_note(user_id: str, id: str, note: ValidatedNote, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let title = note.title.clone()
     let body = note.body.clone()
-    let _ = sql"INSERT INTO notes (id, user_id, title, body, created_at_ms, updated_at_ms) VALUES (${id}, ${user_id}, ${title}, ${body}, ${now_ms}, ${now_ms})".exec()?
-    Note {
-        id: id.clone(),
-        user_id: user_id.clone(),
-        title: note.title.clone(),
-        body: note.body.clone(),
-        created_at_ms: now_ms,
-        updated_at_ms: now_ms,
-    }
-}
-
-/// Updates title/body of a note owned by `user_id`; returns true when a row matched.
-priv fn update_owned(user_id: str, id: str, note: ValidatedNote, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    let title = note.title.clone()
-    let body = note.body.clone()
-    let changed = sql"UPDATE notes SET title = ${title}, body = ${body}, updated_at_ms = ${now_ms} WHERE id = ${id} AND user_id = ${user_id}".exec()?
+    let team_id = note.team_id.clone()
+    let changed = sql"INSERT INTO notes (id, user_id, team_id, title, body, created_at_ms, updated_at_ms) VALUES (${id}, ${user_id}, ${team_id}, ${title}, ${body}, ${now_ms}, ${now_ms})".exec()?
     changed > 0i64
 }
 
-/// Deletes a note owned by `user_id`; returns true when a row was removed.
-priv fn delete_owned(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let changed = sql"DELETE FROM notes WHERE id = ${id} AND user_id = ${user_id}".exec()?
+/// Updates title, body, and (only when policy allows) team of a previously authorized note.
+priv fn update_note(id: str, note: ValidatedNote, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let title = note.title.clone()
+    let body = note.body.clone()
+    let team_id = note.team_id.clone()
+    let changed = sql"UPDATE notes SET title = ${title}, body = ${body}, team_id = ${team_id}, updated_at_ms = ${now_ms} WHERE id = ${id}".exec()?
+    changed > 0i64
+}
+
+/// Deletes a previously authorized note by id.
+priv fn delete_note(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = sql"DELETE FROM notes WHERE id = ${id}".exec()?
     changed > 0i64
 }
 

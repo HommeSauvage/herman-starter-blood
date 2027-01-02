@@ -1,0 +1,208 @@
+/// Passkeys native tests: Relying Party / Origin pinning, production fail-closed config,
+/// secure __Host- session cookies, malformed payloads, duplicate credentials, cross-user
+/// registration challenges, and the per-account passkey limit.
+namespace tests.modules.passkeys
+
+test "APP_URL pins the relying party and rejects origin and scheme mismatches" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(app_url_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_alice", "Alice", "alice@example.com", "password123", true)?
+        let alice = sign_in("u_alice", 31u8)?
+        assert register_passkey(alice, "Laptop", "password123", entropy(93u8), b"alice-cred-rp")?
+
+        let ok = fetch_signin_options("")?
+        assert ok.rp_id == RP_ID
+
+        // Same host with the wrong scheme fails against APP_URL.
+        let scheme = http.Call.execute(post_json_at("/passkeys/sign-in/options", "{}", "", "https://app.test"))?
+        assert scheme.status == 403u16 && (scheme.text()?).contains("origin_mismatch")
+
+        // A foreign Origin without a matching Host is rejected by CSRF first.
+        let foreign = http.Call.execute(post_json_at("/passkeys/sign-in/options", "{}", "", "http://evil.test"))?
+        assert foreign.status == 403u16
+
+        // X-Forwarded-Host is ignored when TRUST_FORWARDED_HOST is off.
+        let xfh = http.Call.execute(post_json_with_header("/passkeys/sign-in/options", "{}", ORIGIN, "X-Forwarded-Host", "evil.test"))?
+        assert xfh.status == 200u16
+        let xfh_opts = std.json.decode<web.auth.AuthenticationOptions>(xfh.text()?) catch { _ => { assert false; return } }
+        assert xfh_opts.rp_id == RP_ID
+
+        // Registration options follow the same Relying Party and reject scheme mismatch too.
+        let reg_bad = http.Call.execute(post_json_at("/passkeys/register/options", "{\"label\":\"X\",\"password\":\"password123\"}", alice, "https://app.test"))?
+        assert reg_bad.status == 403u16 && (reg_bad.text()?).contains("origin_mismatch")
+
+        // Sign-in page uses APP_URL for its Relying Party (GET has no Origin requirement).
+        let page = http.Call.execute(req_get_anon("/passkeys/sign-in"))?
+        assert page.status == 200u16
+    }
+}
+
+test "production requires APP_URL and fails closed without it" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(prod_no_url_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com", true)?
+        let alice = sign_in("u_alice", 32u8)?
+        let opts = http.Call.execute(post_json_at("/passkeys/sign-in/options", "{}", "", ORIGIN))?
+        assert opts.status == 503u16 && (opts.text()?).contains("not_configured")
+        let prod_cookie = "__Host-bw_session=${alice}"
+        let reg_req = post_json_raw_cookie("/passkeys/register/options", "{\"label\":\"X\",\"password\":\"x\"}", prod_cookie.clone(), ORIGIN)?
+        let reg = http.Call.execute(reg_req)?
+        assert reg.status == 503u16
+        let page = http.Call.execute(req_get_anon("/passkeys/sign-in"))?
+        assert page.status == 503u16
+        assert (page.text()?).contains("Passkeys are not configured")
+        // Management page does not depend on the Relying Party and still loads for verified users.
+        let manage = http.Call.execute(req_get_raw_cookie("/passkeys", prod_cookie))?
+        assert manage.status == 200u16
+    }
+}
+
+test "production pinning matches APP_URL and passkey sign-in sets a secure __Host- cookie" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(prod_origin_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_alice", "Alice", "alice@example.com", "password123", true)?
+
+        // Password login works in production and sets the secure __Host- session cookie.
+        let login_form = join_pairs([pair("email", "alice@example.com"), pair("password", "password123")])
+        let login = http.Call.execute(post_form_at("/login", login_form, "", ORIGIN))?
+        assert login.status == 303u16
+        let login_cookie = cookie_from(login)
+        assert login_cookie.starts_with("__Host-bw_session=")
+        let login_set = login.header("Set-Cookie") ?? ""
+        assert login_set.contains("Secure") && login_set.contains("HttpOnly")
+
+        // Register a passkey through the production cookie (auth guard reads __Host- name).
+        let reg_opts_req = post_json_raw_cookie("/passkeys/register/options", "{\"label\":\"Prod key\",\"password\":\"password123\"}", login_cookie.clone(), ORIGIN)?
+        let reg_opts_resp = http.Call.execute(reg_opts_req)?
+        assert reg_opts_resp.status == 200u16
+        let reg_opts = std.json.decode<web.auth.RegistrationOptions>(reg_opts_resp.text()?) catch { _ => { assert false; return } }
+        assert reg_opts.rp.id == RP_ID
+        let cred_id: Vec<u8> = b"prod-cred"
+        let seed = entropy(94u8)
+        let reg_body = register_body(RP_ID, "Prod key", seed, cred_id, reg_flags(), 0u32, reg_opts.challenge, ORIGIN)?
+        let reg_verify_req = post_json_raw_cookie("/passkeys/register/verify", reg_body, login_cookie.clone(), ORIGIN)?
+        let reg_verify = http.Call.execute(reg_verify_req)?
+        assert reg_verify.status == 200u16
+        assert count_passkeys("u_alice")? == 1i64
+
+        // Passkey sign-in mints a fresh secure __Host- cookie that authenticates management.
+        let opts = fetch_signin_options("")?
+        let handle = web.auth.base64url_encode("u_alice")
+        let assertion = assertion_body(RP_ID, seed, cred_id, up_uv(), 1u32, opts.challenge.clone(), ORIGIN, .Some(handle))?
+        let signed = http.Call.execute(post_json_at("/passkeys/sign-in/verify", assertion, "", ORIGIN))?
+        assert signed.status == 200u16
+        let passkey_cookie = cookie_from(signed)
+        assert passkey_cookie.starts_with("__Host-bw_session=")
+        let signed_set = signed.header("Set-Cookie") ?? ""
+        assert signed_set.contains("Secure") && signed_set.contains("HttpOnly") && signed_set.contains("SameSite=Lax")
+        let manage = http.Call.execute(req_get_raw_cookie("/passkeys", passkey_cookie))?
+        assert manage.status == 200u16
+        assert (manage.text()?).contains("Prod key")
+    }
+}
+
+test "malformed payloads, duplicate credentials, cross-user challenges, and the passkey limit fail closed" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_alice", "Alice", "alice@example.com", "password123", true)?
+        insert_user_with_password("u_bob", "Bob", "bob@example.com", "password123", true)?
+        let alice = sign_in("u_alice", 33u8)?
+        let bob = sign_in("u_bob", 34u8)?
+
+        // Malformed JSON, oversized bodies, and bad email hints get clear 4xx JSON errors.
+        let bad_json = http.Call.execute(post_json_at("/passkeys/sign-in/options", "not json", "", ORIGIN))?
+        assert bad_json.status == 400u16 && (bad_json.text()?).contains("invalid_request")
+        let big = std.text.repeat("a", 20_000u64)
+        let too_big = http.Call.execute(post_json_at("/passkeys/sign-in/options", big.clone(), "", ORIGIN))?
+        assert too_big.status == 413u16 && (too_big.text()?).contains("payload_too_large")
+        let long_email = std.text.repeat("a", 300u64)
+        let bad_email = http.Call.execute(post_json_at("/passkeys/sign-in/options", "{\"email\":\"${long_email}\"}", "", ORIGIN))?
+        assert bad_email.status == 400u16 && (bad_email.text()?).contains("invalid_email")
+
+        // Malformed assertions and registration payloads fail closed with generic errors.
+        let verify_empty = http.Call.execute(post_json_at("/passkeys/sign-in/verify", "{}", "", ORIGIN))?
+        assert verify_empty.status == 400u16 && (verify_empty.text()?).contains("invalid_request")
+        let verify_bad = http.Call.execute(post_json_at("/passkeys/sign-in/verify", assertion_json("bogus", "!!!", "YQ", "YQ", .None), "", ORIGIN))?
+        assert verify_bad.status == 401u16 && (verify_bad.text()?).contains("sign_in_failed")
+        let reg_bad_json = http.Call.execute(post_json_at("/passkeys/register/options", "not json", alice, ORIGIN))?
+        assert reg_bad_json.status == 400u16
+        let reg_too_big = http.Call.execute(post_json_at("/passkeys/register/options", big.clone(), alice, ORIGIN))?
+        assert reg_too_big.status == 413u16
+        let rv_bad_json = http.Call.execute(post_json_at("/passkeys/register/verify", "not json", alice, ORIGIN))?
+        assert rv_bad_json.status == 400u16
+        let rv_missing = http.Call.execute(post_json_at("/passkeys/register/verify", "{\"label\":\"X\"}", alice, ORIGIN))?
+        assert rv_missing.status == 400u16 && (rv_missing.text()?).contains("invalid_request")
+        let rv_bad_att = http.Call.execute(post_json_at("/passkeys/register/verify", "{\"label\":\"X\",\"response\":{\"id\":\"YQ\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"YQ\",\"attestationObject\":\"YQ\"}}}", alice, ORIGIN))?
+        assert rv_bad_att.status == 401u16 && (rv_bad_att.text()?).contains("registration_failed")
+        assert count_all_passkeys()? == 0i64
+
+        // A registration challenge begun for Alice cannot be redeemed by Bob.
+        let alice_opts = fetch_register_options(alice, "Alice key", "password123")?
+        let bob_over_alice = register_body(RP_ID, "Bob sneaky", entropy(95u8), b"bob-sneaky", reg_flags(), 0u32, alice_opts.challenge, ORIGIN)?
+        let bob_attempt = http.Call.execute(post_json_at("/passkeys/register/verify", bob_over_alice, bob, ORIGIN))?
+        assert bob_attempt.status == 401u16
+        assert count_all_passkeys()? == 0i64
+
+        // Duplicate credential IDs are rejected across users; the challenge is still consumed.
+        let dup_id: Vec<u8> = b"dup-cred"
+        assert register_passkey(alice, "Alice key", "password123", entropy(96u8), dup_id)?
+        let bob_opts = fetch_register_options(bob, "Bob key", "password123")?
+        let bob_dup = register_body(RP_ID, "Bob key", entropy(96u8), dup_id, reg_flags(), 0u32, bob_opts.challenge, ORIGIN)?
+        let dup_resp = http.Call.execute(post_json_at("/passkeys/register/verify", bob_dup, bob, ORIGIN))?
+        assert dup_resp.status == 409u16 && (dup_resp.text()?).contains("credential_exists")
+        assert count_all_passkeys()? == 1i64
+        assert stored_label(b64(dup_id))? == "Alice key"
+        assert count_challenges()? == 0i64
+
+        // Twenty passkeys fill an account; the 21st registration options call is refused.
+        insert_user_with_password("u_limit", "Limit", "limit@example.com", "password123", true)?
+        let limit_user = sign_in("u_limit", 35u8)?
+        let now = app.identity.now_ms()
+        for i in 0..20u64 {
+            let pid = "limit-${i}"
+            let owner = "u_limit"
+            let label = "Key ${i}"
+            let pubkey = "YQ"
+            let alg = -8i64
+            let zero = 0i64
+            let transports = "[]"
+            let aaguid = ""
+            let _ = sql"INSERT INTO auth_passkeys (id, user_id, label, public_key_b64, alg, sign_count, backup_eligible, backup_state, transports_json, aaguid_hex, created_at_ms, last_used_at_ms) VALUES (${pid}, ${owner}, ${label}, ${pubkey}, ${alg}, ${zero}, ${zero}, ${zero}, ${transports}, ${aaguid}, ${now}, NULL)".exec()?
+        }
+        let limit_resp = http.Call.execute(post_json_at("/passkeys/register/options", "{\"label\":\"Too many\",\"password\":\"password123\"}", limit_user, ORIGIN))?
+        assert limit_resp.status == 400u16 && (limit_resp.text()?).contains("passkey_limit")
+        assert count_passkeys("u_limit")? == 20i64
+    }
+}

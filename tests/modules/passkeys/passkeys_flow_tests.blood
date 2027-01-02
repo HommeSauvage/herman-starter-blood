@@ -1,0 +1,179 @@
+/// Passkeys module native tests: pages and asset surface, full registration/sign-in
+/// ceremonies with a pure-Blood EdDSA virtual authenticator, replay/expiry/kind/user binding,
+/// sign-count advance, duplicate credentials, and session issuance.
+namespace tests.modules.passkeys
+
+test "passkeys pages, client script, and navigation surface" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com", true)?
+        let alice = sign_in("u_alice", 1u8)?
+
+        // Guest sign-in page: Tap CSP allows the external script; no inline scripts.
+        let page = http.Call.execute(req_get_anon("/passkeys/sign-in"))?
+        assert page.status == 200u16
+        let csp = page.header("Content-Security-Policy") ?? ""
+        assert csp.contains("script-src 'self'")
+        assert csp.contains("connect-src 'self'")
+        let html = page.text()?
+        assert html.contains("data-passkey-signin-form")
+        assert html.contains("data-passkey-signin-submit")
+        assert html.contains("src=\"/passkeys/client.js\"")
+        assert html.contains("defer")
+        assert html.contains("Sign in with passkey")
+        assert !html.contains("<script>")
+        assert html.contains("<noscript>")
+        assert html.contains("href=\"/login\"")
+
+        // Optional email prefill is escaped.
+        let prefill = http.Call.execute(req_get_anon("/passkeys/sign-in?email=alice%40example.com"))?
+        assert prefill.status == 200u16
+        assert (prefill.text()?).contains("value=\"alice@example.com\"")
+        let xss = http.Call.execute(req_get_anon("/passkeys/sign-in?email=%3Cscript%3Ealert(1)%3C%2Fscript%3E"))?
+        assert !(xss.text()?).contains("<script>alert(1)</script>")
+        assert (xss.text()?).contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+
+        // External client script: correct MIME, no-store, nosniff, safe DOM APIs only.
+        let js = http.Call.execute(req_get_anon("/passkeys/client.js"))?
+        assert js.status == 200u16
+        assert (js.header("Content-Type") ?? "") == "text/javascript; charset=utf-8"
+        assert (js.header("Cache-Control") ?? "") == "no-store"
+        assert (js.header("X-Content-Type-Options") ?? "") == "nosniff"
+        let script = js.text()?
+        assert script.contains("navigator.credentials.get")
+        assert script.contains("navigator.credentials.create")
+        assert script.contains("data-passkey-add-form")
+        assert script.contains("textContent")
+        assert !script.contains("innerHTML")
+        assert !script.contains("eval(")
+        assert !script.contains("document.write")
+        assert !script.contains("<script")
+
+        // Anonymous and stale-cookie management requests redirect to /login.
+        let anon = http.Call.execute(req_get_anon("/passkeys"))?
+        assert anon.status == 303u16 && location_of(anon) == "/login"
+        let stale = http.Call.execute(req_get("/passkeys", "not-a-real-token"))?
+        assert stale.status == 303u16 && location_of(stale) == "/login"
+
+        // Guest navigation has no Passkeys item; signed-in navigation and page do.
+        let home_anon = http.Call.execute(req_get_anon("/"))?
+        assert !(home_anon.text()?).contains("href=\"/passkeys\"")
+        let manage = http.Call.execute(req_get("/passkeys", alice))?
+        assert manage.status == 200u16
+        let manage_html = manage.text()?
+        assert manage_html.contains("href=\"/passkeys\"")
+        assert manage_html.contains("data-passkey-add-form")
+        assert manage_html.contains("data-passkey-add-submit")
+        assert manage_html.contains("name=\"label\"")
+        assert manage_html.contains("name=\"password\"")
+        assert manage_html.contains("No passkeys yet")
+        assert manage_html.contains("href=\"/settings/security\"")
+        assert manage_html.contains("src=\"/passkeys/client.js\"")
+        let manage_csp = manage.header("Content-Security-Policy") ?? ""
+        assert manage_csp.contains("script-src 'self'")
+
+        // Signed-in visitors to the guest sign-in page go to management.
+        let signed_in_guest = http.Call.execute(req_get("/passkeys/sign-in", alice))?
+        assert signed_in_guest.status == 303u16 && location_of(signed_in_guest) == "/passkeys"
+    }
+}
+
+test "passkey registration lifecycle is verified, single-use, and owner-scoped" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_alice", "Alice", "alice@example.com", "password123", true)?
+        let alice = sign_in("u_alice", 2u8)?
+        let seed = entropy(60u8)
+        let cred_id: Vec<u8> = b"alice-cred-1"
+        let cred_b64 = b64(cred_id)
+
+        // Registration options require a label and the current password.
+        let missing_pw = http.Call.execute(post_json_at("/passkeys/register/options", "{\"label\":\"Laptop\"}", alice, ORIGIN))?
+        assert missing_pw.status == 400u16
+        assert (missing_pw.text()?).contains("password_required")
+        let wrong_pw = http.Call.execute(post_json_at("/passkeys/register/options", "{\"label\":\"Laptop\",\"password\":\"wrong-password\"}", alice, ORIGIN))?
+        assert wrong_pw.status == 403u16
+        assert (wrong_pw.text()?).contains("invalid_password")
+        let blank_label = http.Call.execute(post_json_at("/passkeys/register/options", "{\"label\":\"   \",\"password\":\"password123\"}", alice, ORIGIN))?
+        assert blank_label.status == 400u16
+        assert (blank_label.text()?).contains("invalid_label")
+
+        let opts_resp = http.Call.execute(post_json_at("/passkeys/register/options", "{\"label\":\"Laptop\",\"password\":\"password123\"}", alice, ORIGIN))?
+        assert opts_resp.status == 200u16
+        let reg_opts = std.json.decode<web.auth.RegistrationOptions>(opts_resp.text()?) catch { _ => { assert false; return } }
+        assert reg_opts.rp.id == RP_ID
+        assert reg_opts.rp.name == "Passkeys Test Starter"
+        assert reg_opts.user.name == "alice@example.com"
+        assert reg_opts.user.display_name == "Alice"
+        assert reg_opts.authenticator_selection.user_verification == "required"
+        assert reg_opts.exclude_credentials.len() == 0u64
+        assert count_challenges()? == 1i64
+        let reg_challenge = reg_opts.challenge.clone()
+
+        // Verify stores the passkey, consumes the challenge, and redirects to management.
+        let reg_body = register_body(RP_ID, "Laptop", seed, cred_id, reg_flags(), 0u32, reg_challenge, ORIGIN)?
+        let verified = http.Call.execute(post_json_at("/passkeys/register/verify", reg_body, alice, ORIGIN))?
+        assert verified.status == 200u16
+        let redirect = std.json.decode<RedirectBody>(verified.text()?) catch { _ => { assert false; return } }
+        assert redirect.redirect == "/passkeys?added=1"
+        assert count_passkeys("u_alice")? == 1i64
+        assert stored_label(cred_b64.clone())? == "Laptop"
+        assert count_challenges()? == 0i64
+
+        // Replaying the registration response fails: the challenge is single-use.
+        let replay = http.Call.execute(post_json_at("/passkeys/register/verify", reg_body, alice, ORIGIN))?
+        assert replay.status == 401u16
+        assert (replay.text()?).contains("registration_failed")
+        assert count_all_passkeys()? == 1i64
+
+        // Management page lists the passkey with rename/delete forms and the added flash.
+        let manage = http.Call.execute(req_get("/passkeys?added=1", alice))?
+        assert manage.status == 200u16
+        let html = manage.text()?
+        assert html.contains("Passkey added. You can now sign in with it.")
+        assert html.contains("Laptop")
+        assert html.contains("action=\"/passkeys/${cred_b64}/rename\"")
+        assert html.contains("action=\"/passkeys/${cred_b64}/delete\"")
+        assert html.contains("name=\"confirm\"")
+        assert html.contains("value=\"delete\"")
+        assert !html.contains("No passkeys yet")
+
+        // A second registration options call excludes the existing credential.
+        let opts2 = http.Call.execute(post_json_at("/passkeys/register/options", "{\"label\":\"Backup\",\"password\":\"password123\"}", alice, ORIGIN))?
+        assert opts2.status == 200u16
+        let reg2 = std.json.decode<web.auth.RegistrationOptions>(opts2.text()?) catch { _ => { assert false; return } }
+        assert reg2.exclude_credentials.len() == 1u64
+        assert reg2.exclude_credentials[0u64].id == cred_b64
+
+        // Registration requires the user-verified flag even when the option asked for it.
+        let no_uv = register_body(RP_ID, "No UV", entropy(61u8), b"alice-cred-uv", 0x41u8, 0u32, reg2.challenge.clone(), ORIGIN)?
+        let no_uv_resp = http.Call.execute(post_json_at("/passkeys/register/verify", no_uv, alice, ORIGIN))?
+        assert no_uv_resp.status == 401u16
+        assert count_all_passkeys()? == 1i64
+
+        // An expired registration challenge is rejected and removed.
+        let opts3 = fetch_register_options(alice, "Expired", "password123")?
+        assert expire_challenge(opts3.challenge.clone())
+        let expired_body = register_body(RP_ID, "Expired", entropy(62u8), b"alice-cred-exp", reg_flags(), 0u32, opts3.challenge.clone(), ORIGIN)?
+        let expired_resp = http.Call.execute(post_json_at("/passkeys/register/verify", expired_body, alice, ORIGIN))?
+        assert expired_resp.status == 401u16
+        assert count_all_passkeys()? == 1i64
+        assert count_challenges()? == 0i64
+    }
+}

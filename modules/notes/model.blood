@@ -1,43 +1,64 @@
-/// Notes domain model: the persisted row, a submitted draft, and validation result shapes.
+/// Notes domain model: the persisted row (with author and team scope), a submitted draft,
+/// validation result shapes, and per-field errors.
 namespace app.modules.notes
 
-/// A persisted note. `user_id` is the owner's core `users.id`; v0.1 notes are private to one user.
+/// A persisted note. `user_id` is the author's core `users.id`; `team_id` is "" for a personal
+/// note or the owning team's id for a shared note. `author_name` comes from a core `users` join
+/// (it is never stored on the note row).
 @derive(sql.Row)
 priv struct Note {
     pub id: str
     pub user_id: str
+    pub team_id: str
     pub title: str
     pub body: str
     pub created_at_ms: i64
     pub updated_at_ms: i64
+    pub author_name: str
 }
 
-/// Raw title/body text submitted by the new/edit note form, before validation.
+/// Raw text submitted by the new/edit note form, before validation. `team_id` is the submitted
+/// visibility: "" for Personal, otherwise a team id (validated server-side against membership).
 priv struct NoteDraft {
     pub title: str
     pub body: str
+    pub team_id: str
 }
 
-/// A draft that passed validation: outer whitespace trimmed, newlines normalized to `\n`.
+/// A draft that passed validation: trimmed/normalized title and body plus the resolved team id
+/// ("" for Personal). Updates keep the existing team unless the note's team was deleted.
 priv struct ValidatedNote {
     pub title: str
     pub body: str
+    pub team_id: str
 }
 
 /// Per-field validation messages. An empty message means that field is valid.
 priv struct NoteErrors {
     pub title: str
     pub body: str
+    pub team: str
 }
 
 priv fn errors_valid(errors: NoteErrors) -> bool {
-    errors.title.is_empty() && errors.body.is_empty()
+    errors.title.is_empty() && errors.body.is_empty() && errors.team.is_empty()
 }
 
 priv fn empty_draft() -> NoteDraft {
-    NoteDraft { title: "", body: "" }
+    NoteDraft { title: "", body: "", team_id: "" }
 }
 
 priv fn empty_errors() -> NoteErrors {
-    NoteErrors { title: "", body: "" }
+    NoteErrors { title: "", body: "", team: "" }
+}
+
+/// Draft used to prefill the edit form: stored text, and the stored team unless the team is
+/// orphaned (then visibility defaults to Personal so saving clears the dead team id).
+priv fn edit_draft(note: Note, orphan: bool) -> NoteDraft {
+    let initial_team = if orphan { "" } else { note.team_id.clone() }
+    NoteDraft {
+        title: note.title.clone(),
+        body: note.body.clone(),
+        team_id: initial_team,
+    }
 }

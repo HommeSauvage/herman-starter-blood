@@ -1,0 +1,128 @@
+/// Team authorization policy (app.authz): ability matrix for view, update, invite, revoke,
+/// remove, change role, delete, transfer ownership, and leave. Handlers load rows and consult
+/// the gate; policies stay pure and target-aware.
+namespace app.modules.teams
+
+/// Resource snapshot for a team-scoped authorization check. Pass empty target fields for
+/// team-wide abilities; pass target_user_id/target_role for membership actions.
+pub fn team_resource(team_id: str, owner_id: str, actor_role: str, target_user_id: str, target_role: str) -> app.authz.Resource {
+    app.authz.Resource {
+        kind: "team",
+        id: team_id.clone(),
+        team_id: team_id.clone(),
+        owner_id: owner_id.clone(),
+        actor_team_role: actor_role.clone(),
+        target_user_id: target_user_id.clone(),
+        target_role: target_role.clone(),
+        is_public: false,
+        attrs: [],
+    }
+}
+
+/// Exported helper: ask the generated gate whether `actor` may perform `ability` on a team.
+pub fn allowed_for(actor: app.authz.Actor, ability: str, team_id: str, owner_id: str, actor_role: str, target_user_id: str, target_role: str) -> bool {
+    let gate = app.modules.gate()
+    let resource = team_resource(team_id, owner_id, actor_role, target_user_id, target_role)
+    gate.allows(actor, ability, resource)
+}
+
+priv fn allowed_for_team(actor: app.authz.Actor, ability: str, team: TeamMembershipRow, target_user_id: str, target_role: str) -> bool {
+    allowed_for(actor, ability, team.id.clone(), team.owner_id.clone(), team.role.clone(), target_user_id, target_role)
+}
+
+priv fn authenticated(actor: app.authz.Actor) -> bool {
+    actor.is_authenticated()
+}
+
+/// Pure team policy. Standard view/update/delete implement app.authz.Policy; the remaining
+/// team abilities are plain associated methods registered on the gate.
+pub struct TeamPolicy {}
+
+impl app.authz.Policy for TeamPolicy {
+    fn view(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        if !authenticated(actor) { return app.authz.deny() }
+        if app.authz.team_allows(resource.actor_team_role, app.authz.TEAM_VIEW) { app.authz.allow() } else { app.authz.deny() }
+    }
+
+    fn update(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        if !authenticated(actor) { return app.authz.deny() }
+        if app.authz.team_allows(resource.actor_team_role, app.authz.TEAM_UPDATE) { app.authz.allow() } else { app.authz.deny() }
+    }
+
+    fn delete(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        if !authenticated(actor) { return app.authz.deny() }
+        if actor.id != resource.owner_id { return app.authz.deny() }
+        if app.authz.team_allows(resource.actor_team_role, app.authz.TEAM_DELETE) { app.authz.allow() } else { app.authz.deny() }
+    }
+}
+
+priv fn TeamPolicy.invite(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+    if !authenticated(actor) { return app.authz.deny() }
+    if app.authz.team_allows(resource.actor_team_role, app.authz.TEAM_INVITE) { app.authz.allow() } else { app.authz.deny() }
+}
+
+priv fn TeamPolicy.revoke_invitation(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+    if !authenticated(actor) { return app.authz.deny() }
+    if app.authz.team_allows(resource.actor_team_role, app.authz.TEAM_REVOKE_INVITATION) { app.authz.allow() } else { app.authz.deny() }
+}
+
+/// Owner/admin may remove members; admins cannot remove other admins; non-owners may leave.
+/// The owner can never be removed (transfer ownership first).
+priv fn TeamPolicy.remove_member(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+    if !authenticated(actor) { return app.authz.deny() }
+    let target_is_owner = resource.target_role == "owner" || (!resource.target_user_id.is_empty() && resource.target_user_id == resource.owner_id)
+    if target_is_owner { return app.authz.deny() }
+    if resource.target_user_id == actor.id {
+        if app.authz.team_allows(resource.actor_team_role, app.authz.TEAM_LEAVE) { return app.authz.allow() }
+        return app.authz.deny()
+    }
+    if !app.authz.team_allows(resource.actor_team_role, app.authz.TEAM_REMOVE_MEMBER) { return app.authz.deny() }
+    if resource.actor_team_role == "admin" && resource.target_role == "admin" { return app.authz.deny() }
+    app.authz.allow()
+}
+
+/// Only the recorded owner may change roles, and never the owner's own role.
+priv fn TeamPolicy.change_role(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+    if !authenticated(actor) { return app.authz.deny() }
+    if actor.id != resource.owner_id { return app.authz.deny() }
+    if !app.authz.team_allows(resource.actor_team_role, app.authz.TEAM_CHANGE_ROLE) { return app.authz.deny() }
+    if !resource.target_user_id.is_empty() {
+        if resource.target_role == "owner" || resource.target_user_id == resource.owner_id || resource.target_user_id == actor.id {
+            return app.authz.deny()
+        }
+    }
+    app.authz.allow()
+}
+
+/// Only the recorded owner may transfer ownership, and only to another existing non-owner member.
+priv fn TeamPolicy.transfer_ownership(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+    if !authenticated(actor) { return app.authz.deny() }
+    if actor.id != resource.owner_id { return app.authz.deny() }
+    if !app.authz.team_allows(resource.actor_team_role, app.authz.TEAM_TRANSFER_OWNERSHIP) { return app.authz.deny() }
+    if !resource.target_user_id.is_empty() {
+        if resource.target_user_id == actor.id || resource.target_user_id == resource.owner_id || resource.target_role == "owner" {
+            return app.authz.deny()
+        }
+    }
+    app.authz.allow()
+}
+
+/// Non-owner members (admin or member) may leave; the owner must transfer ownership first.
+priv fn TeamPolicy.leave(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+    if !authenticated(actor) { return app.authz.deny() }
+    if resource.target_user_id != actor.id { return app.authz.deny() }
+    if app.authz.team_allows(resource.actor_team_role, app.authz.TEAM_LEAVE) { app.authz.allow() } else { app.authz.deny() }
+}
+
+/// Registers every team ability on the generated app.modules.gate().
+pub fn register_policies(mut gate: app.authz.Gate) {
+    gate.define("team", app.authz.TEAM_VIEW, { a, r => TeamPolicy.view(a, r) })
+    gate.define("team", app.authz.TEAM_UPDATE, { a, r => TeamPolicy.update(a, r) })
+    gate.define("team", app.authz.TEAM_INVITE, { a, r => TeamPolicy.invite(a, r) })
+    gate.define("team", app.authz.TEAM_REVOKE_INVITATION, { a, r => TeamPolicy.revoke_invitation(a, r) })
+    gate.define("team", app.authz.TEAM_REMOVE_MEMBER, { a, r => TeamPolicy.remove_member(a, r) })
+    gate.define("team", app.authz.TEAM_CHANGE_ROLE, { a, r => TeamPolicy.change_role(a, r) })
+    gate.define("team", app.authz.TEAM_DELETE, { a, r => TeamPolicy.delete(a, r) })
+    gate.define("team", app.authz.TEAM_TRANSFER_OWNERSHIP, { a, r => TeamPolicy.transfer_ownership(a, r) })
+    gate.define("team", app.authz.TEAM_LEAVE, { a, r => TeamPolicy.leave(a, r) })
+}

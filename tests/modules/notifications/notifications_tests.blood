@@ -1,0 +1,201 @@
+/// Native tests for notifications: delivery channels, preferences, invites, inbox, and access.
+namespace app.tests.notifications
+
+test "notification delivery honors preferences, mandatory security, and validation" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.tests.notifications_support.create_user("u1", "alice@example.com", "Violet-Ledger-2741!", true)
+        assert app.tests.notifications_support.create_user("u2", "bob@example.com", "Violet-Ledger-2741!", true)
+        let base = "http://app.test"
+        // Product defaults: in-app on, email off.
+        assert app.modules.notifications.notify_with_base(base, "u1", "product", "welcome", "Welcome Alice", "Your account is ready.", "/dashboard")
+        assert app.tests.notifications_support.count_notifications("u1") == 1i64
+        assert app.tests.notifications_support.count_mail() == 0i64
+        let emailed: i64 = sql"SELECT emailed FROM notifications WHERE user_id = ${"u1"}".scalar<i64>()?
+        assert emailed == 0i64
+        // Turn product email on; now both channels deliver and the email carries the link + prefs link.
+        let _ = sql"INSERT INTO notification_preferences (user_id, category, email_enabled, in_app_enabled, updated_at_ms) VALUES (${"u1"}, ${"product"}, ${1i64}, ${1i64}, ${1i64})".exec()?
+        assert app.modules.notifications.notify_with_base(base, "u1", "product", "tip", "A tip", "Try the module manager.", "/notes?team=all")
+        assert app.tests.notifications_support.count_notifications("u1") == 2i64
+        assert app.tests.notifications_support.count_mail() == 1i64
+        let mail_to: str = sql"SELECT to_email FROM mail_outbox".scalar<str>()?
+        assert mail_to == "alice@example.com"
+        let mail_body: str = sql"SELECT body_text FROM mail_outbox".scalar<str>()?
+        assert mail_body.contains("http://app.test/notes?team=all")
+        assert mail_body.contains("http://app.test/settings/notifications")
+        let second_emailed: i64 = sql"SELECT emailed FROM notifications WHERE user_id = ${"u1"} AND kind = ${"tip"}".scalar<i64>()?
+        assert second_emailed == 1i64
+        // Team defaults: in-app + email. Security is mandatory even when preferences are off.
+        let _ = sql"INSERT INTO notification_preferences (user_id, category, email_enabled, in_app_enabled, updated_at_ms) VALUES (${"u1"}, ${"security"}, ${0i64}, ${0i64}, ${1i64})".exec()?
+        assert app.modules.notifications.notify_security_with_base(base, "u1", "password_changed", "Password changed", "Your password was changed.", "/settings/security")
+        assert app.tests.notifications_support.count_mail() == 2i64
+        let security_rows: i64 = sql"SELECT COUNT(*) FROM notifications WHERE user_id = ${"u1"} AND category = ${"security"}".scalar<i64>()?
+        assert security_rows == 1i64
+        // A user who opts out of both product channels gets nothing for product, but security still arrives.
+        let _ = sql"INSERT INTO notification_preferences (user_id, category, email_enabled, in_app_enabled, updated_at_ms) VALUES (${"u2"}, ${"product"}, ${0i64}, ${0i64}, ${1i64})".exec()?
+        assert !app.modules.notifications.notify_with_base(base, "u2", "product", "tip", "A tip", "No thanks.", "/notes")
+        assert app.tests.notifications_support.count_notifications("u2") == 0i64
+        assert app.tests.notifications_support.count_mail() == 2i64
+        assert app.modules.notifications.notify_security_with_base(base, "u2", "two_factor_enabled", "Two-factor enabled", "2FA is now on.", "/settings/security")
+        assert app.tests.notifications_support.count_notifications("u2") == 1i64
+        assert app.tests.notifications_support.count_mail() == 3i64
+        // Validation: unknown category/user, bad kind, empty text, unsafe action links are rejected or sanitized.
+        assert !app.modules.notifications.notify_with_base(base, "u1", "bogus", "tip", "Title", "Body", "/notes")
+        assert !app.modules.notifications.notify_with_base(base, "ghost", "team", "tip", "Title", "Body", "/notes")
+        assert !app.modules.notifications.notify_with_base(base, "u1", "team", "Bad Kind", "Title", "Body", "/notes")
+        assert !app.modules.notifications.notify_with_base(base, "u1", "team", "tip", "", "Body", "/notes")
+        assert !app.modules.notifications.notify_with_base(base, "u1", "team", "tip", "Title", "", "/notes")
+        assert app.modules.notifications.notify_with_base(base, "u1", "team", "unsafe", "Unsafe link", "Link should be dropped.", "https://evil.example/steal")
+        let stored_path: str = sql"SELECT action_path FROM notifications WHERE user_id = ${"u1"} AND kind = ${"unsafe"}".scalar<str>()?
+        assert stored_path == ""
+        let unsafe_mail: str = sql"SELECT body_text FROM mail_outbox WHERE subject = ${"Unsafe link"}".scalar<str>()?
+        assert !unsafe_mail.contains("evil.example")
+        // A base URL with a trailing slash must never produce double-slash links.
+        assert app.modules.notifications.notify_with_base("http://app.test/", "u1", "team", "slash_check", "Slash check", "Single slash links.", "/notes")
+        let slash_mail: str = sql"SELECT body_text FROM mail_outbox WHERE subject = 'Slash check'".scalar<str>()?
+        assert slash_mail.contains("http://app.test/notes")
+        assert !slash_mail.contains("http://app.test//notes")
+        assert slash_mail.contains("http://app.test/settings/notifications")
+    }
+}
+
+test "notify_invite emails non-users and existing users, ignoring opt-outs" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.tests.notifications_support.create_user("u1", "alice@example.com", "Violet-Ledger-2741!", true)
+        let base = "http://app.test"
+        // Non-user: email only.
+        assert app.modules.notifications.notify_invite_with_base(base, "New.Person@Example.com", "Acme Studio", "Alice", "/invitations/tok_123")
+        assert app.tests.notifications_support.count_notifications("u1") == 0i64
+        let to: str = sql"SELECT to_email FROM mail_outbox".scalar<str>()?
+        assert to == "new.person@example.com"
+        let kind: str = sql"SELECT kind FROM mail_outbox".scalar<str>()?
+        assert kind == "team_invite"
+        let mail_body: str = sql"SELECT body_text FROM mail_outbox".scalar<str>()?
+        assert mail_body.contains("http://app.test/invitations/tok_123")
+        assert mail_body.contains("Acme Studio")
+        // Existing user who opted out of team channels still receives the invitation (mandatory).
+        let _ = sql"INSERT INTO notification_preferences (user_id, category, email_enabled, in_app_enabled, updated_at_ms) VALUES (${"u1"}, ${"team"}, ${0i64}, ${0i64}, ${1i64})".exec()?
+        assert app.modules.notifications.notify_invite_with_base(base, "alice@example.com", "Acme Studio", "Bob", "/invitations/tok_456")
+        assert app.tests.notifications_support.count_notifications("u1") == 1i64
+        assert app.tests.notifications_support.count_mail() == 2i64
+        let cat: str = sql"SELECT category FROM notifications WHERE user_id = ${"u1"}".scalar<str>()?
+        assert cat == "team"
+        let action: str = sql"SELECT action_path FROM notifications WHERE user_id = ${"u1"}".scalar<str>()?
+        assert action == "/invitations/tok_456"
+        // Validation.
+        assert !app.modules.notifications.notify_invite_with_base(base, "", "Acme", "Alice", "/invitations/x")
+        assert !app.modules.notifications.notify_invite_with_base(base, "bad email", "Acme", "Alice", "/invitations/x")
+        assert !app.modules.notifications.notify_invite_with_base(base, "x@example.com", "", "Alice", "/invitations/x")
+    }
+}
+
+test "inbox, read, open, preferences, CSRF, ownership, and pagination" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.tests.notifications_support.create_user("u1", "alice@example.com", "Violet-Ledger-2741!", true)
+        assert app.tests.notifications_support.create_user("u2", "bob@example.com", "Violet-Ledger-2741!", true)
+        let alice = app.tests.notifications_support.login_cookie("alice@example.com", "Violet-Ledger-2741!")?
+        let bob = app.tests.notifications_support.login_cookie("bob@example.com", "Violet-Ledger-2741!")?
+        assert !alice.is_empty() && !bob.is_empty()
+        assert app.tests.notifications_support.seeded_notification("u1", "n1", "Welcome to Acme", "First <em>note</em> body", "product", "/dashboard", false)
+        assert app.tests.notifications_support.seeded_notification("u1", "n2", "Security notice", "Review your active sessions.", "security", "https://evil.example/steal", false)
+        assert app.tests.notifications_support.seeded_notification("u2", "n3", "Bob only", "Bob's private notification.", "product", "/dashboard", false)
+        let xss_title = "<script>alert(1)</script>"
+        assert app.tests.notifications_support.seeded_notification("u1", "n4", xss_title, "Escaped <b>body</b>", "team", "", false)
+        // Guest is redirected to login.
+        let guest = app.tests.notifications_support.get("/notifications", "")?
+        assert guest.status == 303u16
+        assert app.tests.notifications_support.location_of(guest) == "/login"
+        // Inbox shows own rows, escapes HTML, and hides others'.
+        let inbox = app.tests.notifications_support.get("/notifications", alice.clone())?
+        assert inbox.status == 200u16
+        let html = app.tests.notifications_support.body_text(inbox)
+        assert html.contains("Welcome to Acme")
+        assert html.contains("Security notice")
+        assert html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+        assert !html.contains("<script>alert(1)</script>")
+        assert !html.contains("Bob only")
+        assert html.contains("Unread")
+        assert html.contains("/settings/notifications")
+        // Bob cannot open or mark Alice's notification; Alice's state is unchanged.
+        let foreign_open = app.tests.notifications_support.get("/notifications/n1/open", bob.clone())?
+        assert foreign_open.status == 404u16
+        let foreign_read = app.tests.notifications_support.post("/notifications/n1/read", "", bob.clone())?
+        assert foreign_read.status == 404u16
+        assert app.tests.notifications_support.unread_count("u1") == 3i64
+        // Mark one read; unread count drops and other rows are untouched.
+        let marked = app.tests.notifications_support.post("/notifications/n1/read", "", alice.clone())?
+        assert marked.status == 303u16
+        assert app.tests.notifications_support.location_of(marked) == "/notifications?notice=read"
+        assert app.tests.notifications_support.unread_count("u1") == 2i64
+        let read_at: i64 = sql"SELECT read_at_ms FROM notifications WHERE id = ${"n1"}".scalar<i64>()?
+        assert read_at > 0i64
+        // Open marks read and follows only a local action path.
+        let unsafe = app.tests.notifications_support.get("/notifications/n2/open", alice.clone())?
+        assert unsafe.status == 303u16
+        assert app.tests.notifications_support.location_of(unsafe) == "/notifications"
+        assert app.tests.notifications_support.unread_count("u1") == 1i64
+        assert app.tests.notifications_support.seeded_notification("u1", "n5", "Open me", "Local action.", "product", "/notes?team=all", false)
+        let safe = app.tests.notifications_support.get("/notifications/n5/open", alice.clone())?
+        assert safe.status == 303u16
+        assert app.tests.notifications_support.location_of(safe) == "/notes?team=all"
+        // CSRF: read-all and preferences reject an origin-less POST; valid posts succeed.
+        let csrf_all = app.tests.notifications_support.post_no_origin("/notifications/read-all", "", alice.clone())?
+        assert csrf_all.status == 403u16
+        let csrf_prefs = app.tests.notifications_support.post_no_origin("/settings/notifications", "team_email=1", alice.clone())?
+        assert csrf_prefs.status == 403u16
+        let read_all = app.tests.notifications_support.post("/notifications/read-all", "", alice.clone())?
+        assert read_all.status == 303u16
+        assert app.tests.notifications_support.unread_count("u1") == 0i64
+        assert app.tests.notifications_support.unread_count("u2") == 1i64
+        // Preferences page and save.
+        let prefs = app.tests.notifications_support.get("/settings/notifications", alice.clone())?
+        assert prefs.status == 200u16
+        let prefs_html = app.tests.notifications_support.body_text(prefs)
+        assert prefs_html.contains("Security")
+        assert prefs_html.contains("always on")
+        let saved = app.tests.notifications_support.post("/settings/notifications", "team_in_app=1&product_email=1", alice.clone())?
+        assert saved.status == 303u16
+        assert app.tests.notifications_support.location_of(saved) == "/settings/notifications?saved=1"
+        let team_in: i64 = sql"SELECT in_app_enabled FROM notification_preferences WHERE user_id = ${"u1"} AND category = ${"team"}".scalar<i64>()?
+        let team_mail: i64 = sql"SELECT email_enabled FROM notification_preferences WHERE user_id = ${"u1"} AND category = ${"team"}".scalar<i64>()?
+        let product_mail: i64 = sql"SELECT email_enabled FROM notification_preferences WHERE user_id = ${"u1"} AND category = ${"product"}".scalar<i64>()?
+        let product_in: i64 = sql"SELECT in_app_enabled FROM notification_preferences WHERE user_id = ${"u1"} AND category = ${"product"}".scalar<i64>()?
+        assert team_in == 1i64 && team_mail == 0i64 && product_mail == 1i64 && product_in == 0i64
+        // Pagination and clamping (4 rows already; add 21 -> 25 total => 2 pages).
+        for i in 0..21u64 {
+            let rid = "page-${i}"
+            assert app.tests.notifications_support.seeded_notification("u1", rid, "Paged ${i}", "Row ${i}", "product", "/notifications", true)
+        }
+        let page1 = app.tests.notifications_support.get("/notifications", alice.clone())?
+        let p1 = app.tests.notifications_support.body_text(page1)
+        assert p1.contains("Page 1 of 2")
+        assert p1.contains("/notifications?page=2")
+        let page2 = app.tests.notifications_support.get("/notifications?page=2", alice.clone())?
+        let p2 = app.tests.notifications_support.body_text(page2)
+        assert p2.contains("Page 2 of 2")
+        assert p2.contains("Welcome to Acme")
+        let clamped = app.tests.notifications_support.get("/notifications?page=999", alice.clone())?
+        assert app.tests.notifications_support.body_text(clamped).contains("Page 2 of 2")
+    }
+}
+
+test "notifications seed creates one welcome for the demo user idempotently" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.notifications_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        // No demo user yet: seed is a no-op.
+        assert app.modules.notifications.seed() == 0u64
+        assert app.modules.auth.seed() == 1u64
+        assert app.modules.notifications.seed() == 1u64
+        assert app.modules.notifications.seed() == 0u64
+        let row_count: i64 = sql"SELECT COUNT(*) FROM notifications".scalar<i64>()?
+        assert row_count == 1i64
+        let kind: str = sql"SELECT kind FROM notifications".scalar<str>()?
+        assert kind == "welcome"
+        let cat: str = sql"SELECT category FROM notifications".scalar<str>()?
+        assert cat == "product"
+        let unread: i64 = sql"SELECT COUNT(*) FROM notifications WHERE read_at_ms = 0".scalar<i64>()?
+        assert unread == 1i64
+    }
+}

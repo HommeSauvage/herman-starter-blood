@@ -23,11 +23,12 @@ databases:
     production:
       firstSeedCommand: ./target/app seed
 schedules:
-  # Placeholder heartbeat until a job queue exists: migrations are idempotent
-  # and safe to run on a schedule. Replace with a real job command later.
-  heartbeat:
-    cron: "*/15 * * * *"
+  # Mail outbox worker: runs migrations (idempotent), then processes due queued
+  # messages (log locally, Resend in production) with 1m/5m/15m/1h backoff.
+  # One pass per minute, capped at 60s; never overlap two worker runs.
+  mail:
+    cron: "*/1 * * * *"
     timezone: UTC
-    command: ./target/app migrate
-    timeoutSeconds: 120
+    command: ./target/app work
+    timeoutSeconds: 60
     overlap: forbid

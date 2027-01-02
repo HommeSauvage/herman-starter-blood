@@ -1,0 +1,181 @@
+/// Listing helpers for GET /notes: team filter, search, row labels, counts, and pagination.
+namespace app.modules.notes
+
+/// Notes per page on GET /notes. Kept small so the table stays scannable on mobile.
+priv const PAGE_SIZE: u64 = 10u64
+
+/// Reserved `team` query value for the Personal filter (own personal + orphaned own notes).
+priv const FILTER_PERSONAL: str = "personal"
+
+/// A note ready to render in the list: visibility label and badge tone resolved from the teams
+/// helper API (Personal / current team name / Former team).
+priv struct NoteRow {
+    pub note: Note
+    pub visibility: str
+    pub tone: str
+}
+
+/// Everything GET /notes needs after access control, filtering, and pagination.
+priv struct ListState {
+    pub rows: Vec<NoteRow>
+    pub choices: Vec<app.modules.teams.TeamChoice>
+    pub q: str
+    pub filter_value: str
+    pub page: u64
+    pub total_pages: u64
+    pub total: u64
+    pub count_label: str
+    pub filtered: bool
+    pub fallback: bool
+    pub pager_path: str
+}
+
+/// Parses the `team` query value against the caller's current teams. Unknown ids (deleted
+/// teams included) fall back to All and report `true` so the page can explain the fallback.
+/// Returns the canonical filter value: "" (All), "personal", or a current team id.
+priv fn parse_team_filter(raw: str, choices: Vec<app.modules.teams.TeamChoice>) -> (str, bool) {
+    let value = raw.trim()
+    if value.is_empty() {
+        return ("", false)
+    }
+    if value == FILTER_PERSONAL {
+        return (FILTER_PERSONAL.clone(), false)
+    }
+    for i in 0..choices.len() {
+        if choices[i].id == value {
+            return (value.clone(), false)
+        }
+    }
+    ("", true)
+}
+
+/// True when `note` matches a resolved filter value ("" All, "personal", or a team id).
+/// "personal" includes the author's orphaned team notes (their team was deleted).
+priv fn matches_filter(note: Note, filter: str) -> bool needs { sql.Db } {
+    if filter.is_empty() { return true }
+    if filter == FILTER_PERSONAL {
+        return note.team_id.is_empty() || is_orphan(note)
+    }
+    note.team_id == filter
+}
+
+/// Case-insensitive (ASCII) substring match over title and body; empty query matches all.
+priv fn matches_search(note: Note, needle_lower: str) -> bool {
+    if needle_lower.is_empty() { return true }
+    let title_lower = std.text.ascii_lower_str(note.title)
+    if title_lower.contains(needle_lower) { return true }
+    let body_lower = std.text.ascii_lower_str(note.body)
+    body_lower.contains(needle_lower)
+}
+
+/// Adds the visibility label and badge tone to each note for rendering.
+priv fn note_rows(notes: Vec<Note>) -> Vec<NoteRow> needs { sql.Db } {
+    let rows: Vec<NoteRow> = []
+    for i in 0..notes.len() {
+        let label = visibility_label(notes[i])
+        rows.push(NoteRow {
+            note: notes[i].clone(),
+            visibility: label.0.clone(),
+            tone: label.1.clone(),
+        })
+    }
+    rows
+}
+
+/// Base URL for `app.ui.pagination`: `/notes` plus the active `team`/`q` query string, so
+/// page links preserve the current search and team filter.
+priv fn pager_path(q: str, filter: str) -> str {
+    let out: str = ""
+    out.push("/notes")
+    let has_team = !filter.is_empty()
+    let has_q = !q.is_empty()
+    if has_team || has_q {
+        out.push("?")
+        if has_team {
+            out.push("team=")
+            std.url.encode_form(mut out, filter)
+        }
+        if has_q {
+            if has_team { out.push("&") }
+            out.push("q=")
+            std.url.encode_form(mut out, q)
+        }
+    }
+    out
+}
+
+/// Human count/summary for the list header: "1 note", "5 notes", or "Showing 1-10 of 12 notes".
+priv fn count_label(total: u64, start: u64, end: u64) -> str {
+    if total == 0u64 { return "" }
+    if total <= PAGE_SIZE {
+        if total == 1u64 { return "1 note" }
+        return "${total} notes"
+    }
+    "Showing ${start}-${end} of ${total} notes"
+}
+
+/// Resolves filters, search, pagination, count, and row labels for GET /notes. `visible` must
+/// already be access-filtered by `policy.visible_notes`; this never widens visibility.
+priv fn build_list_state(visible: Vec<Note>, choices: Vec<app.modules.teams.TeamChoice>, q_raw: str, team_raw: str, page_raw: str) -> ListState needs { sql.Db } {
+    let q = q_raw.trim()
+    let filter = parse_team_filter(team_raw, choices)
+    let filter_value = filter.0.clone()
+    let fallback = filter.1
+    let needle = std.text.ascii_lower_str(q)
+    let matched: Vec<Note> = []
+    for i in 0..visible.len() {
+        if matches_filter(visible[i], filter_value) && matches_search(visible[i], needle) {
+            matched.push(visible[i].clone())
+        }
+    }
+    let total = matched.len()
+    let total_pages = if total == 0u64 { 1u64 } else { (total + PAGE_SIZE - 1u64) / PAGE_SIZE }
+    let parsed = std.num.parse_u64(page_raw.trim()) ?? 1u64
+    let page = if parsed == 0u64 { 1u64 } else if parsed > total_pages { total_pages } else { parsed }
+    let start_index = (page - 1u64) * PAGE_SIZE
+    let end_index = std.num.min<u64>(start_index + PAGE_SIZE, total)
+    let page_notes: Vec<Note> = []
+    let index = start_index
+    while index < end_index {
+        page_notes.push(matched[index].clone())
+        index += 1u64
+    }
+    let start = if total == 0u64 { 0u64 } else { start_index + 1u64 }
+    let end = if total == 0u64 { 0u64 } else { end_index }
+    let filtered = !q.is_empty() || !filter_value.is_empty()
+    let label = count_label(total, start, end)
+    ListState {
+        rows: note_rows(page_notes),
+        choices: choices.clone(),
+        q: q.clone(),
+        filter_value: filter_value.clone(),
+        page: page,
+        total_pages: total_pages,
+        total: total,
+        count_label: label,
+        filtered: filtered,
+        fallback: fallback,
+        pager_path: pager_path(q, filter_value),
+    }
+}
+
+/// Select options for the list filter: All, Personal, then each current team (sorted by teams).
+priv fn filter_options(choices: Vec<app.modules.teams.TeamChoice>) -> Vec<(str, str)> {
+    let options: Vec<(str, str)> = []
+    options.push(("", "All"))
+    options.push((FILTER_PERSONAL.clone(), "Personal"))
+    for i in 0..choices.len() {
+        options.push((choices[i].id.clone(), choices[i].name.clone()))
+    }
+    options
+}
+
+/// Select options for the note form's Visibility field: Personal first, then each team.
+priv fn visibility_options(choices: Vec<app.modules.teams.TeamChoice>) -> Vec<(str, str)> {
+    let options: Vec<(str, str)> = []
+    options.push(("", "Personal"))
+    for i in 0..choices.len() {
+        options.push((choices[i].id.clone(), choices[i].name.clone()))
+    }
+    options
+}

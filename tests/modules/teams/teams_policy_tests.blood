@@ -1,0 +1,129 @@
+/// Authorization policy tests: TeamPolicy matrix, gate registration, and exported helpers.
+namespace tests.modules.teams
+
+priv fn actor(id: str) -> app.authz.Actor {
+    app.authz.Actor { id: id.clone(), email_verified: true, is_super_admin: false }
+}
+
+test "team policy matrix matches owner, admin, member, and guest rules" {
+    let gate = app.modules.gate()
+    let owner = actor("u_owner")
+    let admin = actor("u_admin")
+    let member = actor("u_member")
+    let guest = app.authz.Actor.guest()
+    let team_id = "team_1"
+    let owner_id = "u_owner"
+    let res_owner = app.modules.teams.team_resource(team_id, owner_id, "owner", "", "")
+    let res_admin = app.modules.teams.team_resource(team_id, owner_id, "admin", "", "")
+    let res_member = app.modules.teams.team_resource(team_id, owner_id, "member", "", "")
+    let res_guest = app.modules.teams.team_resource(team_id, owner_id, "", "", "")
+    assert gate.allows(owner, app.authz.TEAM_VIEW, res_owner)
+    assert gate.allows(admin, app.authz.TEAM_VIEW, res_admin)
+    assert gate.allows(member, app.authz.TEAM_VIEW, res_member)
+    assert !gate.allows(guest, app.authz.TEAM_VIEW, res_guest)
+    assert gate.allows(owner, app.authz.TEAM_UPDATE, res_owner)
+    assert gate.allows(admin, app.authz.TEAM_UPDATE, res_admin)
+    assert !gate.allows(member, app.authz.TEAM_UPDATE, res_member)
+    assert !gate.allows(guest, app.authz.TEAM_UPDATE, res_guest)
+    assert gate.allows(owner, app.authz.TEAM_INVITE, res_owner)
+    assert gate.allows(admin, app.authz.TEAM_INVITE, res_admin)
+    assert !gate.allows(member, app.authz.TEAM_INVITE, res_member)
+    assert gate.allows(owner, app.authz.TEAM_REVOKE_INVITATION, res_owner)
+    assert gate.allows(admin, app.authz.TEAM_REVOKE_INVITATION, res_admin)
+    assert !gate.allows(member, app.authz.TEAM_REVOKE_INVITATION, res_member)
+    assert gate.allows(owner, app.authz.TEAM_DELETE, res_owner)
+    assert !gate.allows(admin, app.authz.TEAM_DELETE, res_admin)
+    assert !gate.allows(member, app.authz.TEAM_DELETE, res_member)
+    assert !gate.allows(guest, app.authz.TEAM_DELETE, res_guest)
+    assert gate.allows(owner, app.authz.TEAM_CHANGE_ROLE, res_owner)
+    assert !gate.allows(admin, app.authz.TEAM_CHANGE_ROLE, res_admin)
+    assert gate.allows(owner, app.authz.TEAM_TRANSFER_OWNERSHIP, res_owner)
+    assert !gate.allows(admin, app.authz.TEAM_TRANSFER_OWNERSHIP, res_admin)
+    // Registered abilities: all nine resolve for the owner (none fall through to deny).
+    let abilities: Vec<str> = [
+        app.authz.TEAM_VIEW,
+        app.authz.TEAM_UPDATE,
+        app.authz.TEAM_INVITE,
+        app.authz.TEAM_REVOKE_INVITATION,
+        app.authz.TEAM_REMOVE_MEMBER,
+        app.authz.TEAM_CHANGE_ROLE,
+        app.authz.TEAM_DELETE,
+        app.authz.TEAM_TRANSFER_OWNERSHIP,
+        app.authz.TEAM_LEAVE,
+    ]
+    for i in 0..abilities.len() {
+        let ability = abilities[i]
+        if ability == app.authz.TEAM_LEAVE {
+            let leave_self = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_owner", "owner")
+            assert !gate.allows(owner, ability.clone(), leave_self)
+        } else {
+            assert gate.allows(owner, ability.clone(), res_owner.clone())
+        }
+    }
+    assert !gate.allows(owner, "team.publish", res_owner)
+    // Exported helper mirrors the gate.
+    assert app.modules.teams.allowed_for(owner, app.authz.TEAM_DELETE, team_id, owner_id, "owner", "", "")
+    assert !app.modules.teams.allowed_for(member, app.authz.TEAM_UPDATE, team_id, owner_id, "member", "", "")
+    assert app.modules.teams.allowed_for(admin, app.authz.TEAM_INVITE, team_id, owner_id, "admin", "", "")
+    assert !app.modules.teams.allowed_for(actor(""), app.authz.TEAM_VIEW, team_id, owner_id, "", "", "")
+}
+
+test "team policy target rules for removal, role changes, transfer, and leaving" {
+    let gate = app.modules.gate()
+    let owner = actor("u_owner")
+    let admin = actor("u_admin")
+    let member = actor("u_member")
+    let team_id = "team_1"
+    let owner_id = "u_owner"
+    // Removal targets
+    let owner_removes_admin = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_admin", "admin")
+    let owner_removes_member = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_member", "member")
+    let admin_removes_member = app.modules.teams.team_resource(team_id, owner_id, "admin", "u_member", "member")
+    let admin_removes_admin = app.modules.teams.team_resource(team_id, owner_id, "admin", "u_admin2", "admin")
+    let member_removes_member = app.modules.teams.team_resource(team_id, owner_id, "member", "u_other", "member")
+    let owner_removes_owner = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_owner", "owner")
+    let admin_removes_owner = app.modules.teams.team_resource(team_id, owner_id, "admin", "u_owner", "owner")
+    assert gate.allows(owner, app.authz.TEAM_REMOVE_MEMBER, owner_removes_admin)
+    assert gate.allows(owner, app.authz.TEAM_REMOVE_MEMBER, owner_removes_member)
+    assert gate.allows(admin, app.authz.TEAM_REMOVE_MEMBER, admin_removes_member)
+    assert !gate.allows(admin, app.authz.TEAM_REMOVE_MEMBER, admin_removes_admin)
+    assert !gate.allows(member, app.authz.TEAM_REMOVE_MEMBER, member_removes_member)
+    assert !gate.allows(owner, app.authz.TEAM_REMOVE_MEMBER, owner_removes_owner)
+    assert !gate.allows(admin, app.authz.TEAM_REMOVE_MEMBER, admin_removes_owner)
+    // Leaving self
+    let member_leaves = app.modules.teams.team_resource(team_id, owner_id, "member", "u_member", "member")
+    let admin_leaves = app.modules.teams.team_resource(team_id, owner_id, "admin", "u_admin", "admin")
+    let owner_leaves = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_owner", "owner")
+    let member_leaves_other = app.modules.teams.team_resource(team_id, owner_id, "member", "u_other", "member")
+    assert gate.allows(member, app.authz.TEAM_REMOVE_MEMBER, member_leaves)
+    assert gate.allows(admin, app.authz.TEAM_REMOVE_MEMBER, admin_leaves)
+    assert !gate.allows(owner, app.authz.TEAM_REMOVE_MEMBER, owner_leaves)
+    assert !gate.allows(member, app.authz.TEAM_LEAVE, member_leaves_other)
+    assert gate.allows(member, app.authz.TEAM_LEAVE, member_leaves)
+    assert gate.allows(admin, app.authz.TEAM_LEAVE, admin_leaves)
+    assert !gate.allows(owner, app.authz.TEAM_LEAVE, owner_leaves)
+    // Role changes
+    let owner_changes_admin = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_admin", "admin")
+    let owner_changes_member = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_member", "member")
+    let owner_changes_self = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_owner", "owner")
+    let admin_changes_member = app.modules.teams.team_resource(team_id, owner_id, "admin", "u_member", "member")
+    assert gate.allows(owner, app.authz.TEAM_CHANGE_ROLE, owner_changes_admin)
+    assert gate.allows(owner, app.authz.TEAM_CHANGE_ROLE, owner_changes_member)
+    assert !gate.allows(owner, app.authz.TEAM_CHANGE_ROLE, owner_changes_self)
+    assert !gate.allows(admin, app.authz.TEAM_CHANGE_ROLE, admin_changes_member)
+    // Ownership transfer
+    let transfer_to_member = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_member", "member")
+    let transfer_to_admin = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_admin", "admin")
+    let transfer_to_self = app.modules.teams.team_resource(team_id, owner_id, "owner", "u_owner", "owner")
+    let admin_transfers = app.modules.teams.team_resource(team_id, owner_id, "admin", "u_member", "member")
+    assert gate.allows(owner, app.authz.TEAM_TRANSFER_OWNERSHIP, transfer_to_member)
+    assert gate.allows(owner, app.authz.TEAM_TRANSFER_OWNERSHIP, transfer_to_admin)
+    assert !gate.allows(owner, app.authz.TEAM_TRANSFER_OWNERSHIP, transfer_to_self)
+    assert !gate.allows(admin, app.authz.TEAM_TRANSFER_OWNERSHIP, admin_transfers)
+    // Mismatched owner id cannot perform owner-only actions even with an owner role row.
+    let impostor = actor("u_impostor")
+    let fake_owner = app.modules.teams.team_resource(team_id, owner_id, "owner", "", "")
+    assert !gate.allows(impostor, app.authz.TEAM_DELETE, fake_owner)
+    assert !gate.allows(impostor, app.authz.TEAM_CHANGE_ROLE, fake_owner)
+    assert !gate.allows(impostor, app.authz.TEAM_TRANSFER_OWNERSHIP, fake_owner)
+}

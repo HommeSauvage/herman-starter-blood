@@ -8,7 +8,6 @@ priv struct NotesColumn {
     pub pk: i64
 }
 
-
 priv fn test_config() -> app.config.Config {
     app.config.Config {
         app_name: "Notes Test Starter",
@@ -30,11 +29,11 @@ priv fn token_entropy(seed: u8) -> Vec<u8> {
     out
 }
 
+/// Inserts a verified test user so pages do not show the unverified-email banner.
 priv fn insert_user(id: str, name: str, email: str) -> () needs { sql.Db } fails { sql.Error } {
     let now: i64 = 1_700_000_000_000i64
-    let zero: i64 = 0i64
     let hash = "test-only-password-hash"
-    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${zero}, ${now})".exec()?
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${now}, ${now})".exec()?
 }
 
 /// Mints a real session token for `user_id` in the session store; returns the raw cookie value.
@@ -57,7 +56,8 @@ priv fn cookie_of(token: str) -> str {
     "bw_session=${token}"
 }
 
-priv fn form_body(title: str, body: str) -> str {
+/// Encodes a urlencoded note form body. `team_id` "" selects Personal visibility.
+priv fn form_body_team(title: str, body: str, team_id: str) -> str {
     let out: str = ""
     std.url.encode_form(mut out, "title")
     out.push("=")
@@ -66,7 +66,21 @@ priv fn form_body(title: str, body: str) -> str {
     std.url.encode_form(mut out, "body")
     out.push("=")
     std.url.encode_form(mut out, body)
+    out.push("&")
+    std.url.encode_form(mut out, "team_id")
+    out.push("=")
+    std.url.encode_form(mut out, team_id)
     out
+}
+
+/// Personal-note form body (empty team_id).
+priv fn form_body(title: str, body: str) -> str {
+    form_body_team(title, body, "")
+}
+
+/// Destructive confirmation body sent by the delete confirmation page button.
+priv fn confirm_body() -> str {
+    "confirm=delete"
 }
 
 priv fn req_get_anon(path: str) -> http.ClientRequest {
@@ -119,6 +133,40 @@ priv fn created_id(location: str) -> str {
     rest[0u64..cut].clone()
 }
 
+/// Inserts a team row owned by `owner_id` into the teams schema.
+priv fn insert_team(id: str, name: str, owner_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let now: i64 = 1_700_000_000_000i64
+    let _ = sql"INSERT INTO teams (id, name, owner_id, created_at_ms) VALUES (${id}, ${name}, ${owner_id}, ${now})".exec()?
+}
+
+/// Adds one membership row (`role` is owner, admin, or member).
+priv fn add_team_member(team_id: str, user_id: str, role: str) -> () needs { sql.Db } fails { sql.Error } {
+    let now: i64 = 1_700_000_000_000i64
+    let _ = sql"INSERT INTO team_members (team_id, user_id, role, created_at_ms) VALUES (${team_id}, ${user_id}, ${role}, ${now})".exec()?
+}
+
+/// Creates a team with `owner_id` as its owner member.
+priv fn make_team(id: str, name: str, owner_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    insert_team(id, name, owner_id)?
+    add_team_member(id, owner_id, "owner")?
+}
+
+priv fn remove_team_member(team_id: str, user_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM team_members WHERE team_id = ${team_id} AND user_id = ${user_id}".exec()?
+}
+
+/// Simulates a team delete (memberships, invitations, team row) while leaving notes rows
+/// untouched, so orphan fallback can be exercised through the HTTP routes.
+priv fn delete_team_rows(team_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM team_invitations WHERE team_id = ${team_id}".exec()?
+    let _ = sql"DELETE FROM team_members WHERE team_id = ${team_id}".exec()?
+    let _ = sql"DELETE FROM teams WHERE id = ${team_id}".exec()?
+}
+
+priv fn team_id_by_name(name: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM teams WHERE name = ${name} LIMIT 1".scalar<str>()?
+}
+
 priv fn count_notes() -> i64 needs { sql.Db } fails { sql.Error } {
     sql"SELECT COUNT(*) FROM notes".scalar<i64>()?
 }
@@ -127,10 +175,22 @@ priv fn count_by_title(title: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"SELECT COUNT(*) FROM notes WHERE title = ${title}".scalar<i64>()?
 }
 
+priv fn count_by_team(team_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM notes WHERE team_id = ${team_id}".scalar<i64>()?
+}
+
 priv fn stored_title(id: str) -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT title FROM notes WHERE id = ${id}".scalar<str>()?
 }
 
 priv fn stored_body(id: str) -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT body FROM notes WHERE id = ${id}".scalar<str>()?
+}
+
+priv fn stored_team_id(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT team_id FROM notes WHERE id = ${id}".scalar<str>()?
+}
+
+priv fn stored_author(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT user_id FROM notes WHERE id = ${id}".scalar<str>()?
 }

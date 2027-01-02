@@ -6,7 +6,7 @@ test "member permissions are denied server-side without side effects" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -73,7 +73,7 @@ test "admins can rename, invite, revoke, and remove members but not delete or ch
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -105,7 +105,7 @@ test "admins can rename, invite, revoke, and remove members but not delete or ch
         assert eve_token.starts_with("inv_")
         let inv_count: i64 = sql"SELECT COUNT(*) FROM team_invitations WHERE team_id = ${team_id} AND accepted_at_ms = 0".scalar<i64>()?
         assert inv_count == 2i64
-        let revoke = post_as("http://app.test${team_path}/invitations/${dave_inv_id}/revoke", bob, "http://app.test", "")?
+        let revoke = post_as("http://app.test${team_path}/invitations/${dave_inv_id}/revoke", bob, "http://app.test", "confirm=yes")?
         assert revoke.status == 303u16
         let after_revoke: i64 = sql"SELECT COUNT(*) FROM team_invitations WHERE team_id = ${team_id} AND accepted_at_ms = 0".scalar<i64>()?
         assert after_revoke == 1i64
@@ -120,7 +120,7 @@ test "admins can rename, invite, revoke, and remove members but not delete or ch
         assert remove_owner.text()?.contains("Owner protected")
         let alice_team_after = get_as("http://app.test${team_path}", alice)?
         let alice_html_after = alice_team_after.text()?
-        let bob_leave = post_as("http://app.test${team_path}/members/u_bob/remove", bob, "http://app.test", "")?
+        let bob_leave = post_as("http://app.test${team_path}/members/u_bob/remove", bob, "http://app.test", "confirm=yes")?
         assert bob_leave.status == 303u16
         assert (bob_leave.header("Location") ?? "") == "/teams?notice=left"
         let bob_team = get_as("http://app.test${team_path}", bob)?
@@ -144,7 +144,7 @@ test "admins cannot remove another admin and owner-only actions stay protected" 
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -178,7 +178,7 @@ test "admins cannot remove another admin and owner-only actions stay protected" 
         assert demote.status == 303u16
         let demoted: str = sql"SELECT role FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_carol'".scalar<str>()?
         assert demoted == "member"
-        let bob_removes_member = post_as("http://app.test${team_path}/members/u_carol/remove", bob, "http://app.test", "")?
+        let bob_removes_member = post_as("http://app.test${team_path}/members/u_carol/remove", bob, "http://app.test", "confirm=yes")?
         assert bob_removes_member.status == 303u16
         let carol_team = get_as("http://app.test${team_path}", carol)?
         assert carol_team.status == 404u16
@@ -192,7 +192,7 @@ test "owner role cannot be changed and the last owner cannot be removed" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -237,7 +237,7 @@ test "owner role cannot be changed and the last owner cannot be removed" {
         assert owner_count == 1i64
         let alice_still: str = sql"SELECT role FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_alice'".scalar<str>()?
         assert alice_still == "owner"
-        let remove_bob = post_as("http://app.test${team_path}/members/u_bob/remove", alice, "http://app.test", "")?
+        let remove_bob = post_as("http://app.test${team_path}/members/u_bob/remove", alice, "http://app.test", "confirm=yes")?
         assert remove_bob.status == 303u16
         let missing_role = post_as("http://app.test${team_path}/members/u_bob/role", alice, "http://app.test", "role=admin")?
         assert missing_role.status == 404u16
@@ -256,7 +256,7 @@ test "non-members cannot read or mutate teams and cross-team ids are rejected" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -342,7 +342,7 @@ test "mutations require an authenticated session and CSRF protection" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -397,7 +397,7 @@ test "a plain member can leave a team but cannot remove other members" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -422,7 +422,7 @@ test "a plain member can leave a team but cannot remove other members" {
         let bob_after_denied: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_bob'".scalar<i64>()?
         assert bob_after_denied == 1i64
 
-        let leave = post_as("http://app.test${team_path}/members/u_carol/remove", carol, "http://app.test", "")?
+        let leave = post_as("http://app.test${team_path}/members/u_carol/remove", carol, "http://app.test", "confirm=yes")?
         assert leave.status == 303u16
         assert (leave.header("Location") ?? "") == "/teams?notice=left"
         let carol_memberships: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_carol'".scalar<i64>()?

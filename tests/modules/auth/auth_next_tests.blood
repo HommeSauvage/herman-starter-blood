@@ -1,0 +1,94 @@
+/// Native tests for safe local ?next redirects on login, registration, verification, and 2FA.
+namespace app.tests.auth_next
+
+const ALICE_PW: str = "Violet-Canyon-42"
+
+test "auth login honors safe local next paths and rejects off-site targets" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        let page = app.tests.auth_support.get("/login?next=%2Fsettings%2Fprofile", "")?
+        assert page.status == 200u16
+        let html = app.tests.auth_support.body_text(page)
+        assert html.contains("name=\"next\"")
+        assert html.contains("value=\"/settings/profile\"")
+        assert html.contains("/register?next=%2Fsettings%2Fprofile")
+        let offsite_page = app.tests.auth_support.get("/login?next=%2F%2Fevil.test", "")?
+        assert !app.tests.auth_support.body_text(offsite_page).contains("evil.test")
+        let ok = app.tests.auth_support.post("/login", app.tests.auth_support.form_of_login_next("demo@example.com", "password123", "/settings/profile"), "")?
+        assert ok.status == 303u16
+        assert app.tests.auth_support.location_of(ok) == "/settings/profile"
+        let ok_cookie = app.tests.auth_support.cookie_of(ok)
+        let signed_in = app.tests.auth_support.get("/login?next=%2Fsettings%2Fprofile", ok_cookie)?
+        assert signed_in.status == 303u16
+        assert app.tests.auth_support.location_of(signed_in) == "/settings/profile"
+        let with_query = app.tests.auth_support.post("/login", app.tests.auth_support.form_of_login_next("demo@example.com", "password123", "/settings/profile?tab=1"), "")?
+        assert with_query.status == 303u16
+        assert app.tests.auth_support.location_of(with_query) == "/settings/profile?tab=1"
+        for bad in ["https://evil.test", "//evil.test", "/\\evil.test", "javascript:alert(1)", "/login", "/register?x=1", "/two-factor-challenge", "/verify-email", "/forgot-password", ""] {
+            let resp = app.tests.auth_support.post("/login", app.tests.auth_support.form_of_login_next("demo@example.com", "password123", bad.clone()), "")?
+            assert resp.status == 303u16
+            assert app.tests.auth_support.location_of(resp) == "/dashboard"
+        }
+    }
+}
+
+test "auth next survives registration, unverified login, and resend/verification" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let made = app.tests.auth_support.post("/register", app.tests.auth_support.form_of_register_next("Invitee", "invitee@example.com", ALICE_PW, "/invitations/abc-123"), "")?
+        assert made.status == 303u16
+        let loc = app.tests.auth_support.location_of(made)
+        assert loc.starts_with("/verify-email?sent=1&dev=verify_")
+        assert loc.contains("&next=%2Finvitations%2Fabc-123")
+        let token = app.tests.auth_support.query_param(loc, "dev")
+        let cookie = app.tests.auth_support.cookie_of(made)
+        let verified = app.tests.auth_support.get("/verify-email/${token}", cookie)?
+        assert verified.status == 303u16
+        assert app.tests.auth_support.location_of(verified) == "/invitations/abc-123"
+        assert app.tests.auth_support.verified_at_of("invitee@example.com") > 0i64
+        // Unverified login keeps next through the verify page and resend.
+        let second = app.tests.auth_support.register("Second", "second@example.com", "Amber-Falcon-77")?
+        let second_cookie = app.tests.auth_support.cookie_of(second)
+        assert (app.tests.auth_support.post("/logout", "", second_cookie)?).status == 303u16
+        let login = app.tests.auth_support.post("/login", app.tests.auth_support.form_of_login_next("second@example.com", "Amber-Falcon-77", "/invitations/xyz"), "")?
+        assert login.status == 303u16
+        assert app.tests.auth_support.location_of(login) == "/verify-email?next=%2Finvitations%2Fxyz"
+        let login_cookie = app.tests.auth_support.cookie_of(login)
+        let page = app.tests.auth_support.get("/verify-email?next=%2Finvitations%2Fxyz", login_cookie)?
+        assert page.status == 200u16
+        let page_html = app.tests.auth_support.body_text(page)
+        assert page_html.contains("name=\"next\"")
+        assert page_html.contains("value=\"/invitations/xyz\"")
+        app.tests.auth_support.age_throttles_for_email("verify_resend", "second@example.com", 60_001i64)
+        let resent = app.tests.auth_support.post("/verify-email/resend", app.tests.auth_support.form_of_resend("/invitations/xyz"), login_cookie)?
+        assert resent.status == 303u16
+        let resent_loc = app.tests.auth_support.location_of(resent)
+        assert resent_loc.starts_with("/verify-email?resent=1&dev=verify_")
+        assert resent_loc.contains("&next=%2Finvitations%2Fxyz")
+        let token2 = app.tests.auth_support.query_param(resent_loc, "dev")
+        let verified2 = app.tests.auth_support.get("/verify-email/${token2}", login_cookie)?
+        assert verified2.status == 303u16
+        assert app.tests.auth_support.location_of(verified2) == "/invitations/xyz"
+    }
+}
+
+test "auth next survives the two-factor challenge" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", ALICE_PW)?
+        let fixture = app.tests.auth_support.enable_two_factor_for(cookie, ALICE_PW)?
+        assert fixture.codes.len() == 10u64
+        assert (app.tests.auth_support.post("/logout", "", cookie)?).status == 303u16
+        let login = app.tests.auth_support.post("/login", app.tests.auth_support.form_of_login_next("alice@example.com", ALICE_PW, "/invitations/team-7"), "")?
+        assert login.status == 303u16
+        assert app.tests.auth_support.location_of(login) == "/two-factor-challenge"
+        let challenge = app.tests.auth_support.cookie_of(login)
+        let code = app.tests.auth_support.totp_code_now(fixture.secret)
+        let ok = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(code), challenge)?
+        assert ok.status == 303u16
+        assert app.tests.auth_support.location_of(ok) == "/invitations/team-7"
+        let session = app.tests.auth_support.cookie_of(ok)
+        assert session.starts_with("bw_session=sess_")
+    }
+}

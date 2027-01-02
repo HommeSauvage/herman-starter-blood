@@ -1,0 +1,112 @@
+/// Pure TOTP (RFC 6238, SHA-1, 30s step, 6 digits, +-1 window), Base32 secrets, and recovery
+/// code helpers. No external deps: std.crypto hmac_sha1 + std.enc base32 do the primitives.
+namespace app.modules.auth
+
+priv const TOTP_STEP_MS: i64 = 30_000i64
+priv const TOTP_DIGITS: u32 = 1_000_000u32
+priv const RECOVERY_CODE_COUNT: u64 = 10u64
+priv const RECOVERY_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+priv fn totp_step_for_ms(now_ms: i64) -> u64 {
+    if now_ms <= 0i64 { return 0u64 }
+    (now_ms / TOTP_STEP_MS).to_u64()
+}
+
+/// RFC 6238 6-digit code for a 30s step from a base32 (no padding) secret.
+priv fn totp_code_for_step(secret_b32: str, step: u64) -> str {
+    if secret_b32.is_empty() { return "" }
+    let key_bytes = std.enc.base32_decode_vec(std.bytes.of_str(secret_b32), .StandardNoPad) catch { _ => return "" }
+    if key_bytes.is_empty() { return "" }
+    let message = std.bytes.Bytes.with_capacity(8u64)
+    message.push_u64_be(step)
+    let key: [u8] = key_bytes.view_of()
+    let msg: [u8] = message.view_of()
+    let digest = std.crypto.hmac_sha1(key, msg)
+    let offset = (digest[19u64] & 0x0fu8).to_u64()
+    let b0 = (digest[offset] & 0x7fu8).to_u32()
+    let b1 = digest[offset + 1u64].to_u32()
+    let b2 = digest[offset + 2u64].to_u32()
+    let b3 = digest[offset + 3u64].to_u32()
+    let binary = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+    let value = binary % TOTP_DIGITS
+    let text = "${value}"
+    let out = std.text.with_capacity(6u64)
+    let pad = 6u64 - text.len()
+    let i = 0u64
+    while i < pad { out.push("0"); i += 1u64 }
+    out.push(text)
+    out
+}
+
+/// Compact a user-entered TOTP code: trim only (6 digits expected).
+priv fn normalize_totp_input(raw: str) -> str {
+    raw.trim().clone()
+}
+
+/// Returns the matched 30s step within +-1 of `now_ms`, or None.
+priv fn totp_match_step(secret_b32: str, code_raw: str, now_ms: i64) -> Option<u64> {
+    let code = normalize_totp_input(code_raw)
+    if code.len() != 6u64 { return .None }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let step = totp_step_for_ms(now_ms)
+    if step > 0u64 {
+        if totp_code_for_step(secret_b32, step - 1u64) == code { return .Some(step - 1u64) }
+    }
+    if totp_code_for_step(secret_b32, step) == code { return .Some(step) }
+    if totp_code_for_step(secret_b32, step + 1u64) == code { return .Some(step + 1u64) }
+    .None
+}
+
+/// Fresh 160-bit base32 (no padding) TOTP secret.
+priv fn new_totp_secret() -> Option<str> needs { std.sys.Random } {
+    let raw = app.identity.random_bytes(20u64) catch { _ => return .None }
+    .Some(std.enc.base32_str(raw.view_of(), .StandardNoPad))
+}
+
+/// Uppercase and strip separators from a recovery code (displayed as XXXXX-XXXXX).
+priv fn normalize_recovery_code(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out: Vec<u8> = []
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '-' || b == ' ' || b == '\t' {
+            // separator: skip
+        } else if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn recovery_code_hash(raw: str) -> str {
+    web.auth.hash_token(normalize_recovery_code(raw))
+}
+
+/// Generates 10 fresh recovery codes shown once (display form XXXXX-XXXXX).
+priv fn generate_recovery_codes() -> Vec<str> needs { std.sys.Random } {
+    let codes: Vec<str> = []
+    for c in 0..RECOVERY_CODE_COUNT {
+        let random = app.identity.random_bytes(10u64) catch { _ => return [] }
+        let bytes = random.view_of()
+        let out = std.text.with_capacity(11u64)
+        for i in 0..10u64 {
+            if i == 5u64 { out.push("-") }
+            let idx = (bytes[i] & 31u8).to_u64()
+            out.push(RECOVERY_ALPHABET[idx..(idx + 1u64)].clone())
+        }
+        codes.push(out)
+    }
+    codes
+}
+
+/// Formats a raw secret into an otpauth:// provisioning URI.
+priv fn totp_provisioning_uri(secret_b32: str, account_email: str, issuer: str) -> str {
+    let safe_issuer = web.percent_encode(issuer)
+    let safe_account = web.percent_encode(account_email)
+    "otpauth://totp/${safe_issuer}:${safe_account}?secret=${secret_b32}&issuer=${safe_issuer}&algorithm=SHA1&digits=6&period=30"
+}

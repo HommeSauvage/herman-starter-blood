@@ -1,18 +1,173 @@
-/// Ownership policy for notes (v0.1 is user-scoped: one owner per note, no sharing).
-/// Every show/edit/update/delete resolves the note through `find_owned`, so a note owned by
-/// another user is indistinguishable from a missing note: callers answer 404 and never render
-/// or mutate the row. Team-scoped notes are a follow-up; this is the one place to change.
+/// Visibility policy for notes (v0.2: personal + team-shared) expressed as an app.authz
+/// Policy/Resource pair and registered on the generated module gate via `register_policies`.
+///
+/// - Personal note (`team_id == ""`): only its author may view, edit, or delete it.
+/// - Team note in an existing team: every current team member may view, edit, or delete it;
+///   non-members never see it and get 404. Any member may delete any note in their team.
+/// - Orphaned team note (team deleted): only its author keeps access, shown as "Former team";
+///   editing it may clear it to Personal. Other former members lose access.
+/// - Create: any signed-in actor may create a personal note; a team visibility requires current
+///   membership in that team (actor_team_role non-empty).
+///
+/// Membership and team existence are loaded by `note_resource` / `authorize_visibility` from
+/// app.modules.teams helpers; the policy itself is pure and receives only the Resource snapshot.
 namespace app.modules.notes
 
-/// True when `user` owns `note`.
-priv fn can_access(user: app.identity.User, note: Note) -> bool {
-    note.user_id == user.id
+/// Resource kind used for note gate checks ("note:view", "note:update", ...).
+priv const NOTE_KIND: str = "note"
+/// Resource attr: "1" when the note's team no longer exists (orphan fallback for the author).
+priv const TEAM_MISSING_ATTR: str = "team_missing"
+
+/// Marker type carrying the note policy trait implementation.
+@derive(Copy)
+priv struct NotePolicy {}
+
+impl app.authz.Policy for NotePolicy {
+    /// Any signed-in actor may open the notes list; the list itself is scoped by visibility.
+    fn view_any(actor: app.authz.Actor, _resource: app.authz.Resource) -> app.authz.Decision {
+        if actor.is_guest() { app.authz.deny() } else { app.authz.allow() }
+    }
+
+    /// Signed-in actors may create personal notes; assigning a team requires membership.
+    fn create(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        if actor.is_guest() { return app.authz.deny() }
+        if resource.team_id.is_empty() { return app.authz.allow() }
+        if !resource.actor_team_role.is_empty() { app.authz.allow() } else { app.authz.deny() }
+    }
+
+    fn view(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        note_access(actor, resource)
+    }
+
+    fn update(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        note_access(actor, resource)
+    }
+
+    fn delete(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        note_access(actor, resource)
+    }
 }
 
-/// Finds `note_id` only when `user` owns it; `None` for missing and foreign notes alike.
-priv fn find_owned(user: app.identity.User, note_id: str) -> Option<Note> needs { sql.Db } fails { sql.Error } {
+/// Registers the note policy on the generated module gate. Called from app.modules.gate() for
+/// every installed module whose manifest declares "policies": true.
+pub fn register_policies(mut gate: app.authz.Gate) {
+    gate.define(NOTE_KIND, app.authz.VIEW_ANY, { a, r => NotePolicy.view_any(a, r) })
+    gate.define(NOTE_KIND, app.authz.VIEW, { a, r => NotePolicy.view(a, r) })
+    gate.define(NOTE_KIND, app.authz.CREATE, { a, r => NotePolicy.create(a, r) })
+    gate.define(NOTE_KIND, app.authz.UPDATE, { a, r => NotePolicy.update(a, r) })
+    gate.define(NOTE_KIND, app.authz.DELETE, { a, r => NotePolicy.delete(a, r) })
+}
+
+/// Shared view/update/delete decision for one note resource snapshot. Denials answer
+/// not_found() so a foreign or missing note is indistinguishable to the caller (404).
+priv fn note_access(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+    if actor.is_guest() { return app.authz.not_found() }
+    if resource.team_id.is_empty() {
+        if actor.id == resource.owner_id { return app.authz.allow() }
+        return app.authz.not_found()
+    }
+    if resource.attr(TEAM_MISSING_ATTR) == "1" {
+        if actor.id == resource.owner_id { app.authz.allow() } else { app.authz.not_found() }
+    } else if !resource.actor_team_role.is_empty() {
+        app.authz.allow()
+    } else {
+        app.authz.not_found()
+    }
+}
+
+/// Builds the pure Resource snapshot for a note: owner, team, the actor's current team role,
+/// and whether the team still exists. The policy never touches the database.
+priv fn note_resource(actor: app.authz.Actor, note: Note) -> app.authz.Resource needs { sql.Db } {
+    if note.team_id.is_empty() {
+        return app.authz.Resource {
+            kind: NOTE_KIND.clone(),
+            id: note.id.clone(),
+            owner_id: note.user_id.clone(),
+            team_id: "",
+            actor_team_role: "",
+            attrs: [(TEAM_MISSING_ATTR, "0")],
+        }
+    }
+    let missing = app.modules.teams.team_name(note.team_id) is .None
+    let role = app.modules.teams.role_for(note.team_id, actor.id) ?? ""
+    let missing_value = if missing { "1" } else { "0" }
+    app.authz.Resource {
+        kind: NOTE_KIND.clone(),
+        id: note.id.clone(),
+        owner_id: note.user_id.clone(),
+        team_id: note.team_id.clone(),
+        actor_team_role: role,
+        attrs: [(TEAM_MISSING_ATTR, missing_value)],
+    }
+}
+
+/// True when `note` points at a team that no longer exists.
+priv fn is_orphan(note: Note) -> bool needs { sql.Db } {
+    if note.team_id.is_empty() { return false }
+    app.modules.teams.team_name(note.team_id) is .None
+}
+
+/// Finds `note_id` only when `gate` allows `ability` for `actor`. Missing and forbidden notes
+/// look identical (callers answer 404), so ids never leak content or existence.
+priv fn find_authorized(actor: app.authz.Actor, note_id: str, ability: str, gate: app.authz.Gate) -> Option<Note> needs { sql.Db } fails { sql.Error } {
     let found = find_by_id(note_id)?
     let .Some(note) = found else { return .None }
-    if !can_access(user, note) { return .None }
+    let resource = note_resource(actor, note)
+    if !gate.allows(actor, ability, resource) { return .None }
     .Some(note)
+}
+
+/// All notes visible to `actor` (view ability), newest first: own personal notes, every note in
+/// their current teams, and own orphaned team notes. Candidate SQL narrows by author/membership;
+/// every candidate is then checked through the gate (one authorization decision).
+priv fn visible_notes(actor: app.authz.Actor, choices: Vec<app.modules.teams.TeamChoice>, gate: app.authz.Gate) -> Vec<Note> needs { sql.Db } fails { sql.Error } {
+    let team_ids: Vec<str> = []
+    for i in 0..choices.len() {
+        team_ids.push(choices[i].id.clone())
+    }
+    let candidates = list_candidates(actor.id, team_ids)?
+    let visible: Vec<Note> = []
+    for i in 0..candidates.len() {
+        let resource = note_resource(actor, candidates[i])
+        if gate.allows(actor, app.authz.VIEW, resource) {
+            visible.push(candidates[i].clone())
+        }
+    }
+    visible
+}
+
+/// Resolves a submitted visibility value (`""` = Personal, else a team id) through the gate's
+/// `create` ability: personal is allowed for signed-in actors; a team id requires current
+/// membership (actor_team_role non-empty). Returns the canonical team id or a form error.
+priv fn authorize_visibility(actor: app.authz.Actor, raw_team_id: str, gate: app.authz.Gate) -> Result<str, str> needs { sql.Db } {
+    let team_id = raw_team_id.trim()
+    let role = if team_id.is_empty() { "" } else { app.modules.teams.role_for(team_id, actor.id) ?? "" }
+    let resource = app.authz.Resource {
+        kind: NOTE_KIND.clone(),
+        team_id: team_id.clone(),
+        actor_team_role: role,
+    }
+    if gate.allows(actor, app.authz.CREATE, resource) {
+        .Ok(team_id.clone())
+    } else {
+        .Err("Choose a team you belong to.")
+    }
+}
+
+/// The team id to store on update. Personal notes stay personal; notes in an existing team
+/// keep that team fixed (even when edited by another member); orphaned notes can be cleared to
+/// Personal or moved to another team the editor belongs to (same membership gate as create).
+priv fn edit_team_id(actor: app.authz.Actor, note: Note, posted_team_id: str, gate: app.authz.Gate) -> Result<str, str> needs { sql.Db } {
+    if note.team_id.is_empty() { return .Ok("") }
+    if app.modules.teams.team_name(note.team_id) is .Some(_) { return .Ok(note.team_id.clone()) }
+    authorize_visibility(actor, posted_team_id, gate)
+}
+
+/// Label and badge tone for a note's visibility: Personal, current team name, or Former team.
+priv fn visibility_label(note: Note) -> (str, str) needs { sql.Db } {
+    if note.team_id.is_empty() { return ("Personal", "neutral") }
+    match app.modules.teams.team_name(note.team_id) {
+        .Some(name) => (name, "info"),
+        .None => ("Former team", "warning"),
+    }
 }

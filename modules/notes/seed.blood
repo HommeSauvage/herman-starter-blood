@@ -7,9 +7,12 @@ priv const DEMO_EMAIL_FALLBACK: str = "demo@example.com"
 priv const DEMO_PASSWORD_FALLBACK: str = "password123"
 
 priv const DEMO_TITLE_ONE: str = "Welcome to Notes"
-priv const DEMO_BODY_ONE: str = "This is your first note.\n\nNotes are private to your account: you only ever see notes you created.\n\nUse Edit to change this note, or Delete to remove it."
+priv const DEMO_BODY_ONE: str = "This is your first note.\n\nPersonal notes stay private to your account: you only ever see notes you created.\n\nUse Edit to change this note, or Delete to remove it."
 priv const DEMO_TITLE_TWO: str = "Weekend errands"
 priv const DEMO_BODY_TWO: str = "Pick up coffee beans\nReturn the library books\nCall the plumber to fix the sink"
+priv const DEMO_TITLE_TEAM: str = "Team kickoff notes"
+priv const DEMO_BODY_TEAM: str = "Shared with Demo Team.\n\nEvery current member of the team can read, edit, and delete this note.\n\nPersonal notes stay private to their author."
+priv const DEMO_TEAM_NAME: str = "Demo Team"
 
 /// Why demo seeding stopped early. `seed()` logs the reason and returns 0 instead of failing.
 @derive(Copy)
@@ -18,8 +21,9 @@ priv enum SeedFailure {
     Auth
 }
 
-/// Idempotent seed: creates two demo notes for the demo user and returns how many notes this
-/// call created (0 when already seeded). All failures are caught and reported on stderr.
+/// Idempotent seed: creates two personal demo notes for the demo user, plus one shared note in
+/// `Demo Team` when that team already exists (teams seeds before notes). Returns how many notes
+/// this call created; never fails boots and never creates teams.
 pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
     let outcome: Result<u64, SeedFailure> = try { seed_demo_notes()? }
     match outcome {
@@ -35,26 +39,37 @@ pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Rando
     }
 }
 
-priv fn seed_demo_notes() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Env } fails { SeedFailure } {
+priv fn seed_demo_notes() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Env, app.config.AppConfig } fails { SeedFailure } {
     let email = app.identity.normalize_email(demo_email())
     let password = demo_password()
-    let user_id = ensure_demo_user(email, password)?
+    let allow_create = app.config.AppConfig.env() != "production"
+    let .Some(user_id) = ensure_demo_user(email, password, allow_create)? else { return 0u64 }
     let now_ms = app.identity.now_ms()
     let created: u64 = 0u64
-    let first = seed_one(user_id, DEMO_TITLE_ONE, DEMO_BODY_ONE, now_ms)?
+    let first = seed_one(user_id, DEMO_TITLE_ONE, DEMO_BODY_ONE, "", now_ms)?
     if first { created += 1u64 }
-    let second = seed_one(user_id, DEMO_TITLE_TWO, DEMO_BODY_TWO, now_ms)?
+    let second = seed_one(user_id, DEMO_TITLE_TWO, DEMO_BODY_TWO, "", now_ms)?
     if second { created += 1u64 }
+    // The team note is additive: without Demo Team (teams not seeded yet) seeding still succeeds.
+    let choices = app.modules.teams.choices_for_user(user_id)
+    let demo_team = demo_team_id(choices)
+    if demo_team is .Some(team_id) {
+        let third = seed_one(user_id, DEMO_TITLE_TEAM, DEMO_BODY_TEAM, team_id, now_ms)?
+        if third { created += 1u64 }
+    }
     created
 }
 
 /// Returns the demo user's id. Existing accounts are never modified; when notes is installed
-/// without an auth module, this creates the core `users` row with the demo password hash.
-priv fn ensure_demo_user(email: str, password: str) -> str needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random } fails { SeedFailure } {
+/// without an auth module, local/dev creates the core `users` row with the demo password hash.
+/// Production never creates a user here: auth seeds the demo account only when DEMO_PASSWORD
+/// is explicitly set, and this seed must not bypass that safeguard.
+priv fn ensure_demo_user(email: str, password: str, allow_create: bool) -> Option<str> needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random } fails { SeedFailure } {
     match app.identity.find_user_by_email(email) {
-        .Some(user) => return user.id.clone(),
+        .Some(user) => return .Some(user.id.clone()),
         .None => {},
     }
+    if !allow_create { return .None }
     let id = app.identity.new_id() catch { _ => fail .Auth }
     let salt = app.identity.random_bytes(16u64) catch { _ => fail .Auth }
     let hash = web.auth.hash_password(password, salt) catch { _ => fail .Auth }
@@ -62,17 +77,27 @@ priv fn ensure_demo_user(email: str, password: str) -> str needs { sql.Db, crypt
     let name = "Demo User"
     let verified = now_ms
     let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${verified}, ${now_ms})".exec() catch { _ => fail .Db }
-    id
+    .Some(id)
 }
 
 /// Inserts one demo note unless a note with the same title already exists for `user_id`.
-priv fn seed_one(user_id: str, title: str, body: str, now_ms: i64) -> bool needs { sql.Db, std.sys.Random } fails { SeedFailure } {
+priv fn seed_one(user_id: str, title: str, body: str, team_id: str, now_ms: i64) -> bool needs { sql.Db, std.sys.Random } fails { SeedFailure } {
     let exists = exists_for_user_title(user_id, title) catch { _ => fail .Db }
     if exists { return false }
     let id = app.identity.new_id() catch { _ => fail .Auth }
-    let note = ValidatedNote { title: title.clone(), body: body.clone() }
+    let note = ValidatedNote { title: title.clone(), body: body.clone(), team_id: team_id.clone() }
     let _ = insert_note(user_id, id, note, now_ms) catch { _ => fail .Db }
     true
+}
+
+/// Finds the demo user's `Demo Team` among their current teams, if teams has seeded it.
+priv fn demo_team_id(choices: Vec<app.modules.teams.TeamChoice>) -> Option<str> {
+    for i in 0..choices.len() {
+        if choices[i].name == DEMO_TEAM_NAME {
+            return .Some(choices[i].id.clone())
+        }
+    }
+    .None
 }
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {

@@ -11,7 +11,21 @@ priv fn test_config() -> app.config.Config {
         app_url: "",
         root_dir: ".",
         trust_forwarded: false,
+        mail_transport: "log",
+        mail_from: "noreply@example.com",
+        mail_from_name: "Herman Blood Starter",
+        resend_api_key: "",
     }
+}
+
+priv fn test_config_with_mail(transport: str) -> app.config.Config {
+    let cfg = test_config()
+    cfg.mail_transport = transport.clone()
+    cfg
+}
+
+priv fn confirm_name_body(team_name: str) -> str {
+    "confirm_name=${web.percent_encode(team_name)}"
 }
 
 priv fn make_user(id: str, name: str, email: str) needs { sql.Db } {
@@ -70,8 +84,11 @@ priv fn invited_token(resp: http.ClientResponse) -> str {
     let loc = resp.header("Location") ?? ""
     let at = loc.find("invited=") ?? loc.len()
     if at >= loc.len() { return "".clone() }
-    let tail: view str = loc[(at + 8u64)..loc.len()]
-    tail.to_owned()
+    let start = at + 8u64
+    let tail: view str = loc[start..loc.len()]
+    let end = tail.find("&") ?? tail.len()
+    if end == 0u64 { return "".clone() }
+    tail[0u64..end].clone()
 }
 
 priv fn invite_email(team_path: str, cookie: str, email: str, role: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
@@ -121,7 +138,7 @@ test "team migrations are ordered, namespaced, and idempotent" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -144,7 +161,7 @@ test "seed creates the demo team once and repairs a missing owner membership" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -170,7 +187,7 @@ test "team creation validates names, stores ownership, enforces CSRF, and escape
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -215,7 +232,7 @@ test "team creation validates names, stores ownership, enforces CSRF, and escape
         let index_html = index_page.text()?
         assert index_html.contains("Acme Team")
         assert index_html.contains("Owner")
-        assert index_html.contains("<td class=\"num\">1</td>")
+        assert index_html.contains("data-label=\"Members\">1</td>")
     }
 }
 
@@ -224,7 +241,7 @@ test "guest access redirects to login and the invitation page links to login and
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,

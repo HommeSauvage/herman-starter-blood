@@ -1,5 +1,6 @@
-/// Accounts & Auth module: email/password accounts, SQL-backed sessions, login throttling,
-/// dashboard, profile and security settings, and hashed single-use password reset tokens.
+/// Accounts & Auth module: email/password accounts, verified email, SQL-backed sessions,
+/// TOTP two-factor auth + recovery codes, password reset/verification mail via the mail
+/// module, security alerts via notifications, dashboard/profile/security settings.
 namespace app.modules.auth
 
 pub const ROUTE_BASE: u32 = 100u32
@@ -21,6 +22,18 @@ priv const R_FORGOT: u32 = 111u32
 priv const R_FORGOT_POST: u32 = 112u32
 priv const R_RESET: u32 = 113u32
 priv const R_RESET_POST: u32 = 114u32
+priv const R_VERIFY_EMAIL: u32 = 115u32
+priv const R_VERIFY_RESEND: u32 = 116u32
+priv const R_VERIFY_TOKEN: u32 = 117u32
+priv const R_TWO_FACTOR_SETTINGS: u32 = 118u32
+priv const R_TWO_FACTOR_BEGIN: u32 = 119u32
+priv const R_TWO_FACTOR_ENABLE: u32 = 120u32
+priv const R_TWO_FACTOR_DISABLE: u32 = 121u32
+priv const R_TWO_FACTOR_RECOVERY: u32 = 122u32
+priv const R_TWO_FACTOR_CHALLENGE: u32 = 123u32
+priv const R_TWO_FACTOR_CHALLENGE_POST: u32 = 124u32
+priv const R_TWO_FACTOR_CHALLENGE_CANCEL: u32 = 125u32
+priv const R_SESSION_REVOKE: u32 = 126u32
 
 /// Signed-in navigation; guests get no module nav items.
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
@@ -47,9 +60,22 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/forgot-password", R_FORGOT_POST)?
     b.add(.Get, "/reset-password/{token}", R_RESET)?
     b.add(.Post, "/reset-password/{token}", R_RESET_POST)?
+    b.add(.Get, "/verify-email", R_VERIFY_EMAIL)?
+    b.add(.Post, "/verify-email/resend", R_VERIFY_RESEND)?
+    b.add(.Get, "/verify-email/{token}", R_VERIFY_TOKEN)?
+    b.add(.Get, "/settings/two-factor", R_TWO_FACTOR_SETTINGS)?
+    b.add(.Post, "/settings/two-factor/begin", R_TWO_FACTOR_BEGIN)?
+    b.add(.Post, "/settings/two-factor/enable", R_TWO_FACTOR_ENABLE)?
+    b.add(.Post, "/settings/two-factor/disable", R_TWO_FACTOR_DISABLE)?
+    b.add(.Post, "/settings/two-factor/recovery-codes", R_TWO_FACTOR_RECOVERY)?
+    b.add(.Get, "/two-factor-challenge", R_TWO_FACTOR_CHALLENGE)?
+    b.add(.Post, "/two-factor-challenge", R_TWO_FACTOR_CHALLENGE_POST)?
+    b.add(.Get, "/two-factor-challenge/cancel", R_TWO_FACTOR_CHALLENGE_CANCEL)?
+    b.add(.Post, "/settings/sessions/{id}/revoke", R_SESSION_REVOKE)?
 }
 
-/// Forward-only additive DDL: login throttling and hashed password reset tokens.
+/// Forward-only additive DDL: login throttling, password resets, email verification, TOTP,
+/// recovery codes, 2FA challenges, and per-action throttles. Versions 1001-1015 (auth range).
 pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration {
@@ -72,6 +98,71 @@ pub fn migrations() -> Vec<sql.Migration> {
             name: "index_auth_password_resets_user",
             up: "CREATE INDEX idx_auth_password_resets_user ON auth_password_resets (user_id)",
         },
+        sql.Migration {
+            version: 9001i64,
+            name: "create_auth_email_verifications",
+            up: "CREATE TABLE auth_email_verifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, email TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, next_path TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, expires_at_ms BIGINT NOT NULL, used_at_ms BIGINT NOT NULL DEFAULT 0)",
+        },
+        sql.Migration {
+            version: 9002i64,
+            name: "index_auth_email_verifications",
+            up: "CREATE INDEX idx_auth_email_verifications_user ON auth_email_verifications (user_id, created_at_ms)",
+        },
+        sql.Migration {
+            version: 9003i64,
+            name: "create_auth_two_factor",
+            up: "CREATE TABLE auth_two_factor (user_id TEXT PRIMARY KEY, secret TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, last_used_step BIGINT NOT NULL DEFAULT 0, created_at_ms BIGINT NOT NULL, enabled_at_ms BIGINT NOT NULL DEFAULT 0)",
+        },
+        sql.Migration {
+            version: 9004i64,
+            name: "create_auth_recovery_codes",
+            up: "CREATE TABLE auth_recovery_codes (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE, used_at_ms BIGINT NOT NULL DEFAULT 0, created_at_ms BIGINT NOT NULL)",
+        },
+        sql.Migration {
+            version: 9005i64,
+            name: "index_auth_recovery_codes",
+            up: "CREATE INDEX idx_auth_recovery_codes_user ON auth_recovery_codes (user_id)",
+        },
+        sql.Migration {
+            version: 9006i64,
+            name: "create_auth_two_factor_challenges",
+            up: "CREATE TABLE auth_two_factor_challenges (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, next_path TEXT NOT NULL DEFAULT '', attempts BIGINT NOT NULL DEFAULT 0, created_at_ms BIGINT NOT NULL, expires_at_ms BIGINT NOT NULL, consumed_at_ms BIGINT NOT NULL DEFAULT 0)",
+        },
+        sql.Migration {
+            version: 9007i64,
+            name: "index_auth_two_factor_challenges",
+            up: "CREATE INDEX idx_auth_two_factor_challenges_user ON auth_two_factor_challenges (user_id)",
+        },
+        sql.Migration {
+            version: 9008i64,
+            name: "create_auth_action_throttles",
+            up: "CREATE TABLE auth_action_throttles (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, subject TEXT NOT NULL, at_ms BIGINT NOT NULL)",
+        },
+        sql.Migration {
+            version: 9009i64,
+            name: "index_auth_action_throttles",
+            up: "CREATE INDEX idx_auth_action_throttles_action_subject ON auth_action_throttles (action, subject, at_ms)",
+        },
+        sql.Migration {
+            version: 9051i64,
+            name: "index_auth_action_throttles_time",
+            up: "CREATE INDEX idx_auth_action_throttles_at ON auth_action_throttles (at_ms)",
+        },
+        sql.Migration {
+            version: 9052i64,
+            name: "create_auth_audit_log",
+            up: "CREATE TABLE auth_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL DEFAULT '', event TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT 'ok', ip_hash TEXT NOT NULL DEFAULT '', ua_hash TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL)",
+        },
+        sql.Migration {
+            version: 9053i64,
+            name: "index_auth_audit_log_user_time",
+            up: "CREATE INDEX idx_auth_audit_log_user_time ON auth_audit_log (user_id, created_at_ms)",
+        },
+        sql.Migration {
+            version: 9054i64,
+            name: "index_auth_audit_log_time",
+            up: "CREATE INDEX idx_auth_audit_log_time ON auth_audit_log (created_at_ms)",
+        },
     ]
 }
 
@@ -85,9 +176,20 @@ priv fn demo_env(name: str, fallback: str) -> str needs { std.sys.Env } {
     }
 }
 
-/// Idempotently seeds the demo user (DEMO_EMAIL / DEMO_PASSWORD override the defaults).
+/// Idempotently seeds the verified demo user (DEMO_EMAIL / DEMO_PASSWORD override defaults).
 /// Returns the number of rows created (0 or 1); catches every failure.
 pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    // Production must never create the well-known demo account implicitly: require an
+    // explicit non-empty DEMO_PASSWORD (DEMO_EMAIL may still default). Local/preview keep
+    // the documented demo seed for onboarding and tests.
+    let explicit_password = match std.sys.Env.var("DEMO_PASSWORD") {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+    if app.config.AppConfig.env() == "production" && !explicit_password {
+        std.sys.Stdio.eprintln("${app.config.AppConfig.app_name()}: skipping demo seed in production; set DEMO_PASSWORD explicitly to create a demo account.")
+        return 0u64
+    }
     let email = app.identity.normalize_email(demo_env("DEMO_EMAIL", "demo@example.com"))
     let password = demo_env("DEMO_PASSWORD", "password123")
     if app.identity.find_user_by_email(email) is .Some(_) { return 0u64 }
@@ -128,6 +230,18 @@ pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.S
         R_FORGOT_POST => handle_forgot_post(req),
         R_RESET => handle_reset_get(req),
         R_RESET_POST => handle_reset_post(req),
+        R_VERIFY_EMAIL => handle_verify_email_get(req),
+        R_VERIFY_RESEND => handle_verify_resend_post(req),
+        R_VERIFY_TOKEN => handle_verify_token_get(req),
+        R_TWO_FACTOR_SETTINGS => handle_two_factor_settings_get(req),
+        R_TWO_FACTOR_BEGIN => handle_two_factor_begin_post(req),
+        R_TWO_FACTOR_ENABLE => handle_two_factor_enable_post(req),
+        R_TWO_FACTOR_DISABLE => handle_two_factor_disable_post(req),
+        R_TWO_FACTOR_RECOVERY => handle_two_factor_recovery_post(req),
+        R_TWO_FACTOR_CHALLENGE => handle_two_factor_challenge_get(req),
+        R_TWO_FACTOR_CHALLENGE_POST => handle_two_factor_challenge_post(req),
+        R_TWO_FACTOR_CHALLENGE_CANCEL => handle_two_factor_challenge_cancel(req),
+        R_SESSION_REVOKE => handle_session_revoke_post(req),
         _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
     }
 }
@@ -142,6 +256,19 @@ priv fn forbidden_response() -> http.Response {
     app.ui.error_page(403u16, "Forbidden", "The request could not be verified. Refresh the page and try again.")
 }
 
+/// Generic 429 page for rate-limited actions (used before any account-specific rendering).
+priv fn too_many_page() -> http.Response {
+    app.ui.error_page(429u16, "Too many attempts", "Wait a few minutes and try again.")
+}
+
+/// Session id presented on this request (empty for guests).
+priv fn current_session_id(req: http.Request) -> str needs { web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.current_principal(req) {
+        .Some(principal) => principal.session_id.clone(),
+        .None => "".clone(),
+    }
+}
+
 priv fn query_flag(req: http.Request, name: str, value: str) -> bool {
     let query = std.text.from_utf8_lossy(req.query())
     let parts = query.split("&")
@@ -151,6 +278,46 @@ priv fn query_flag(req: http.Request, name: str, value: str) -> bool {
     false
 }
 
+/// Percent-decoded value of query parameter `name` (empty when missing).
+priv fn query_value(req: http.Request, name: str) -> str {
+    let query = std.text.from_utf8_lossy(req.query())
+    let parts = query.split("&")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let eq = part.find("=") ?? part.len()
+        if eq < part.len() {
+            let key = web.percent_decode(part[0u64..eq].clone(), true)
+            if key == name {
+                return web.percent_decode(part[(eq + 1u64)..part.len()].clone(), true)
+            }
+        }
+    }
+    ""
+}
+
+/// Only local, single-slash paths are accepted as post-login redirect targets.
+/// Off-site URLs, protocol-relative URLs, backslashes, control bytes and auth-loop paths fall back.
+priv fn safe_next(raw: str, fallback: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 512u64 { return fallback.clone() }
+    if !trimmed.starts_with("/") { return fallback.clone() }
+    if trimmed.contains("\\") { return fallback.clone() }
+    let local = web.local_path(trimmed, "")
+    if local.is_empty() { return fallback.clone() }
+    if local == "/login" || local.starts_with("/login?") || local == "/register" || local.starts_with("/register?") { return fallback.clone() }
+    if local == "/forgot-password" || local.starts_with("/forgot-password?") || local == "/reset-password" || local.starts_with("/reset-password/") { return fallback.clone() }
+    if local == "/two-factor-challenge" || local.starts_with("/two-factor-challenge?") || local.starts_with("/two-factor-challenge/") { return fallback.clone() }
+    if local == "/verify-email" || local.starts_with("/verify-email?") || local.starts_with("/verify-email/") { return fallback.clone() }
+    local
+}
+
+/// Extra `&next=...` fragment for redirect targets (empty when there is no next path).
+priv fn next_fragment(next_path: str) -> str {
+    let safe = safe_next(next_path, "")
+    if safe.is_empty() { return "" }
+    "&next=${web.percent_encode(safe)}"
+}
+
 priv fn with_cleared_cookie(move resp: http.Response) -> http.Response needs { app.config.AppConfig } {
     match web.http.clear_session_cookie_header(app.config.AppConfig.cookie_options()) {
         .Some(header) => resp.with_header("Set-Cookie", header),
@@ -158,3 +325,45 @@ priv fn with_cleared_cookie(move resp: http.Response) -> http.Response needs { a
     }
 }
 
+/// Short-lived 2FA challenge cookie: bw_2fa locally, __Host-bw_2fa + Secure in production.
+priv fn two_factor_cookie_options() -> web.http.SessionCookieOptions needs { app.config.AppConfig } {
+    let secure = !app.config.AppConfig.dev_mode()
+    web.http.SessionCookieOptions {
+        name: if secure { "__Host-bw_2fa" } else { "bw_2fa" },
+        path: "/",
+        max_age_s: 600i64,
+        secure,
+        same_site: .Lax,
+    }
+}
+
+priv fn two_factor_cookie_from(req: http.Request) -> str needs { app.config.AppConfig } {
+    let options = two_factor_cookie_options()
+    let header = req.header("Cookie") ?? ""
+    http.Cookie.get(header, options.name) ?? ""
+}
+
+priv fn clear_two_factor_cookie(move resp: http.Response) -> http.Response needs { app.config.AppConfig } {
+    match web.http.clear_session_cookie_header(two_factor_cookie_options()) {
+        .Some(header) => resp.with_added_header("Set-Cookie", header),
+        .None => resp,
+    }
+}
+
+priv fn cleared_two_factor_redirect(target: str) -> http.Response needs { app.config.AppConfig } {
+    clear_two_factor_cookie(web.http.see_other(target))
+}
+
+/// Fire-and-forget security alert through the notifications module (in-app + email) with a
+/// direct transactional-mail fallback. Records an audit entry. Never include secrets, tokens,
+/// passwords, codes, or full links in title/body.
+priv fn notify_security_alert(req: http.Request, user_id: str, kind: str, title: str, body: str, action_path: str) needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    audit_event(req, user_id.clone(), kind, "ok")
+    let sent = app.modules.notifications.notify_security(req, user_id.clone(), kind, title.clone(), body.clone(), action_path.clone())
+    if sent { return }
+    let .Some(user) = app.identity.find_user_by_id(user_id) else { return }
+    if user.email.is_empty() || !app.modules.mail.available() { return }
+    let link = if action_path.is_empty() { "" } else { absolute_link(req, action_path.clone()) }
+    let text = if link.is_empty() { body } else { "${body}\n\n${link}" }
+    let _ = app.modules.mail.enqueue("security", user.email, title, text)
+}

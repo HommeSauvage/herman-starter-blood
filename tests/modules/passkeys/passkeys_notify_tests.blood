@@ -1,0 +1,50 @@
+/// Passkeys native tests: passkey lifecycle security alerts through the notifications module
+/// (requires notifications ^0.2.0; always in-app, email only when mail is available).
+namespace tests.modules.passkeys
+
+test "passkey added, renamed, and removed trigger security notifications" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user_with_password("u_alice", "Alice", "alice@example.com", "password123", true)?
+        let alice = sign_in("u_alice", 41u8)?
+        let cred_id: Vec<u8> = b"alice-cred-notify"
+        assert register_passkey(alice, "Laptop", "password123", entropy(97u8), cred_id)?
+        let added = sql"SELECT COUNT(*) FROM notifications WHERE user_id = 'u_alice' AND category = 'security' AND kind = 'passkey_added'".scalar<i64>()?
+        assert added == 1i64
+        let added_title = sql"SELECT title FROM notifications WHERE user_id = 'u_alice' AND kind = 'passkey_added'".scalar<str>()?
+        assert added_title == "Passkey added"
+        let added_body = sql"SELECT body FROM notifications WHERE user_id = 'u_alice' AND kind = 'passkey_added'".scalar<str>()?
+        assert added_body.contains("Laptop")
+        let added_path = sql"SELECT action_path FROM notifications WHERE user_id = 'u_alice' AND kind = 'passkey_added'".scalar<str>()?
+        assert added_path == "/passkeys"
+
+        let cred_b64 = b64(cred_id)
+        let renamed = http.Call.execute(post_form_at("/passkeys/${cred_b64}/rename", join_pairs([pair("label", "Work laptop")]), alice, ORIGIN))?
+        assert renamed.status == 303u16
+        let renamed_rows = sql"SELECT COUNT(*) FROM notifications WHERE user_id = 'u_alice' AND kind = 'passkey_renamed'".scalar<i64>()?
+        assert renamed_rows == 1i64
+        let renamed_body = sql"SELECT body FROM notifications WHERE user_id = 'u_alice' AND kind = 'passkey_renamed'".scalar<str>()?
+        assert renamed_body.contains("Work laptop")
+
+        let deleted = http.Call.execute(post_form_at("/passkeys/${cred_b64}/delete", join_pairs([pair("confirm", "delete")]), alice, ORIGIN))?
+        assert deleted.status == 303u16
+        let removed_rows = sql"SELECT COUNT(*) FROM notifications WHERE user_id = 'u_alice' AND kind = 'passkey_removed'".scalar<i64>()?
+        assert removed_rows == 1i64
+        let removed_path = sql"SELECT action_path FROM notifications WHERE user_id = 'u_alice' AND kind = 'passkey_removed'".scalar<str>()?
+        assert removed_path == "/passkeys"
+        // All three alerts are security-category so they ignore notification preferences.
+        let security_rows = sql"SELECT COUNT(*) FROM notifications WHERE user_id = 'u_alice' AND category = 'security'".scalar<i64>()?
+        assert security_rows == 3i64
+        // No email row is queued when the mail transport is unavailable (test config default).
+        let mail_rows = sql"SELECT COUNT(*) FROM mail_outbox".scalar<i64>()?
+        assert mail_rows == 0i64
+    }
+}

@@ -1,0 +1,290 @@
+/// Delete, remove, and revoke confirmation tests, including preservation of non-team rows.
+namespace tests.modules.teams
+
+test "team deletion requires the typed team name and leaves non-team rows intact" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Admin", "bob@example.com")
+        make_user("u_carol", "Carol Member", "carol@example.com")
+        let alice = sign_in("u_alice")?
+        let bob = sign_in("u_bob")?
+        let carol = sign_in("u_carol")?
+        let team_path = create_team(alice, "Acme")?
+        let team_id = team_id_of(team_path)
+        add_member(team_path, alice, bob, "bob@example.com", "admin")?
+        add_member(team_path, alice, carol, "carol@example.com", "member")?
+        let dave_inv = invite_email(team_path, alice, "dave@example.com", "member")?
+        assert dave_inv.status == 303u16
+        let dave_token = invited_token(dave_inv)
+        let notes_table: i64 = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'notes'".scalar<i64>()?
+        if notes_table > 0i64 {
+            let _ = sql"INSERT INTO notes (id, user_id, title, body, created_at_ms, updated_at_ms) VALUES ('n_keep', 'u_alice', 'Keep me', 'Referenced Acme', 1, 1)".exec()?
+        }
+        let alice_html = (get_as("http://app.test${team_path}", alice)?).text()?
+        assert alice_html.contains("Danger zone")
+        assert alice_html.contains("Type the team name to confirm")
+        assert alice_html.contains("name=\"confirm_name\"")
+        assert alice_html.contains("cannot be undone")
+        assert alice_html.contains("Delete team")
+        assert alice_html.contains("kept and appear as personal")
+        let bob_html = (get_as("http://app.test${team_path}", bob)?).text()?
+        assert !bob_html.contains("Danger zone")
+        assert !bob_html.contains("name=\"confirm_name\"")
+        assert bob_html.contains("Invite someone")
+        let bob_delete = post_as("http://app.test${team_path}/delete", bob, "http://app.test", confirm_name_body("Acme"))?
+        assert bob_delete.status == 403u16
+        let teams_before: i64 = sql"SELECT COUNT(*) FROM teams".scalar<i64>()?
+        assert teams_before == 1i64
+        let no_confirm = post_as("http://app.test${team_path}/delete", alice, "http://app.test", "")?
+        assert no_confirm.status == 422u16
+        let no_confirm_html = no_confirm.text()?
+        assert no_confirm_html.contains("Team name did not match. The team was not deleted.")
+        assert no_confirm_html.contains("Delete team")
+        let wrong_name = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("Beta"))?
+        assert wrong_name.status == 422u16
+        let wrong_html = wrong_name.text()?
+        assert wrong_html.contains("Team name did not match")
+        assert wrong_html.contains("value=\"Beta\"")
+        let csrf_delete = post_as("http://app.test${team_path}/delete", alice, "", confirm_name_body("Acme"))?
+        assert csrf_delete.status == 403u16
+        let teams_after_denied: i64 = sql"SELECT COUNT(*) FROM teams".scalar<i64>()?
+        assert teams_after_denied == 1i64
+        let members_after_denied: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id}".scalar<i64>()?
+        assert members_after_denied == 3i64
+        let invites_after_denied: i64 = sql"SELECT COUNT(*) FROM team_invitations WHERE team_id = ${team_id} AND accepted_at_ms = 0".scalar<i64>()?
+        assert invites_after_denied == 1i64
+        let del = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("Acme"))?
+        assert del.status == 303u16
+        assert (del.header("Location") ?? "") == "/teams?deleted=1"
+        let teams: i64 = sql"SELECT COUNT(*) FROM teams".scalar<i64>()?
+        assert teams == 0i64
+        let members: i64 = sql"SELECT COUNT(*) FROM team_members".scalar<i64>()?
+        assert members == 0i64
+        let invites: i64 = sql"SELECT COUNT(*) FROM team_invitations".scalar<i64>()?
+        assert invites == 0i64
+        if notes_table > 0i64 {
+            let kept: i64 = sql"SELECT COUNT(*) FROM notes WHERE id = 'n_keep'".scalar<i64>()?
+            assert kept == 1i64
+        }
+        let alice_list = get_as("http://app.test/teams?deleted=1", alice)?
+        assert alice_list.status == 200u16
+        let alice_list_html = alice_list.text()?
+        assert alice_list_html.contains("Team deleted.")
+        assert alice_list_html.contains("You are not a member of any teams yet.")
+        let compat_list = get_as("http://app.test/teams?notice=deleted", alice)?
+        assert compat_list.text()?.contains("Team deleted.")
+        let gone_team = get_as("http://app.test${team_path}", alice)?
+        assert gone_team.status == 404u16
+        let bob_gone = get_as("http://app.test${team_path}", bob)?
+        assert bob_gone.status == 404u16
+        let gone_invite = get_as("http://app.test/invitations/${dave_token}", "")?
+        assert gone_invite.status == 404u16
+        let bob_list_html = (get_as("http://app.test/teams", bob)?).text()?
+        assert bob_list_html.contains("You are not a member of any teams yet.")
+        let del_again = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("Acme"))?
+        assert del_again.status == 404u16
+    }
+}
+
+test "delete confirmation matches the current team name after a rename" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        let alice = sign_in("u_alice")?
+        let team_path = create_team(alice, "Old+Name")?
+        let team_id = team_id_of(team_path)
+        let rename = post_as("http://app.test${team_path}/rename", alice, "http://app.test", "name=New+Name")?
+        assert rename.status == 303u16
+        let old_name = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("Old Name"))?
+        assert old_name.status == 422u16
+        assert old_name.text()?.contains("Team name did not match")
+        let teams_before: i64 = sql"SELECT COUNT(*) FROM teams".scalar<i64>()?
+        assert teams_before == 1i64
+        let del = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("New Name"))?
+        assert del.status == 303u16
+        assert (del.header("Location") ?? "") == "/teams?deleted=1"
+        let teams: i64 = sql"SELECT COUNT(*) FROM teams".scalar<i64>()?
+        assert teams == 0i64
+    }
+}
+
+test "member removal and self-leave require explicit confirmation" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Admin", "bob@example.com")
+        make_user("u_carol", "Carol Member", "carol@example.com")
+        make_user("u_dave", "Dave Outsider", "dave@example.com")
+        let alice = sign_in("u_alice")?
+        let bob = sign_in("u_bob")?
+        let carol = sign_in("u_carol")?
+        let dave = sign_in("u_dave")?
+        let team_path = create_team(alice, "Acme")?
+        let team_id = team_id_of(team_path)
+        add_member(team_path, alice, bob, "bob@example.com", "admin")?
+        add_member(team_path, alice, carol, "carol@example.com", "member")?
+        let alice_html = (get_as("http://app.test${team_path}", alice)?).text()?
+        assert alice_html.contains("href=\"/teams/${team_id}/members/u_bob/remove\"")
+        assert alice_html.contains("href=\"/teams/${team_id}/members/u_carol/remove\"")
+        let bob_confirm = get_as("http://app.test${team_path}/members/u_carol/remove", bob)?
+        assert bob_confirm.status == 200u16
+        let bob_confirm_html = bob_confirm.text()?
+        assert bob_confirm_html.contains("Remove Carol Member?")
+        assert bob_confirm_html.contains("carol@example.com")
+        assert bob_confirm_html.contains("lose access")
+        assert bob_confirm_html.contains("name=\"confirm\"")
+        assert bob_confirm_html.contains("value=\"yes\"")
+        assert bob_confirm_html.contains("action=\"/teams/${team_id}/members/u_carol/remove\"")
+        assert bob_confirm_html.contains("Cancel")
+        let carol_confirm = get_as("http://app.test${team_path}/members/u_bob/remove", carol)?
+        assert carol_confirm.status == 403u16
+        let dave_confirm = get_as("http://app.test${team_path}/members/u_carol/remove", dave)?
+        assert dave_confirm.status == 404u16
+        let owner_target = get_as("http://app.test${team_path}/members/u_alice/remove", bob)?
+        assert owner_target.status == 400u16
+        let owner_self = get_as("http://app.test${team_path}/members/u_alice/remove", alice)?
+        assert owner_self.status == 400u16
+        let alice_confirm = get_as("http://app.test${team_path}/members/u_bob/remove", alice)?
+        assert alice_confirm.status == 200u16
+        let no_confirm = post_as("http://app.test${team_path}/members/u_bob/remove", alice, "http://app.test", "")?
+        assert no_confirm.status == 400u16
+        assert no_confirm.text()?.contains("Confirm the removal")
+        let bob_still: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_bob'".scalar<i64>()?
+        assert bob_still == 1i64
+        let wrong_confirm = post_as("http://app.test${team_path}/members/u_bob/remove", alice, "http://app.test", "confirm=no")?
+        assert wrong_confirm.status == 400u16
+        let bob_still_2: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_bob'".scalar<i64>()?
+        assert bob_still_2 == 1i64
+        let remove = post_as("http://app.test${team_path}/members/u_bob/remove", alice, "http://app.test", "confirm=yes")?
+        assert remove.status == 303u16
+        assert (remove.header("Location") ?? "") == "/teams/${team_id}?notice=removed"
+        let bob_after = get_as("http://app.test${team_path}", bob)?
+        assert bob_after.status == 404u16
+        let carol_self = get_as("http://app.test${team_path}/members/u_carol/remove", carol)?
+        assert carol_self.status == 200u16
+        let carol_self_html = carol_self.text()?
+        assert carol_self_html.contains("Leave Acme?")
+        assert carol_self_html.contains("Leave team")
+        let leave_no_confirm = post_as("http://app.test${team_path}/members/u_carol/remove", carol, "http://app.test", "")?
+        assert leave_no_confirm.status == 400u16
+        let carol_still: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_carol'".scalar<i64>()?
+        assert carol_still == 1i64
+        let leave = post_as("http://app.test${team_path}/members/u_carol/remove", carol, "http://app.test", "confirm=yes")?
+        assert leave.status == 303u16
+        assert (leave.header("Location") ?? "") == "/teams?notice=left"
+        let carol_after = get_as("http://app.test${team_path}", carol)?
+        assert carol_after.status == 404u16
+        let remaining: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id}".scalar<i64>()?
+        assert remaining == 1i64
+        let owner_remove = post_as("http://app.test${team_path}/members/u_alice/remove", alice, "http://app.test", "confirm=yes")?
+        assert owner_remove.status == 400u16
+        assert owner_remove.text()?.contains("Owner protected")
+        let owner_still: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id} AND user_id = 'u_alice' AND role = 'owner'".scalar<i64>()?
+        assert owner_still == 1i64
+    }
+}
+
+test "invitation revocation requires explicit confirmation and stays team-scoped" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        make_user("u_alice", "Alice Owner", "alice@example.com")
+        make_user("u_bob", "Bob Admin", "bob@example.com")
+        make_user("u_carol", "Carol Member", "carol@example.com")
+        make_user("u_dave", "Dave Outsider", "dave@example.com")
+        let alice = sign_in("u_alice")?
+        let bob = sign_in("u_bob")?
+        let carol = sign_in("u_carol")?
+        let dave = sign_in("u_dave")?
+        let team_path = create_team(alice, "Acme")?
+        let team_id = team_id_of(team_path)
+        add_member(team_path, alice, bob, "bob@example.com", "admin")?
+        add_member(team_path, alice, carol, "carol@example.com", "member")?
+        let dave_inv = invite_email(team_path, alice, "dave@example.com", "member")?
+        let dave_token = invited_token(dave_inv)
+        let alice_html = (get_as("http://app.test${team_path}", alice)?).text()?
+        let inv_id = revoke_id_from_page(alice_html, team_id)
+        assert !inv_id.is_empty()
+        assert alice_html.contains("href=\"/teams/${team_id}/invitations/${inv_id}/revoke\"")
+        let confirm = get_as("http://app.test${team_path}/invitations/${inv_id}/revoke", alice)?
+        assert confirm.status == 200u16
+        let confirm_html = confirm.text()?
+        assert confirm_html.contains("Revoke invitation?")
+        assert confirm_html.contains("dave@example.com")
+        assert confirm_html.contains("stop working")
+        assert confirm_html.contains("name=\"confirm\"")
+        assert confirm_html.contains("value=\"yes\"")
+        assert confirm_html.contains("action=\"/teams/${team_id}/invitations/${inv_id}/revoke\"")
+        assert confirm_html.contains("Cancel")
+        let bob_confirm = get_as("http://app.test${team_path}/invitations/${inv_id}/revoke", bob)?
+        assert bob_confirm.status == 200u16
+        let carol_confirm = get_as("http://app.test${team_path}/invitations/${inv_id}/revoke", carol)?
+        assert carol_confirm.status == 403u16
+        let dave_confirm = get_as("http://app.test${team_path}/invitations/${inv_id}/revoke", dave)?
+        assert dave_confirm.status == 404u16
+        let missing_confirm = get_as("http://app.test${team_path}/invitations/no-such-inv/revoke", alice)?
+        assert missing_confirm.status == 404u16
+        let carol_post = post_as("http://app.test${team_path}/invitations/${inv_id}/revoke", carol, "http://app.test", "")?
+        assert carol_post.status == 403u16
+        let dave_post = post_as("http://app.test${team_path}/invitations/${inv_id}/revoke", dave, "http://app.test", "confirm=yes")?
+        assert dave_post.status == 404u16
+        let bob_no_confirm = post_as("http://app.test${team_path}/invitations/${inv_id}/revoke", bob, "http://app.test", "")?
+        assert bob_no_confirm.status == 400u16
+        assert bob_no_confirm.text()?.contains("Confirm the revocation")
+        let invites_after_denied: i64 = sql"SELECT COUNT(*) FROM team_invitations WHERE team_id = ${team_id} AND accepted_at_ms = 0".scalar<i64>()?
+        assert invites_after_denied == 1i64
+        let alice_no_confirm = post_as("http://app.test${team_path}/invitations/${inv_id}/revoke", alice, "http://app.test", "")?
+        assert alice_no_confirm.status == 400u16
+        let invites_after_alice_denied: i64 = sql"SELECT COUNT(*) FROM team_invitations WHERE team_id = ${team_id} AND accepted_at_ms = 0".scalar<i64>()?
+        assert invites_after_alice_denied == 1i64
+        let revoke = post_as("http://app.test${team_path}/invitations/${inv_id}/revoke", alice, "http://app.test", "confirm=yes")?
+        assert revoke.status == 303u16
+        assert (revoke.header("Location") ?? "") == "/teams/${team_id}?notice=revoked"
+        let gone_confirm = get_as("http://app.test${team_path}/invitations/${inv_id}/revoke", alice)?
+        assert gone_confirm.status == 404u16
+        let gone_link = get_as("http://app.test/invitations/${dave_token}", "")?
+        assert gone_link.status == 404u16
+        let eve_inv = invite_email(team_path, alice, "eve@example.com", "member")?
+        assert eve_inv.status == 303u16
+        let eve_html = (get_as("http://app.test${team_path}", alice)?).text()?
+        let eve_inv_id = revoke_id_from_page(eve_html, team_id)
+        assert !eve_inv_id.is_empty()
+        let bob_revoke = post_as("http://app.test${team_path}/invitations/${eve_inv_id}/revoke", bob, "http://app.test", "confirm=yes")?
+        assert bob_revoke.status == 303u16
+        assert (bob_revoke.header("Location") ?? "") == "/teams/${team_id}?notice=revoked"
+        let invites_left: i64 = sql"SELECT COUNT(*) FROM team_invitations WHERE team_id = ${team_id} AND accepted_at_ms = 0".scalar<i64>()?
+        assert invites_left == 0i64
+    }
+}

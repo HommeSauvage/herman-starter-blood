@@ -150,7 +150,9 @@ priv fn render_lines(mut v: web.View<()>, lines: Vec<str>) {
         let level = heading_level(trimmed)
         if level > 0u64 {
             let content = trimmed[level..].trim().clone()
-            let tag = "h${level}"
+            // The page title is the document's only h1; markdown headings shift down one level.
+            let rendered_level = if level >= 5u64 { 6u64 } else { level + 1u64 }
+            let tag = "h${rendered_level}"
             v.el(tag) { v => render_inline(mut v, content.clone()) }
             i += 1u64
             continue

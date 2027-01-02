@@ -24,9 +24,8 @@ priv fn token_entropy(seed: u8) -> Vec<u8> {
 
 priv fn insert_user(id: str, name: str, email: str) -> () needs { sql.Db } fails { sql.Error } {
     let now: i64 = 1_700_000_000_000i64
-    let zero: i64 = 0i64
     let hash = "test-only-password-hash"
-    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${zero}, ${now})".exec()?
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, ${hash}, ${now}, ${now})".exec()?
 }
 
 /// Mints a real session token for `user_id` in the session store; returns the raw cookie value.
@@ -83,6 +82,11 @@ priv fn form_body_no_slug(title: str, excerpt: str, body: str, status: str) -> s
 /// Bare name field body for delete POSTs (delete reads the id from the path).
 priv fn empty_form() -> str {
     ""
+}
+
+/// Explicit confirmation body for the delete POST.
+priv fn confirm_form() -> str {
+    "confirm=delete"
 }
 
 priv fn req_get_anon(path: str) -> http.ClientRequest {

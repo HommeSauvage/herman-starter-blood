@@ -7,7 +7,7 @@ test "guests are gated from author routes and authenticated mutations enforce CS
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -72,7 +72,7 @@ test "author CRUD lifecycle covers draft, publish, unpublish, re-publish, and de
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -117,7 +117,7 @@ test "author CRUD lifecycle covers draft, publish, unpublish, re-publish, and de
         assert manage_html.contains(">Draft<")
         assert !manage_html.contains("badge-success")
         assert manage_html.contains("href=\"/posts/${id}/edit\"")
-        assert manage_html.contains("action=\"/posts/${id}/delete\"")
+        assert manage_html.contains("href=\"/posts/${id}/delete\"")
 
         // Drafts are invisible to the public.
         let public_draft = http.Call.execute(req_get_anon("/posts/first-draft"))?
@@ -165,7 +165,7 @@ test "author CRUD lifecycle covers draft, publish, unpublish, re-publish, and de
         assert detail.status == 200u16
         let detail_html = detail.text()?
         assert detail_html.contains("<title>First post · Posts Test Starter</title>")
-        assert detail_html.contains("<h1>Heading</h1>")
+        assert detail_html.contains("<h2>Heading</h2>")
         assert detail_html.contains("<strong>world</strong>")
         assert detail_html.contains("<a href=\"/posts\">home</a>")
         assert detail_html.contains("<link rel=\"canonical\" href=\"/posts/first-draft\">")
@@ -199,8 +199,18 @@ test "author CRUD lifecycle covers draft, publish, unpublish, re-publish, and de
         assert old_url.status == 200u16
         assert (old_url.text()?).contains("Renamed post")
 
+        // Delete requires explicit confirmation: GET shows the confirm page, an unconfirmed POST is 422.
+        let confirm_page = http.Call.execute(req_get("/posts/${id}/delete", alice))?
+        assert confirm_page.status == 200u16
+        let confirm_html = confirm_page.text()?
+        assert confirm_html.contains("Delete post")
+        assert confirm_html.contains("cannot be undone")
+        assert confirm_html.contains("action=\"/posts/${id}/delete\"")
+        let unconfirmed = http.Call.execute(req_post_form("/posts/${id}/delete", alice, empty_form()))?
+        assert unconfirmed.status == 422u16
+        assert count_posts()? == 1i64
         // Delete: 303 back to manage with a deleted flash; detail is 404 and manage is empty.
-        let deleted = http.Call.execute(req_post_form("/posts/${id}/delete", alice, empty_form()))?
+        let deleted = http.Call.execute(req_post_form("/posts/${id}/delete", alice, confirm_form()))?
         assert deleted.status == 303u16
         assert location_of(deleted) == "/posts/manage?notice=deleted"
         assert count_posts()? == 0i64
@@ -221,7 +231,7 @@ test "slug generation suffixes collisions and explicit slugs are validated" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -321,7 +331,7 @@ test "foreign posts are 404 on edit, update, and delete and stay out of manage" 
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -410,7 +420,7 @@ test "public index lists published posts newest first with pagination and empty 
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -488,7 +498,7 @@ test "validation enforces field limits, normalizes input, and re-renders escaped
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -565,7 +575,7 @@ test "canonical URLs use APP_URL when configured" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config_with_app_url("https://blog.example.com/")),
         app.routes.Site,
         http.Call.Loopback,

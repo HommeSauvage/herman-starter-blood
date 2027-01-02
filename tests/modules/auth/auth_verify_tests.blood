@@ -1,0 +1,273 @@
+/// Native tests for email verification: registration gating, tokens, resend, wrong-user and
+/// production mail/no-mail behaviour, and email-change re-verification.
+namespace app.tests.auth_verify
+
+test "auth production without mail disables registration and creates no accounts" {
+    let seed_env = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
+        app.db.migrate()?
+        let page = app.tests.auth_support.get("/register", "")?
+        assert page.status == 503u16
+        let html = app.tests.auth_support.body_text(page)
+        assert html.contains("Registration is currently unavailable")
+        assert html.contains("not configured")
+        let resp = app.tests.auth_support.register("Prod User", "prod@example.com", "Violet-Canyon-42")?
+        assert resp.status == 503u16
+        assert app.tests.auth_support.body_text(resp).contains("Registration is currently unavailable")
+        let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
+        assert users == 0i64
+        assert app.tests.auth_support.outbox_count() == 0i64
+        // The seeded demo is verified and can still sign in.
+        assert app.modules.auth.seed() == 1u64
+        let login = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert login.status == 303u16
+        assert app.tests.auth_support.location_of(login) == "/dashboard"
+    }
+}
+
+test "auth production with mail queues verification, hides tokens from HTML, and verifies" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let page = app.tests.auth_support.get("/register", "")?
+        assert page.status == 200u16
+        let made = app.tests.auth_support.register("Prod User", "Prod-User@Example.com", "Violet-Canyon-42")?
+        assert made.status == 303u16
+        let loc = app.tests.auth_support.location_of(made)
+        assert loc == "/verify-email?sent=1"
+        assert !loc.contains("verify_")
+        let cookie = app.tests.auth_support.cookie_of(made)
+        assert cookie.starts_with("__Host-bw_session=sess_")
+        assert app.tests.auth_support.verified_at_of("prod-user@example.com") == 0i64
+        assert app.tests.auth_support.outbox_count() == 1i64
+        assert app.tests.auth_support.outbox_last_kind() == "verify_email"
+        assert app.tests.auth_support.outbox_last_to() == "prod-user@example.com"
+        let mail_body = app.tests.auth_support.outbox_last_body()
+        assert mail_body.contains("https://app.example/verify-email/verify_")
+        let path = app.tests.auth_support.verify_path(mail_body)
+        assert path.starts_with("/verify-email/verify_")
+        let token = app.tests.auth_support.verify_token_from_path(path)
+        let page2 = app.tests.auth_support.get("/verify-email", cookie)?
+        assert page2.status == 200u16
+        let html = app.tests.auth_support.body_text(page2)
+        assert html.contains("Verify your email")
+        assert html.contains("Resend verification email")
+        assert !html.contains("Development verification link")
+        assert !html.contains("verify-email/verify_")
+        assert !html.contains(token)
+        // Immediate resend is throttled by the 60s window from registration.
+        let throttled = app.tests.auth_support.post("/verify-email/resend", "", cookie)?
+        assert throttled.status == 429u16
+        assert app.tests.auth_support.body_text(throttled).contains("Please wait a minute")
+        assert app.tests.auth_support.outbox_count() == 1i64
+        // After the window, a new link is queued; the old link stops working.
+        app.tests.auth_support.age_throttles_for_email("verify_resend", "prod-user@example.com", 60_001i64)
+        let resent = app.tests.auth_support.post("/verify-email/resend", "", cookie)?
+        assert resent.status == 303u16
+        assert app.tests.auth_support.location_of(resent) == "/verify-email?resent=1"
+        assert app.tests.auth_support.outbox_count() == 2i64
+        let path2 = app.tests.auth_support.verify_path(app.tests.auth_support.outbox_last_body())
+        assert path2.starts_with("/verify-email/verify_")
+        assert path2 != path
+        assert (app.tests.auth_support.get(path, "")?).status == 400u16
+        // Guest clicking the email link verifies the owner and is sent to login.
+        let verified = app.tests.auth_support.get(path2, "")?
+        assert verified.status == 303u16
+        assert app.tests.auth_support.location_of(verified) == "/login?verified=1"
+        assert app.tests.auth_support.verified_at_of("prod-user@example.com") > 0i64
+        let login = app.tests.auth_support.login("prod-user@example.com", "Violet-Canyon-42")?
+        assert login.status == 303u16
+        assert app.tests.auth_support.location_of(login) == "/dashboard"
+        // A verified user visiting /verify-email is sent to the dashboard.
+        let already = app.tests.auth_support.get("/verify-email", cookie)?
+        assert already.status == 303u16
+        assert app.tests.auth_support.location_of(already) == "/dashboard?verified=1"
+    }
+}
+
+test "auth local without mail keeps the dev verification link and still blocks reset honestly" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.no_mail_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let made = app.tests.auth_support.register("Local User", "local@example.com", "Violet-Canyon-42")?
+        assert made.status == 303u16
+        let loc = app.tests.auth_support.location_of(made)
+        assert loc.starts_with("/verify-email?sent=1&dev=verify_")
+        let token = app.tests.auth_support.query_param(loc, "dev")
+        let cookie = app.tests.auth_support.cookie_of(made)
+        assert app.tests.auth_support.outbox_count() == 0i64
+        let page = app.tests.auth_support.get(loc.clone(), cookie)?
+        assert page.status == 200u16
+        let html = app.tests.auth_support.body_text(page)
+        assert html.contains("Development verification link")
+        assert html.contains("Email delivery is not configured")
+        assert html.contains(token)
+        let verified = app.tests.auth_support.get("/verify-email/${token}", cookie)?
+        assert verified.status == 303u16
+        assert app.tests.auth_support.location_of(verified) == "/dashboard?verified=1"
+        assert app.tests.auth_support.verified_at_of("local@example.com") > 0i64
+        let forgot = app.tests.auth_support.get("/forgot-password", "")?
+        assert forgot.status == 200u16
+        assert app.tests.auth_support.body_text(forgot).contains("Password reset is not configured")
+    }
+}
+
+test "auth login sends unverified users to /verify-email and verified users to the dashboard" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let made = app.tests.auth_support.register("New User", "new@example.com", "Violet-Canyon-42")?
+        let token = app.tests.auth_support.query_param(app.tests.auth_support.location_of(made), "dev")
+        let cookie = app.tests.auth_support.cookie_of(made)
+        assert (app.tests.auth_support.post("/logout", "", cookie)?).status == 303u16
+        let login = app.tests.auth_support.login("new@example.com", "Violet-Canyon-42")?
+        assert login.status == 303u16
+        assert app.tests.auth_support.location_of(login) == "/verify-email"
+        let login_cookie = app.tests.auth_support.cookie_of(login)
+        assert login_cookie.starts_with("bw_session=sess_")
+        let dash = app.tests.auth_support.get("/dashboard", login_cookie)?
+        assert dash.status == 303u16
+        assert app.tests.auth_support.location_of(dash) == "/verify-email"
+        assert (app.tests.auth_support.get("/settings/security", login_cookie)?).status == 303u16
+        assert (app.tests.auth_support.get("/settings/two-factor", login_cookie)?).status == 303u16
+        let profile = app.tests.auth_support.get("/settings/profile", login_cookie)?
+        assert profile.status == 200u16
+        assert app.tests.auth_support.body_text(profile).contains("Your email address is not verified yet")
+        let verified = app.tests.auth_support.get("/verify-email/${token}", login_cookie)?
+        assert verified.status == 303u16
+        assert app.tests.auth_support.location_of(verified) == "/dashboard?verified=1"
+        let dash_ok = app.tests.auth_support.get("/dashboard?verified=1", login_cookie)?
+        assert dash_ok.status == 200u16
+        assert app.tests.auth_support.body_text(dash_ok).contains("Your email address is verified.")
+        assert (app.tests.auth_support.post("/logout", "", login_cookie)?).status == 303u16
+        let login2 = app.tests.auth_support.login("new@example.com", "Violet-Canyon-42")?
+        assert login2.status == 303u16
+        assert app.tests.auth_support.location_of(login2) == "/dashboard"
+    }
+}
+
+test "auth verification never verifies the wrong signed-in user, is single-use, and expires" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let alice = app.tests.auth_support.register("Alice", "alice@example.com", "Violet-Canyon-42")?
+        let alice_cookie = app.tests.auth_support.cookie_of(alice)
+        let alice_token = app.tests.auth_support.query_param(app.tests.auth_support.location_of(alice), "dev")
+        let alice_ok = app.tests.auth_support.get("/verify-email/${alice_token}", alice_cookie)?
+        assert alice_ok.status == 303u16
+        assert app.tests.auth_support.location_of(alice_ok) == "/dashboard?verified=1"
+        assert app.tests.auth_support.verified_at_of("alice@example.com") > 0i64
+        let carol = app.tests.auth_support.register("Carol", "carol@example.com", "Cedar-Harbor-58")?
+        let carol_token = app.tests.auth_support.query_param(app.tests.auth_support.location_of(carol), "dev")
+        let bob = app.tests.auth_support.register("Bob", "bob@example.com", "Amber-Falcon-77")?
+        let bob_cookie = app.tests.auth_support.cookie_of(bob)
+        let bob_token = app.tests.auth_support.query_param(app.tests.auth_support.location_of(bob), "dev")
+        // Bob (signed in) opens Carol's link: Carol is verified, Bob never is.
+        let crossed = app.tests.auth_support.get("/verify-email/${carol_token}", bob_cookie)?
+        assert crossed.status == 303u16
+        assert app.tests.auth_support.location_of(crossed) == "/login?verified=1"
+        assert app.tests.auth_support.verified_at_of("carol@example.com") > 0i64
+        assert app.tests.auth_support.verified_at_of("bob@example.com") == 0i64
+        let bob_dash = app.tests.auth_support.get("/dashboard", bob_cookie)?
+        assert bob_dash.status == 303u16
+        assert app.tests.auth_support.location_of(bob_dash) == "/verify-email"
+        assert (app.tests.auth_support.get("/verify-email/${carol_token}", bob_cookie)?).status == 400u16
+        // Expired tokens and bogus tokens are rejected.
+        let dave = app.tests.auth_support.register("Dave", "dave@example.com", "Granite-Willow-63")?
+        let dave_token = app.tests.auth_support.query_param(app.tests.auth_support.location_of(dave), "dev")
+        let dave_id = app.tests.auth_support.user_id_of("dave@example.com")
+        let _ = sql"UPDATE auth_email_verifications SET expires_at_ms = 1 WHERE user_id = ${dave_id}".exec()?
+        let expired = app.tests.auth_support.get("/verify-email/${dave_token}", app.tests.auth_support.cookie_of(dave))?
+        assert expired.status == 400u16
+        assert app.tests.auth_support.body_text(expired).contains("invalid or has expired")
+        assert app.tests.auth_support.verified_at_of("dave@example.com") == 0i64
+        let bogus = app.tests.auth_support.get("/verify-email/verify_bogus-token", "")?
+        assert bogus.status == 400u16
+        assert app.tests.auth_support.body_text(bogus).contains("Verification link unavailable")
+    }
+}
+
+test "auth verification resend requires CSRF, is throttled 60s, and rotates tokens" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let made = app.tests.auth_support.register("Resend User", "resend@example.com", "Violet-Canyon-42")?
+        let cookie = app.tests.auth_support.cookie_of(made)
+        let token1 = app.tests.auth_support.query_param(app.tests.auth_support.location_of(made), "dev")
+        assert app.tests.auth_support.outbox_count() == 1i64
+        assert (app.tests.auth_support.get("/verify-email", "")?).status == 303u16
+        assert (app.tests.auth_support.post("/verify-email/resend", "", "")?).status == 303u16
+        assert (app.tests.auth_support.post_no_origin("/verify-email/resend", "", cookie)?).status == 403u16
+        assert app.tests.auth_support.outbox_count() == 1i64
+        let throttled = app.tests.auth_support.post("/verify-email/resend", "", cookie)?
+        assert throttled.status == 429u16
+        assert app.tests.auth_support.body_text(throttled).contains("Please wait a minute")
+        assert app.tests.auth_support.outbox_count() == 1i64
+        app.tests.auth_support.age_throttles_for_email("verify_resend", "resend@example.com", 60_001i64)
+        let resent = app.tests.auth_support.post("/verify-email/resend", "", cookie)?
+        assert resent.status == 303u16
+        let loc = app.tests.auth_support.location_of(resent)
+        assert loc.starts_with("/verify-email?resent=1&dev=verify_")
+        let token2 = app.tests.auth_support.query_param(loc, "dev")
+        assert token2 != token1
+        assert app.tests.auth_support.outbox_count() == 2i64
+        assert (app.tests.auth_support.get("/verify-email/${token1}", cookie)?).status == 400u16
+        let verified = app.tests.auth_support.get("/verify-email/${token2}", cookie)?
+        assert verified.status == 303u16
+        assert app.tests.auth_support.location_of(verified) == "/dashboard?verified=1"
+        let resent_again = app.tests.auth_support.post("/verify-email/resend", "", cookie)?
+        assert resent_again.status == 303u16
+        assert app.tests.auth_support.location_of(resent_again) == "/dashboard"
+    }
+}
+
+test "auth email change resets verification, invalidates old tokens, queues new mail, and alerts" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
+        let uid = app.tests.auth_support.user_id_of("alice@example.com")
+        let before: i64 = sql"SELECT COUNT(*) AS n FROM auth_email_verifications WHERE user_id = ${uid}".scalar<i64>()?
+        assert before == 1i64
+        assert app.tests.auth_support.outbox_count() == 1i64
+        let changed = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Alice Cooper", "Alice-New@Example.com"), cookie)?
+        assert changed.status == 303u16
+        // Email change rotates the session: old cookie is revoked, response carries the new one.
+        let rotated = app.tests.auth_support.cookie_of(changed)
+        assert rotated.starts_with("bw_session=sess_")
+        assert rotated != cookie
+        assert (app.tests.auth_support.get("/dashboard", cookie)?).status == 303u16
+        let loc = app.tests.auth_support.location_of(changed)
+        assert loc.starts_with("/verify-email?sent=1&dev=verify_")
+        let token = app.tests.auth_support.query_param(loc, "dev")
+        assert app.identity.find_user_by_email("alice@example.com") is .None
+        assert app.tests.auth_support.verified_at_of("alice-new@example.com") == 0i64
+        let after: i64 = sql"SELECT COUNT(*) AS n FROM auth_email_verifications WHERE user_id = ${uid}".scalar<i64>()?
+        assert after == 1i64
+        assert app.tests.auth_support.outbox_count_kind_to("verify_email", "alice@example.com") == 1i64
+        assert app.tests.auth_support.outbox_count_kind_to("verify_email", "alice-new@example.com") == 1i64
+        assert app.tests.auth_support.outbox_body_for("verify_email", "alice-new@example.com").contains("http://app.test/verify-email/${token}")
+        assert app.tests.auth_support.security_notification_count("alice-new@example.com", "email_changed") == 1i64
+        let verified = app.tests.auth_support.get("/verify-email/${token}", rotated)?
+        assert verified.status == 303u16
+        assert app.tests.auth_support.location_of(verified) == "/dashboard?verified=1"
+        assert app.tests.auth_support.verified_at_of("alice-new@example.com") > 0i64
+    }
+}
+
+test "auth production without mail blocks email changes but allows name changes" {
+    let seed_env = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        let cookie = app.tests.auth_support.login_cookie("demo@example.com", "password123")?
+        assert cookie.starts_with("__Host-bw_session=sess_")
+        let blocked = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Demo Renamed", "demo-new@example.com"), cookie)?
+        assert blocked.status == 200u16
+        let blocked_html = app.tests.auth_support.body_text(blocked)
+        assert blocked_html.contains("Changing your email address is unavailable")
+        assert blocked_html.contains("not configured")
+        assert app.identity.find_user_by_email("demo@example.com") is .Some(_)
+        assert app.identity.find_user_by_email("demo-new@example.com") is .None
+        assert app.tests.auth_support.verified_at_of("demo@example.com") > 0i64
+        assert app.tests.auth_support.outbox_count() == 0i64
+        let renamed = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Demo Renamed", "demo@example.com"), cookie)?
+        assert renamed.status == 303u16
+        assert app.tests.auth_support.location_of(renamed) == "/settings/profile?saved=1"
+        assert app.tests.auth_support.verified_at_of("demo@example.com") > 0i64
+    }
+}

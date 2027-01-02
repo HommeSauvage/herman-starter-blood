@@ -1,0 +1,9 @@
+/// Invitation notification handoff through app.modules.notifications (email + in-app).
+namespace app.modules.teams
+
+/// Asks the notifications module to deliver an invitation for a fresh token.
+/// Returns "queued" when a channel accepted it, else "not_queued" (email may not be configured).
+priv fn queued_state(req: http.Request, to_email: str, team_name: str, inviter_name: str, raw_token: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let path = "/invitations/${raw_token}"
+    if app.modules.notifications.notify_invite(req, to_email, team_name, inviter_name, path) { "queued".clone() } else { "not_queued".clone() }
+}

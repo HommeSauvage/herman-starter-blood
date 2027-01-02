@@ -1,4 +1,4 @@
-/// Entry point: env config, database boot, and the HTTP server.
+/// Entry point: env config, database boot, the HTTP server, and the scheduled work runner.
 namespace app
 
 priv fn flag_value(args: [str], name: str, fallback: str) -> str {
@@ -10,24 +10,45 @@ priv fn flag_value(args: [str], name: str, fallback: str) -> str {
     fallback.clone()
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+priv fn flag_u64(args: [str], name: str, fallback: u64) -> u64 {
+    let raw = flag_value(args, name, "")
+    if raw.is_empty() { return fallback }
+    std.num.parse_u64(raw) ?? fallback
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
     let args = std.os.args()
     let mode = if args.len() > 0u64 { args[0u64].clone() } else { "serve".clone() }
-    let cfg = app.config.config_from_env()
+    let db_override = flag_value(args, "--db", "")
+    let cfg = app.config.config_from_env_with_db(db_override)
     let port_raw = flag_value(args, "--port", "")
     if !port_raw.is_empty() {
         let parsed = std.num.parse_u64(port_raw) ?? 8080u64
         cfg.port = parsed.to_u16()
     }
-    let db_override = flag_value(args, "--db", "")
-    if !db_override.is_empty() { cfg.db_path = db_override }
     let _ = try { std.sys.Fs.make_dir_all("data")?; true } catch { _ => false }
+    // APP_KEY encrypts reversible secrets (TOTP) at rest. Configuration errors and a missing
+    // key in production are fatal: print a non-secret explanation and exit non-zero.
+    if !cfg.app_key_problem.is_empty() {
+        std.sys.Stdio.eprintln("${cfg.app_name}: configuration error: ${cfg.app_key_problem}")
+        std.sys.Process.exit(1u8)
+    }
+    if cfg.env == "production" && cfg.app_key.is_empty() {
+        std.sys.Stdio.eprintln("${cfg.app_name}: APP_KEY is required in production. Set APP_KEY to a 32-byte key, or make the database directory writable so app.key can be generated (0600).")
+        std.sys.Process.exit(1u8)
+    }
+    if cfg.app_key.is_empty() {
+        std.sys.Stdio.eprintln("${cfg.app_name}: warning: APP_KEY is unavailable; two-factor secrets cannot be encrypted at rest until APP_KEY or app.key is configured.")
+    }
+    if cfg.env == "production" && cfg.app_url.trim().is_empty() {
+        std.sys.Stdio.eprintln("${cfg.app_name}: warning: APP_URL is not set; passkey sign-in is disabled and password reset/verification emails will not be sent (set APP_URL to the public origin).")
+    }
     let db_path = cfg.db_path.clone()
     provide {
         std.sys.Host,
         sql.sqlite.Open(db_path, .{}),
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(cfg),
         app.routes.Site,
     } {
@@ -38,6 +59,15 @@ pub fn main() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, http.Ro
             app.db.migrate()?
             let n = app.db.seed()
             std.sys.Stdio.eprintln("seeded records: ${n}")
+        } else if mode == "work" || mode == "--work" || mode == "mail:work" || mode == "--mail:work" {
+            // Scheduled worker: migrations first, then a scoped HTTPS-capable client for
+            // worker modules (mail uses it only for Resend; log delivery needs no network).
+            app.db.migrate()?
+            let limit = flag_u64(args, "--limit", 20u64)
+            let processed: u64 = provide { http.Client.Host, tls.awslc.Sys, tls.awslc.Live } {
+                app.modules.work(limit)
+            }
+            std.sys.Stdio.eprintln("work processed=${processed}")
         } else {
             app.db.migrate()?
             let host = app.config.AppConfig.host()

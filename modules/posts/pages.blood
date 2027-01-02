@@ -383,6 +383,15 @@ priv fn page_public_detail(user: Option<app.identity.User>, post: Post, author_n
 /// GET /posts/manage: the signed-in author's drafts and published posts with status badges.
 priv fn page_manage(move user: app.identity.User, posts: Vec<Post>, notice: str) -> http.Response {
     let notice_msg = notice_message(notice)
+    let gate = app.modules.gate()
+    let actor = app.authz.Actor.from_user(user.clone())
+    let can_edit: Vec<bool> = []
+    let can_delete: Vec<bool> = []
+    for k in 0..posts.len() {
+        let resource = post_resource(posts[k].clone())
+        can_edit.push(gate.can(actor.clone(), app.authz.UPDATE, resource.clone()))
+        can_delete.push(gate.can(actor.clone(), app.authz.DELETE, resource))
+    }
     app.ui.page("Manage posts", .Some(user), "/posts/manage", { v =>
         app.ui.page_header(mut v, "Manage posts", "Drafts and published posts you have written.") { v =>
             v.el("a") { v => v.attr("href", "/posts/new"); v.attr("class", "btn btn-primary"); v.text("New post") }
@@ -395,7 +404,7 @@ priv fn page_manage(move user: app.identity.User, posts: Vec<Post>, notice: str)
             v.el("div") { v =>
                 v.attr("class", "card card-flush")
                 v.el("div") { v =>
-                    v.attr("class", "table-wrap")
+                    v.attr("class", "table-wrap table-stack")
                     v.el("table") { v =>
                         v.attr("class", "table")
                         v.el("thead") { v =>
@@ -417,6 +426,7 @@ priv fn page_manage(move user: app.identity.User, posts: Vec<Post>, notice: str)
                                 let updated = format_time(posts[k].updated_at_ms)
                                 v.el("tr") { v =>
                                     v.el("td") { v =>
+                                        v.attr("data-label", "Post")
                                         v.el("a") { v =>
                                             v.attr("href", "/posts/${id}/edit")
                                             v.text(title.clone())
@@ -426,8 +436,12 @@ priv fn page_manage(move user: app.identity.User, posts: Vec<Post>, notice: str)
                                             v.text("/posts/${slug}")
                                         }
                                     }
-                                    v.el("td") { v => app.ui.badge(mut v, status_label.clone(), tone.clone()) }
                                     v.el("td") { v =>
+                                        v.attr("data-label", "Status")
+                                        app.ui.badge(mut v, status_label.clone(), tone.clone())
+                                    }
+                                    v.el("td") { v =>
+                                        v.attr("data-label", "Updated")
                                         v.el("time") { v =>
                                             v.attr("datetime", updated.clone())
                                             v.text(updated.clone())
@@ -435,24 +449,57 @@ priv fn page_manage(move user: app.identity.User, posts: Vec<Post>, notice: str)
                                     }
                                     v.el("td") { v =>
                                         v.attr("class", "actions")
-                                        v.el("a") { v => v.attr("href", "/posts/${id}/edit"); v.attr("class", "btn btn-secondary btn-sm"); v.text("Edit") }
+                                        v.attr("data-label", "Actions")
+                                        if can_edit[k] {
+                                            v.el("a") { v => v.attr("href", "/posts/${id}/edit"); v.attr("class", "btn btn-secondary btn-sm"); v.text("Edit") }
+                                        }
                                         if published {
                                             v.el("a") { v => v.attr("href", "/posts/${slug}"); v.attr("class", "btn btn-ghost btn-sm"); v.text("View") }
                                         }
-                                        v.el("form") { v =>
-                                            v.attr("class", "inline-form")
-                                            v.attr("method", "post")
-                                            v.attr("action", "/posts/${id}/delete")
-                                            v.el("button") { v =>
-                                                v.attr("type", "submit")
-                                                v.attr("class", "btn btn-danger btn-sm")
-                                                v.text("Delete")
-                                            }
+                                        if can_delete[k] {
+                                            v.el("a") { v => v.attr("href", "/posts/${id}/delete"); v.attr("class", "btn btn-danger btn-sm"); v.text("Delete") }
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// GET /posts/{id}/delete: server-rendered confirmation before deleting a post.
+priv fn page_confirm_delete(move user: app.identity.User, post: Post, error: str) -> http.Response {
+    let post_id = post.id.clone()
+    let title = post.title.clone()
+    let slug = post.slug.clone()
+    app.ui.page("Delete post", .Some(user), "/posts/manage", { v =>
+        app.ui.page_header(mut v, "Delete post", "This permanently removes the post and its public URL.") { _v => }
+        app.ui.alert(mut v, "error", error)
+        v.el("section") { v =>
+            v.attr("class", "card medium")
+            v.el("p") { v => v.attr("class", "eyebrow"); v.text("CONFIRM DELETION") }
+            v.el("h2") { v => v.attr("class", "card-title"); v.text(title.clone()) }
+            v.el("p") { v => v.attr("class", "meta"); v.text("/posts/${slug}") }
+            v.el("p") { v => v.text("Deleting a post cannot be undone. Its public page will return 404 immediately. Drafts and published posts are both removed.") }
+            v.el("form") { v =>
+                v.attr("method", "post")
+                v.attr("action", "/posts/${post_id}/delete")
+                v.attr("class", "stack-sm")
+                app.ui.hidden(mut v, "confirm", "delete")
+                v.el("div") { v =>
+                    v.attr("class", "form-actions")
+                    v.el("button") { v =>
+                        v.attr("type", "submit")
+                        v.attr("class", "btn btn-danger")
+                        v.text("Delete post")
+                    }
+                    v.el("a") { v =>
+                        v.attr("href", "/posts/manage")
+                        v.attr("class", "btn btn-secondary")
+                        v.text("Cancel")
                     }
                 }
             }

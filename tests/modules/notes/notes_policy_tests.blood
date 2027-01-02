@@ -1,0 +1,66 @@
+/// Notes module tests: the registered app.authz NotePolicy decisions for personal, team,
+/// orphaned, and create visibility (pure Resource snapshots through app.modules.gate()).
+namespace tests.modules.notes
+
+test "note policy decides personal, team, orphan, and create access through the gate" {
+    let gate = app.modules.gate()
+    let owner = app.authz.Actor.from_user(app.identity.User {
+        id: "u_owner",
+        name: "Owner",
+        email: "owner@example.com",
+        password_hash: "x",
+        email_verified_at: 1i64,
+        created_at_ms: 1i64,
+    })
+    let member = app.authz.Actor { id: "u_member" }
+    let stranger = app.authz.Actor { id: "u_stranger" }
+    let guest = app.authz.Actor.guest()
+    // Personal note: only its owner may view, update, or delete it.
+    let personal = app.authz.Resource { kind: "note", id: "n_personal", owner_id: "u_owner", team_id: "" }
+    assert gate.allows(owner, app.authz.VIEW, personal)
+    assert gate.allows(owner, app.authz.UPDATE, personal)
+    assert gate.allows(owner, app.authz.DELETE, personal)
+    let personal_member = gate.authorize(member, app.authz.VIEW, personal)
+    assert !personal_member.allowed && personal_member.status == 404u16
+    let personal_stranger = gate.authorize(stranger, app.authz.UPDATE, personal)
+    assert !personal_stranger.allowed && personal_stranger.status == 404u16
+    let personal_guest = gate.authorize(guest, app.authz.VIEW, personal)
+    assert !personal_guest.allowed && personal_guest.status == 404u16
+
+    // Live team note: current members may view/update/delete, even when not the author.
+    let team_member = app.authz.Resource { kind: "note", id: "n_team", owner_id: "u_owner", team_id: "team_alpha", actor_team_role: "member", attrs: [("team_missing", "0")] }
+    assert gate.allows(member, app.authz.VIEW, team_member)
+    assert gate.allows(member, app.authz.UPDATE, team_member)
+    assert gate.allows(member, app.authz.DELETE, team_member)
+    let team_owner = app.authz.Resource { kind: "note", id: "n_team", owner_id: "u_owner", team_id: "team_alpha", actor_team_role: "owner", attrs: [("team_missing", "0")] }
+    assert gate.allows(owner, app.authz.DELETE, team_owner)
+    // Non-members (including an author removed from a live team) get not_found.
+    let team_stranger = app.authz.Resource { kind: "note", id: "n_team", owner_id: "u_owner", team_id: "team_alpha", actor_team_role: "", attrs: [("team_missing", "0")] }
+    let stranger_decision = gate.authorize(stranger, app.authz.VIEW, team_stranger)
+    assert !stranger_decision.allowed && stranger_decision.status == 404u16
+    let removed_author = gate.authorize(owner, app.authz.UPDATE, team_stranger)
+    assert !removed_author.allowed && removed_author.status == 404u16
+    let team_guest = gate.authorize(guest, app.authz.DELETE, team_member)
+    assert !team_guest.allowed && team_guest.status == 404u16
+
+    // Orphaned team note (team deleted): only the author keeps access; other members do not.
+    let orphan_author = app.authz.Resource { kind: "note", id: "n_orphan", owner_id: "u_owner", team_id: "team_gone", actor_team_role: "", attrs: [("team_missing", "1")] }
+    assert gate.allows(owner, app.authz.VIEW, orphan_author)
+    assert gate.allows(owner, app.authz.UPDATE, orphan_author)
+    assert gate.allows(owner, app.authz.DELETE, orphan_author)
+    let orphan_member = gate.authorize(member, app.authz.VIEW, orphan_author)
+    assert !orphan_member.allowed && orphan_member.status == 404u16
+    let orphan_stranger = gate.authorize(stranger, app.authz.DELETE, orphan_author)
+    assert !orphan_stranger.allowed && orphan_stranger.status == 404u16
+
+    // viewAny/create: signed-in actors only; a team visibility requires a current team role.
+    let any_note = app.authz.Resource.new("note")
+    assert gate.allows(owner, app.authz.VIEW_ANY, any_note)
+    assert gate.allows(member, app.authz.VIEW_ANY, any_note)
+    assert !gate.allows(guest, app.authz.VIEW_ANY, any_note)
+    assert gate.allows(owner, app.authz.CREATE, app.authz.Resource { kind: "note", team_id: "" })
+    assert gate.allows(member, app.authz.CREATE, app.authz.Resource { kind: "note", team_id: "team_alpha", actor_team_role: "member" })
+    let create_stranger = gate.authorize(stranger, app.authz.CREATE, app.authz.Resource { kind: "note", team_id: "team_alpha", actor_team_role: "" })
+    assert !create_stranger.allowed && create_stranger.status == 403u16
+    assert !gate.allows(guest, app.authz.CREATE, any_note)
+}

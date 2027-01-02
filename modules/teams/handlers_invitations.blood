@@ -1,0 +1,89 @@
+/// Invitation landing, accept, and decline handlers. Tokens are stored only as SHA-256 hashes.
+namespace app.modules.teams
+
+priv fn team_invitation_gone(title: str, message: str, status: u16) -> http.Response {
+    app.ui.error_page(status, title, message)
+}
+
+priv fn handle_invitation_show(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user_opt = app.identity.current_user(req)
+    let token = req.param(0u64) ?? ""
+    let .Some(inv) = find_invitation_by_token(token) else {
+        return render_invitation_notice(move user_opt, "Invitation not found", "This invitation link is invalid or has been revoked.", 404u16)
+    }
+    let now = app.identity.now_ms()
+    if inv.accepted_at_ms != 0i64 {
+        return render_invitation_notice(move user_opt, "Invitation already accepted", "This invitation has already been used.", 410u16)
+    }
+    if now >= inv.expires_at_ms {
+        return render_invitation_notice(move user_opt, "Invitation expired", "This invitation has expired. Ask a team owner or admin for a new one.", 410u16)
+    }
+    render_invitation_page(move user_opt, inv, token, now)
+}
+
+priv fn handle_invitation_accept(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let token = req.param(0u64) ?? ""
+    let .Some(inv) = find_invitation_by_token(token) else {
+        return team_invitation_gone("Invitation not found", "This invitation link is invalid or has been revoked.", 404u16)
+    }
+    let now = app.identity.now_ms()
+    if inv.accepted_at_ms != 0i64 {
+        return team_invitation_gone("Invitation already accepted", "This invitation has already been used.", 410u16)
+    }
+    if now >= inv.expires_at_ms {
+        return team_invitation_gone("Invitation expired", "This invitation has expired. Ask a team owner or admin for a new one.", 410u16)
+    }
+    let viewer_norm = app.identity.normalize_email(user.email.clone())
+    let invite_norm = app.identity.normalize_email(inv.email.clone())
+    if viewer_norm != invite_norm {
+        return forbidden("This invitation was sent to a different email address. Sign in with the invited email to accept it.")
+    }
+    let accepted: Result<bool, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let n = tx.exec(sql"UPDATE team_invitations SET accepted_at_ms = ${now} WHERE id = ${inv.id} AND team_id = ${inv.team_id} AND accepted_at_ms = 0")?
+            if n == 0i64 { return false }
+            let _ = tx.exec(sql"INSERT INTO team_members (team_id, user_id, role, created_at_ms) VALUES (${inv.team_id}, ${user.id}, ${inv.role}, ${now}) ON CONFLICT (team_id, user_id) DO NOTHING")?
+            true
+        }?
+    }
+    match accepted {
+        .Ok(true) => web.http.see_other("/teams/${inv.team_id}?notice=accepted"),
+        .Ok(false) => team_invitation_gone("Invitation already accepted", "This invitation has already been used.", 410u16),
+        .Err(_) => server_error("We could not accept the invitation. Please try again."),
+    }
+}
+
+priv fn handle_invitation_decline(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let token = req.param(0u64) ?? ""
+    let .Some(inv) = find_invitation_by_token(token) else {
+        return team_invitation_gone("Invitation not found", "This invitation link is invalid or has been revoked.", 404u16)
+    }
+    let now = app.identity.now_ms()
+    if inv.accepted_at_ms != 0i64 {
+        return team_invitation_gone("Invitation already accepted", "This invitation has already been used.", 410u16)
+    }
+    if now >= inv.expires_at_ms {
+        return team_invitation_gone("Invitation expired", "This invitation has expired. Ask a team owner or admin for a new one.", 410u16)
+    }
+    let viewer_norm = app.identity.normalize_email(user.email.clone())
+    let invite_norm = app.identity.normalize_email(inv.email.clone())
+    if viewer_norm != invite_norm {
+        return forbidden("This invitation was sent to a different email address. Sign in with the invited email to decline it.")
+    }
+    let removed: i64 = sql"DELETE FROM team_invitations WHERE id = ${inv.id} AND team_id = ${inv.team_id} AND accepted_at_ms = 0".exec() catch { _ => -1i64 }
+    if removed < 0i64 {
+        return server_error("We could not decline the invitation. Please try again.")
+    }
+    if removed == 0i64 {
+        return team_invitation_gone("Invitation already accepted", "This invitation has already been used.", 410u16)
+    }
+    web.http.see_other("/teams?notice=declined")
+}

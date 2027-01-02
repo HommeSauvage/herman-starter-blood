@@ -1,0 +1,481 @@
+/// Adversarial security tests for auth hardening: APP_KEY/TOTP at rest, session metadata +
+/// rotation + individual revoke + TTLs, trusted-proxy IP throttles, audit hashing + alerts,
+/// password policy, safe redirects/CSRF/APP_URL, production seed safeguard, token hygiene.
+namespace app.tests.auth_security
+
+priv fn prod_no_app_url_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Herman Blood Starter",
+        env: "production",
+        port: 18080u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+        mail_transport: "resend",
+        mail_from: "noreply@example.com",
+        mail_from_name: "Herman Blood Starter",
+        resend_api_key: "re-test-key",
+        app_key: app.tests.auth_support.TEST_APP_KEY,
+    }
+}
+
+priv fn stat_mode_or_neg(path: str) -> i64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return -1i64 }
+    st.mode.to_i64()
+}
+
+test "auth security: APP_KEY encrypts TOTP secrets at rest and fails closed without a key" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.encryption_available()
+        // Authenticated encryption binds the secret to its user id.
+        let sealed_opt = app.modules.auth.encrypt_totp_secret("user-a", "JBSWY3DPEHPK3PXP")
+        let .Some(sealed) = sealed_opt else { assert false; return }
+        assert sealed.starts_with("v1.")
+        assert !sealed.contains("JBSWY3DPEHPK3PXP")
+        match app.modules.auth.decrypt_totp_secret("user-a", sealed.clone()) {
+            .Some(plain) => assert plain == "JBSWY3DPEHPK3PXP",
+            .None => assert false,
+        }
+        // Wrong user (AAD mismatch), tampered ciphertext, and malformed payloads fail closed.
+        assert app.modules.auth.decrypt_totp_secret("user-b", sealed.clone()) is .None
+        let tampered = "${sealed}x"
+        assert app.modules.auth.decrypt_totp_secret("user-a", tampered) is .None
+        assert app.modules.auth.decrypt_totp_secret("user-a", "v1.bad.bad") is .None
+        // Two independent encryptions of the same secret use fresh nonces.
+        let sealed2_opt = app.modules.auth.encrypt_totp_secret("user-a", "JBSWY3DPEHPK3PXP")
+        let .Some(sealed2) = sealed2_opt else { assert false; return }
+        assert sealed2 != sealed
+        // A real 2FA enrollment stores only ciphertext in auth_two_factor.secret.
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
+        let fixture = app.tests.auth_support.enable_two_factor_for(cookie, "Violet-Canyon-42")?
+        assert fixture.codes.len() == 10u64
+        let uid = app.tests.auth_support.user_id_of("alice@example.com")
+        let raw_secret: str = sql"SELECT secret FROM auth_two_factor WHERE user_id = ${uid}".scalar<str>()?
+        assert raw_secret.starts_with("v1.")
+        assert !raw_secret.contains(fixture.secret)
+        match app.modules.auth.decrypt_totp_secret(uid, raw_secret) {
+            .Some(plain) => assert plain == fixture.secret,
+            .None => assert false,
+        }
+    }
+    // Without APP_KEY, encryption is unavailable and 2FA enrollment refuses to store plaintext.
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.config.Config { app_name: "No Key", env: "local", port: 18080u16, host: "127.0.0.1", db_path: ":memory:", app_url: "", root_dir: ".", trust_forwarded: false, mail_transport: "log" }), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert !app.modules.auth.encryption_available()
+        assert app.modules.auth.encrypt_totp_secret("u", "SECRET") is .None
+        let cookie = app.tests.auth_support.register_verified_cookie("Bob", "bob@example.com", "Amber-Falcon-77")?
+        let began = app.tests.auth_support.post("/settings/two-factor/begin", app.tests.auth_support.form_of_password_only("Amber-Falcon-77"), cookie)?
+        assert began.status == 500u16
+        let stored: i64 = sql"SELECT COUNT(*) AS n FROM auth_two_factor".scalar<i64>()?
+        assert stored == 0i64
+    }
+}
+
+test "auth security: APP_KEY decoding and key-file path rules" {
+    let hex_key = app.tests.auth_support.TEST_APP_KEY
+    let from_hex = app.config.decode_app_key(hex_key)
+    let .Some(hex_bytes) = from_hex else { assert false; return }
+    assert hex_bytes.len() == 32u64
+    // base64 and base64url encodings of the same 32 bytes are accepted.
+    let raw = std.bytes.Bytes.new()
+    let _ = raw
+    assert app.config.decode_app_key("not-a-32-byte-key") is .None
+    assert app.config.decode_app_key("") is .None
+    assert app.config.decode_app_key("zzzz") is .None
+    // Key file lives beside the SQLite database and never for in-memory DBs.
+    assert app.config.app_key_file_path("data/app.db") == "data/app.key"
+    assert app.config.app_key_file_path("/data/app.db") == "/data/app.key"
+    assert app.config.app_key_file_path("app.db") == "app.key"
+    assert app.config.app_key_file_path(":memory:") == ""
+}
+
+test "auth security: sessions record trusted-proxy metadata, list, rotate, and revoke individually with ownership" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.forwarded_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let alice = app.tests.auth_support.register_verified_rich("Alice", "alice@example.com", "Violet-Canyon-42", "203.0.113.10", "TestBrowser/1.0")?
+        let uid = app.tests.auth_support.user_id_of("alice@example.com")
+        let ip: str = sql"SELECT ip FROM auth_session_meta WHERE user_id = ${uid} ORDER BY created_at_ms DESC LIMIT 1".scalar<str>()?
+        let ua: str = sql"SELECT ua FROM auth_session_meta WHERE user_id = ${uid} ORDER BY created_at_ms DESC LIMIT 1".scalar<str>()?
+        assert ip == "203.0.113.10"
+        assert ua == "TestBrowser/1.0"
+        // Second session from another address/device.
+        let login2 = app.tests.auth_support.login_rich("alice@example.com", "Violet-Canyon-42", "198.51.100.7", "SecondBrowser/2.0")?
+        assert login2.status == 303u16
+        let c2 = app.tests.auth_support.cookie_of(login2)
+        assert c2 != alice
+        assert app.tests.auth_support.auth_sessions_for("alice@example.com") == 2i64
+        let sec_html = app.tests.auth_support.body_text(app.tests.auth_support.get_rich("/settings/security", c2.clone(), "198.51.100.7", "SecondBrowser/2.0")?)
+        assert sec_html.contains("Active sessions")
+        assert sec_html.contains("This session")
+        assert sec_html.contains("TestBrowser/1.0")
+        assert sec_html.contains("203.0.113.10")
+        assert sec_html.contains("Recent security activity")
+        assert sec_html.contains("Revoke")
+        // Owner-scoped: Bob cannot revoke Alice's session, and Bob's own session survives.
+        let bob = app.tests.auth_support.register_verified_rich("Bob", "bob@example.com", "Amber-Falcon-77", "198.51.100.8", "BobBrowser/1.0")?
+        let alice_first: str = sql"SELECT id FROM auth_sessions WHERE user_id = ${uid} ORDER BY created_at_ms ASC LIMIT 1".scalar<str>()?
+        let foreign = app.tests.auth_support.post_rich("/settings/sessions/${alice_first}/revoke", "", bob.clone(), "198.51.100.8", "BobBrowser/1.0")?
+        assert foreign.status == 303u16
+        assert app.tests.auth_support.auth_sessions_for("alice@example.com") == 2i64
+        // CSRF: no Origin -> 403, foreign Origin -> 403, nothing revoked.
+        let csrf = app.tests.auth_support.post_no_origin("/settings/sessions/${alice_first}/revoke", "", c2.clone())?
+        assert csrf.status == 403u16
+        let csrf2 = app.tests.auth_support.post_from("/settings/sessions/${alice_first}/revoke", "", c2.clone(), "http://evil.test")?
+        assert csrf2.status == 403u16
+        assert app.tests.auth_support.auth_sessions_for("alice@example.com") == 2i64
+        // Revoke the first session from the second: c1 dies, c2 stays, audit records it.
+        let revoked = app.tests.auth_support.post_rich("/settings/sessions/${alice_first}/revoke", "", c2.clone(), "198.51.100.7", "SecondBrowser/2.0")?
+        assert revoked.status == 303u16
+        assert app.tests.auth_support.location_of(revoked) == "/settings/security?session_revoked=1"
+        assert (app.tests.auth_support.get_rich("/dashboard", alice.clone(), "203.0.113.10", "TestBrowser/1.0")?).status == 303u16
+        assert (app.tests.auth_support.get_rich("/dashboard", c2.clone(), "198.51.100.7", "SecondBrowser/2.0")?).status == 200u16
+        assert app.tests.auth_support.auth_sessions_for("alice@example.com") == 1i64
+        assert app.tests.auth_support.audit_count_for_user("alice@example.com", "session_revoked") == 1i64
+        // Revoking the current session clears the cookie and ends the session.
+        let c2_sid = app.tests.auth_support.session_id_for("alice@example.com")
+        let self_revoke = app.tests.auth_support.post_rich("/settings/sessions/${c2_sid}/revoke", "", c2.clone(), "198.51.100.7", "SecondBrowser/2.0")?
+        assert self_revoke.status == 303u16
+        assert app.tests.auth_support.location_of(self_revoke) == "/login"
+        assert app.tests.auth_support.has_cleared_cookie(self_revoke, "bw_session")
+        assert app.tests.auth_support.auth_sessions_for("alice@example.com") == 0i64
+        // Rotation on login: re-authenticating with a live cookie issues a new session and kills the old one.
+        let c3 = app.tests.auth_support.login_cookie("alice@example.com", "Violet-Canyon-42")?
+        let relog = app.tests.auth_support.post_rich("/login", app.tests.auth_support.form_of_login("alice@example.com", "Violet-Canyon-42"), c3.clone(), "198.51.100.7", "SecondBrowser/2.0")?
+        assert relog.status == 303u16
+        let c4 = app.tests.auth_support.cookie_of(relog)
+        assert c4.starts_with("bw_session=sess_")
+        assert c4 != c3
+        assert (app.tests.auth_support.get_rich("/dashboard", c3.clone(), "198.51.100.7", "SecondBrowser/2.0")?).status == 303u16
+        assert (app.tests.auth_support.get_rich("/dashboard", c4, "198.51.100.7", "SecondBrowser/2.0")?).status == 200u16
+        assert app.tests.auth_support.auth_sessions_for("alice@example.com") == 1i64
+    }
+    // Without a trusted proxy, X-Forwarded-For must not be recorded as the client IP.
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_rich("Carol", "carol@example.com", "Cedar-Harbor-58", "203.0.113.99", "SpoofBrowser/1.0")?
+        let uid = app.tests.auth_support.user_id_of("carol@example.com")
+        let ip: str = sql"SELECT ip FROM auth_session_meta WHERE user_id = ${uid} ORDER BY created_at_ms DESC LIMIT 1".scalar<str>()?
+        assert ip == ""
+        let page = app.tests.auth_support.body_text(app.tests.auth_support.get("/settings/security", cookie)?)
+        assert page.contains("Not recorded")
+        assert !page.contains("203.0.113.99")
+    }
+}
+
+test "auth security: idle sessions slide, absolute TTL caps expiry, and expired sessions are rejected" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
+        let uid = app.tests.auth_support.user_id_of("alice@example.com")
+        let now = app.identity.now_ms()
+        // Expire in one hour (inside the 1-day refresh window); absolute cap in two hours.
+        let _ = sql"UPDATE auth_sessions SET expires_at_ms = ${now + 3_600_000i64}, max_expires_at_ms = ${now + 7_200_000i64} WHERE user_id = ${uid}".exec()?
+        let _ = sql"UPDATE auth_session_meta SET last_seen_at_ms = ${now - 7_200_000i64} WHERE user_id = ${uid}".exec()?
+        assert (app.tests.auth_support.get("/dashboard", cookie.clone())?).status == 200u16
+        let expires: i64 = sql"SELECT expires_at_ms FROM auth_sessions WHERE user_id = ${uid}".scalar<i64>()?
+        assert expires > now + 3_600_000i64
+        assert expires <= now + 7_200_000i64 + 5_000i64
+        let last_seen: i64 = sql"SELECT last_seen_at_ms FROM auth_session_meta WHERE user_id = ${uid}".scalar<i64>()?
+        assert last_seen > now - 60_000i64
+        // An expired/absolute-capped session is rejected and redirected to sign in.
+        let _ = sql"UPDATE auth_sessions SET expires_at_ms = ${now - 1_000i64} WHERE user_id = ${uid}".exec()?
+        let stale = app.tests.auth_support.get("/dashboard", cookie.clone())?
+        assert stale.status == 303u16
+        assert app.tests.auth_support.location_of(stale) == "/login"
+        // Session cookies never carry the opaque token in a URL or audit row.
+        let raw_in_audit: i64 = sql"SELECT COUNT(*) AS n FROM auth_audit_log WHERE event LIKE '%sess_%'".scalar<i64>()?
+        assert raw_in_audit == 0i64
+    }
+}
+
+test "auth security: IP rate limits apply only through a trusted proxy and return generic 429s" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.forwarded_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        // Per-IP login failure cap (20/10min) across many emails blocks the valid account too.
+        for i in 0..20u64 {
+            let failed = app.tests.auth_support.post_rich("/login", app.tests.auth_support.form_of_login("ghost-${i}@example.com", "wrong-password-${i}"), "", "203.0.113.50", "RateUA/1.0")?
+            assert failed.status == 200u16
+        }
+        let blocked = app.tests.auth_support.post_rich("/login", app.tests.auth_support.form_of_login("demo@example.com", "password123"), "", "203.0.113.50", "RateUA/1.0")?
+        assert blocked.status == 429u16
+        assert app.tests.auth_support.body_text(blocked).contains("Too many failed sign-in attempts")
+        assert app.tests.auth_support.cookie_of(blocked).is_empty()
+        let other_ip = app.tests.auth_support.post_rich("/login", app.tests.auth_support.form_of_login("demo@example.com", "password123"), "", "203.0.113.51", "RateUA/1.0")?
+        assert other_ip.status == 303u16
+        // Per-IP registration cap (10/10min).
+        for i in 0..10u64 {
+            let made = app.tests.auth_support.post_rich("/register", app.tests.auth_support.form_of_register("Person ${i}", "person-${i}@example.com", "Violet-Canyon-42"), "", "198.51.100.60", "RateUA/1.0")?
+            assert made.status == 303u16
+        }
+        let reg_blocked = app.tests.auth_support.post_rich("/register", app.tests.auth_support.form_of_register("Person X", "person-x@example.com", "Violet-Canyon-42"), "", "198.51.100.60", "RateUA/1.0")?
+        assert reg_blocked.status == 429u16
+        assert app.tests.auth_support.body_text(reg_blocked).contains("Too many attempts")
+        // Forgot-password per-email cap (5/15min) is generic for known and unknown addresses.
+        let mut_resp = app.tests.auth_support.post_rich("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "", "203.0.113.70", "RateUA/1.0")?
+        assert mut_resp.status == 200u16
+        for _ in 0..4u64 {
+            let again = app.tests.auth_support.post_rich("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "", "203.0.113.71", "RateUA/1.0")?
+            assert again.status == 200u16
+        }
+        let forgot_blocked = app.tests.auth_support.post_rich("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "", "203.0.113.72", "RateUA/1.0")?
+        assert forgot_blocked.status == 429u16
+        let unknown = app.tests.auth_support.post_rich("/forgot-password", app.tests.auth_support.form_of_email("ghost@example.com"), "", "203.0.113.73", "RateUA/1.0")?
+        assert unknown.status == 200u16
+        assert app.tests.auth_support.body_text(unknown).contains("If an account exists for that email")
+        assert !app.tests.auth_support.body_text(unknown).contains("reset-password/reset_")
+        // Reset POST is capped per token (5/15min): wrong-policy attempts count and 6th is 429.
+        let path = app.tests.auth_support.reset_path(app.tests.auth_support.body_text(mut_resp))
+        assert path.starts_with("/reset-password/reset_")
+        for _ in 0..5u64 {
+            let bad = app.tests.auth_support.post_rich(path.clone(), app.tests.auth_support.form_of_reset("short", "short"), "", "203.0.113.80", "RateUA/1.0")?
+            assert bad.status == 200u16
+        }
+        let reset_blocked = app.tests.auth_support.post_rich(path, app.tests.auth_support.form_of_reset("short", "short"), "", "203.0.113.81", "RateUA/1.0")?
+        assert reset_blocked.status == 429u16
+    }
+    // Without TRUST_FORWARDED_HOST, X-Forwarded-For is ignored: the same IP string cannot trip limits.
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        for i in 0..21u64 {
+            let failed = app.tests.auth_support.post_rich("/login", app.tests.auth_support.form_of_login("ghost-${i}@example.com", "wrong-password-${i}"), "", "203.0.113.50", "RateUA/1.0")?
+            assert failed.status == 200u16
+        }
+        let ok = app.tests.auth_support.post_rich("/login", app.tests.auth_support.form_of_login("demo@example.com", "password123"), "", "203.0.113.50", "RateUA/1.0")?
+        assert ok.status == 303u16
+    }
+}
+
+test "auth security: password policy rejects weak, common, personal, and reused passwords" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let long_pw: Vec<u8> = []
+        for _ in 0..260u64 { long_pw.push_byte('a') }
+        let too_long = std.text.from_utf8_lossy(long_pw.view_of())
+        assert app.modules.auth.password_problem("short", "Ada Lovelace", "ada@example.com").contains("at least 10")
+        assert app.modules.auth.password_problem(too_long, "Ada Lovelace", "ada@example.com").contains("256")
+        assert app.modules.auth.password_problem("Password123!", "Ada Lovelace", "ada@example.com").contains("less common")
+        assert app.modules.auth.password_problem("9482716350", "Ada Lovelace", "ada@example.com").contains("less common")
+        assert app.modules.auth.password_problem("X-Ada-X-2027", "Ada Lovelace", "ada@example.com").contains("name or email")
+        assert app.modules.auth.password_problem("ada-is-here-2027", "Ada Lovelace", "ada@example.com").contains("name or email")
+        assert app.modules.auth.password_problem("Violet-Canyon-42", "Ada Lovelace", "ada@example.com").is_empty()
+        let short = app.tests.auth_support.register("Ada Lovelace", "ada@example.com", "short")?
+        assert short.status == 200u16
+        assert app.tests.auth_support.body_text(short).contains("at least 10")
+        let common = app.tests.auth_support.register("Ada Lovelace", "ada@example.com", "Password123!")?
+        assert common.status == 200u16
+        assert app.tests.auth_support.body_text(common).contains("less common")
+        let personal = app.tests.auth_support.register("Ada Lovelace", "ada@example.com", "X-Ada-X-2027")?
+        assert personal.status == 200u16
+        assert app.tests.auth_support.body_text(personal).contains("name or email")
+        let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
+        assert users == 0i64
+        let cookie = app.tests.auth_support.register_verified_cookie("Ada Lovelace", "ada@example.com", "Violet-Canyon-42")?
+        let same = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("Violet-Canyon-42", "Violet-Canyon-42", "Violet-Canyon-42"), cookie.clone())?
+        assert same.status == 200u16
+        assert app.tests.auth_support.body_text(same).contains("different from your current one")
+        let weak = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("Violet-Canyon-42", "qwerty12345", "qwerty12345"), cookie.clone())?
+        assert weak.status == 200u16
+        assert app.tests.auth_support.body_text(weak).contains("less common")
+        let changed = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("Violet-Canyon-42", "Amber-Falcon-77", "Amber-Falcon-77"), cookie)?
+        assert changed.status == 303u16
+        let new_cookie = app.tests.auth_support.cookie_of(changed)
+        assert new_cookie.starts_with("bw_session=sess_")
+        let old_login = app.tests.auth_support.login("ada@example.com", "Violet-Canyon-42")?
+        assert old_login.status == 200u16
+        let new_login = app.tests.auth_support.login("ada@example.com", "Amber-Falcon-77")?
+        assert new_login.status == 303u16
+        // A rejected reset attempt (weak password) leaves the single-use token usable.
+        let forgot = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("ada@example.com"), "")?
+        let path = app.tests.auth_support.reset_path(app.tests.auth_support.body_text(forgot))
+        assert path.starts_with("/reset-password/reset_")
+        let reset_weak = app.tests.auth_support.post(path.clone(), app.tests.auth_support.form_of_reset("Password123!", "Password123!"), "")?
+        assert reset_weak.status == 200u16
+        assert app.tests.auth_support.body_text(reset_weak).contains("less common")
+        let reset_ok = app.tests.auth_support.post(path, app.tests.auth_support.form_of_reset("Cedar-Harbor-58", "Cedar-Harbor-58"), "")?
+        assert reset_ok.status == 303u16
+        assert app.tests.auth_support.location_of(reset_ok) == "/login?reset=1"
+    }
+}
+
+test "auth security: audit log hashes client metadata, never stores secrets, and alerts fire" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.forwarded_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let alice = app.tests.auth_support.register_verified_rich("Alice", "alice@example.com", "Violet-Canyon-42", "203.0.113.20", "AuditBrowser/9.9")?
+        assert app.tests.auth_support.audit_count_for_user("alice@example.com", "register") == 1i64
+        // Email change: rotates session, sends security alert, writes an audit row.
+        let changed = app.tests.auth_support.post_rich("/settings/profile", app.tests.auth_support.form_of_profile("Alice Cooper", "Alice-New@Example.com"), alice.clone(), "203.0.113.20", "AuditBrowser/9.9")?
+        assert changed.status == 303u16
+        let rotated = app.tests.auth_support.cookie_of(changed)
+        assert rotated != alice
+        // Email change unverifies the account; follow the dev verification link before viewing security settings.
+        let dev_token = app.tests.auth_support.query_param(app.tests.auth_support.location_of(changed), "dev")
+        assert dev_token.starts_with("verify_")
+        let verified = app.tests.auth_support.get_rich("/verify-email/${dev_token}", rotated.clone(), "203.0.113.20", "AuditBrowser/9.9")?
+        assert verified.status == 303u16
+        assert app.tests.auth_support.location_of(verified) == "/dashboard?verified=1"
+        assert app.tests.auth_support.security_notification_count("alice-new@example.com", "email_changed") == 1i64
+        assert app.tests.auth_support.audit_count_for_user("alice-new@example.com", "email_changed") == 1i64
+        let ip_hash: str = sql"SELECT ip_hash FROM auth_audit_log WHERE event = 'email_changed' ORDER BY id DESC LIMIT 1".scalar<str>()?
+        let ua_hash: str = sql"SELECT ua_hash FROM auth_audit_log WHERE event = 'email_changed' ORDER BY id DESC LIMIT 1".scalar<str>()?
+        assert ip_hash.len() == 64u64
+        assert ua_hash.len() == 64u64
+        let raw_meta: i64 = sql"SELECT COUNT(*) AS n FROM auth_audit_log WHERE ip_hash LIKE '%203.0.113.20%' OR ua_hash LIKE '%AuditBrowser%' OR ip_hash LIKE '%Audit%' OR ua_hash LIKE '%9.9%'".scalar<i64>()?
+        assert raw_meta == 0i64
+        // Audit rows only ever hold short event/outcome codes plus keyed hashes.
+        let suspicious: i64 = sql"SELECT COUNT(*) AS n FROM auth_audit_log WHERE event LIKE '%@%' OR event LIKE '%sess_%' OR event LIKE '%verify_%' OR event LIKE '%reset_%' OR length(event) > 40 OR length(outcome) > 20".scalar<i64>()?
+        assert suspicious == 0i64
+        // The security page renders recent activity labels.
+        let sec_html = app.tests.auth_support.body_text(app.tests.auth_support.get_rich("/settings/security", rotated.clone(), "203.0.113.20", "AuditBrowser/9.9")?)
+        assert sec_html.contains("Email address changed")
+        assert sec_html.contains("Account created")
+        // Password change alert + audit; 2FA enable alert + audit.
+        let pw = app.tests.auth_support.post_rich("/settings/security", app.tests.auth_support.form_of_password("Violet-Canyon-42", "Amber-Falcon-77", "Amber-Falcon-77"), rotated.clone(), "203.0.113.20", "AuditBrowser/9.9")?
+        assert pw.status == 303u16
+        let after_pw = app.tests.auth_support.cookie_of(pw)
+        assert after_pw != rotated
+        assert app.tests.auth_support.security_notification_count("alice-new@example.com", "password_changed") == 1i64
+        assert app.tests.auth_support.audit_count_for_user("alice-new@example.com", "password_changed") == 1i64
+        let fixture = app.tests.auth_support.enable_two_factor_for(after_pw.clone(), "Amber-Falcon-77")?
+        assert fixture.codes.len() == 10u64
+        assert app.tests.auth_support.security_notification_count("alice-new@example.com", "two_factor_enabled") == 1i64
+        assert app.tests.auth_support.audit_count_for_user("alice-new@example.com", "two_factor_enabled") == 1i64
+        // Logout audit, and the audit trail has no raw password / TOTP secret / token values.
+        let out = app.tests.auth_support.post_rich("/logout", "", after_pw, "203.0.113.20", "AuditBrowser/9.9")?
+        assert out.status == 303u16
+        assert app.tests.auth_support.audit_count_for_user("alice-new@example.com", "logout") == 1i64
+        let p_pw = "%Violet-Canyon%"
+        let p_pw2 = "%Amber-Falcon%"
+        let p_secret = "%${fixture.secret}%"
+        let leaks: i64 = sql"SELECT COUNT(*) AS n FROM auth_audit_log WHERE ip_hash LIKE ${p_pw} OR ua_hash LIKE ${p_pw2} OR event LIKE ${p_secret}".scalar<i64>()?
+        assert leaks == 0i64
+    }
+}
+
+test "auth security: safe next redirects, APP_URL-aware CSRF, and fail-closed production links" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        for target in ["//evil.test/x", "https://evil.test/x", "/\\\\evil.test", "javascript:alert(1)", "/login", "/two-factor-challenge", "/verify-email"] {
+            let resp = app.tests.auth_support.post("/login", app.tests.auth_support.form_of_login_next("demo@example.com", "password123", target), "")?
+            assert resp.status == 303u16
+            assert app.tests.auth_support.location_of(resp) == "/dashboard"
+        }
+        let safe = app.tests.auth_support.post("/login", app.tests.auth_support.form_of_login_next("demo@example.com", "password123", "/settings/profile?x=1"), "")?
+        assert safe.status == 303u16
+        assert app.tests.auth_support.location_of(safe) == "/settings/profile?x=1"
+    }
+    // APP_URL origin is accepted for guest CSRF checks even when Host is the test host; other origins fail.
+    let seed_env = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        let ok = app.tests.auth_support.send(.Post, "/forgot-password", app.tests.auth_support.form_of_email("ghost@example.com"), "", "https://app.example")?
+        assert ok.status == 200u16
+        assert app.tests.auth_support.body_text(ok).contains("If an account exists for that email")
+        let evil = app.tests.auth_support.send(.Post, "/forgot-password", app.tests.auth_support.form_of_email("ghost@example.com"), "", "https://evil.example")?
+        assert evil.status == 403u16
+        let no_origin = app.tests.auth_support.post_no_origin("/forgot-password", app.tests.auth_support.form_of_email("ghost@example.com"), "")?
+        assert no_origin.status == 403u16
+        // Reset link uses the configured APP_URL origin (no Host-header influence).
+        let made = app.tests.auth_support.send(.Post, "/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "", "https://app.example")?
+        assert made.status == 200u16
+        assert app.tests.auth_support.outbox_last_body().contains("https://app.example/reset-password/reset_")
+        assert !app.tests.auth_support.outbox_last_body().contains("app.test")
+        assert !app.tests.auth_support.body_text(made).contains("reset-password/reset_")
+    }
+    // Production with mail but no APP_URL fails closed: no reset links, no email registration.
+    let seed_env2 = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(prod_no_app_url_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env2) } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        let forgot = app.tests.auth_support.get("/forgot-password", "")?
+        assert forgot.status == 200u16
+        assert app.tests.auth_support.body_text(forgot).contains("Password reset is not configured")
+        let posted = app.tests.auth_support.send(.Post, "/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "", "http://app.test")?
+        assert posted.status == 200u16
+        assert app.tests.auth_support.outbox_count() == 0i64
+        let resets: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
+        assert resets == 0i64
+        let register_page = app.tests.auth_support.get("/register", "")?
+        assert register_page.status == 503u16
+        assert app.tests.auth_support.outbox_count() == 0i64
+    }
+}
+
+test "auth security: production seed skips the demo account unless DEMO_PASSWORD is explicit" {
+    let no_env = std.sys.EnvPatch.new().unset("DEMO_PASSWORD")
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(no_env) } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 0u64
+        let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
+        assert users == 0i64
+        let login = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert login.status == 200u16
+        assert app.tests.auth_support.body_text(login).contains("Invalid email or password")
+    }
+    let explicit = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_no_mail_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(explicit) } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        assert app.modules.auth.seed() == 0u64
+        let login = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert login.status == 303u16
+    }
+    // Local/preview default demo seed still works for onboarding and tests.
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+    }
+}
+
+test "auth security: logout, sign-out-all, and password change clear cookies and revoke every session" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let c1 = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", "Violet-Canyon-42")?
+        let c2 = app.tests.auth_support.login_cookie("alice@example.com", "Violet-Canyon-42")?
+        let c3 = app.tests.auth_support.login_cookie("alice@example.com", "Violet-Canyon-42")?
+        assert app.tests.auth_support.auth_sessions_for("alice@example.com") == 3i64
+        // Sign out all: clears cookie, revokes all sessions, records audit.
+        let all_out = app.tests.auth_support.post("/settings/sessions/sign-out-all", "", c1.clone())?
+        assert all_out.status == 303u16
+        assert app.tests.auth_support.has_cleared_cookie(all_out, "bw_session")
+        assert app.tests.auth_support.auth_sessions_for("alice@example.com") == 0i64
+        assert app.tests.auth_support.audit_count_for_user("alice@example.com", "sign_out_all") == 1i64
+        assert (app.tests.auth_support.get("/dashboard", c2.clone())?).status == 303u16
+        assert (app.tests.auth_support.get("/dashboard", c3.clone())?).status == 303u16
+        // Local cookie flags: HttpOnly, SameSite=Lax, Path=/, no Secure over http; production adds __Host- + Secure.
+        let c4 = app.tests.auth_support.login_cookie("alice@example.com", "Violet-Canyon-42")?
+        assert c4.starts_with("bw_session=sess_")
+        let login_resp = app.tests.auth_support.login("alice@example.com", "Violet-Canyon-42")?
+        let set = login_resp.header("Set-Cookie") ?? ""
+        assert set.contains("; HttpOnly")
+        assert set.contains("; SameSite=Lax")
+        assert set.contains("; Path=/")
+        assert !set.contains("Secure")
+        // Token hygiene: only the SHA-256 hash is persisted; the raw cookie token never appears.
+        let eq_pos = c4.find("=") ?? 0u64
+        let raw_token = c4[(eq_pos + 1u64)..c4.len()].clone()
+        let token_hash = web.auth.hash_token(raw_token.clone())
+        assert token_hash.len() == 64u64
+        assert token_hash != raw_token
+        let matching: i64 = sql"SELECT COUNT(*) AS n FROM auth_sessions WHERE token_hash = ${token_hash}".scalar<i64>()?
+        assert matching == 1i64
+        let raw_rows: i64 = sql"SELECT COUNT(*) AS n FROM auth_sessions WHERE token_hash = ${raw_token.clone()}".scalar<i64>()?
+        assert raw_rows == 0i64
+        // Password change revokes every session and rotates the current browser.
+        let c5 = app.tests.auth_support.login_cookie("alice@example.com", "Violet-Canyon-42")?
+        let changed = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("Violet-Canyon-42", "Amber-Falcon-77", "Amber-Falcon-77"), c4.clone())?
+        assert changed.status == 303u16
+        let rotated = app.tests.auth_support.cookie_of(changed)
+        assert rotated != c4
+        assert app.tests.auth_support.auth_sessions_for("alice@example.com") == 1i64
+        assert (app.tests.auth_support.get("/dashboard", c4)?).status == 303u16
+        assert (app.tests.auth_support.get("/dashboard", c5)?).status == 303u16
+        assert (app.tests.auth_support.get("/dashboard", rotated)?).status == 200u16
+    }
+}

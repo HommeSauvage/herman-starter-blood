@@ -1,0 +1,35 @@
+/// RFC 6238 / RFC 4226 vector checks for the module's TOTP implementation.
+namespace app.modules.auth
+
+test "totp: RFC 6238 6-digit vectors and window matching" {
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    assert totp_code_for_step(secret, 1u64) == "287082"
+    assert totp_code_for_step(secret, 37037036u64) == "081804"
+    assert totp_code_for_step(secret, 37037037u64) == "050471"
+    assert totp_code_for_step(secret, 41152263u64) == "005924"
+    assert totp_code_for_step(secret, 66666666u64) == "279037"
+    assert totp_code_for_step(secret, 666666666u64) == "353130"
+    assert totp_code_for_step("", 1u64) == ""
+    // +-1 window and step reporting.
+    let now = 30_000i64 * 37037036i64 + 5_000i64
+    assert totp_match_step(secret, "081804", now) == .Some(37037036u64)
+    assert totp_match_step(secret, "050471", now) == .Some(37037037u64)
+    assert totp_match_step(secret, "287082", now) == .None
+    assert totp_match_step(secret, "081804", now + 30_000i64) == .Some(37037036u64)
+    assert totp_match_step(secret, "081804", now + 60_000i64) == .None
+    assert totp_match_step(secret, "00000", now) == .None
+    assert totp_match_step(secret, "abcdef", now) == .None
+    // Base32 round trip for a fresh secret.
+    provide { std.sys.Host } {
+        let fresh = new_totp_secret() ?? ""
+        assert fresh.len() == 32u64
+        let decoded = std.enc.base32_decode_vec(std.bytes.of_str(fresh), .StandardNoPad) ?? []
+        assert decoded.len() == 20u64
+        let codes = generate_recovery_codes()
+        assert codes.len() == 10u64
+        assert codes[0u64].len() == 11u64
+        assert codes[0u64].byte(5u64) == '-'
+        assert recovery_code_hash("abcde-fghjk") == recovery_code_hash("ABCDEFGHJK")
+        assert normalize_recovery_code(" abcde fghjk ") == "ABCDEFGHJK"
+    }
+}

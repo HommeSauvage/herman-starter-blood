@@ -1,0 +1,112 @@
+/// Email verification handlers: status page, resend, and single-use token confirmation.
+namespace app.modules.auth
+
+/// Only render a dev token from the query string when it looks like one of our tokens.
+priv fn sanitize_dev_token(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() < 8u64 || trimmed.len() > 160u64 { return "" }
+    if !trimmed.starts_with("verify_") { return "" }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return "" }
+    }
+    trimmed.clone()
+}
+
+priv fn handle_verify_email_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard(req) {
+        .Err(resp) => resp,
+        .Ok(account) => {
+            if account.email_verified_at > 0i64 { return web.http.see_other("/dashboard?verified=1") }
+            let next_path = safe_next(query_value(req, "next"), "")
+            let dev_token = ""
+            if app.config.AppConfig.dev_mode() { dev_token = sanitize_dev_token(query_value(req, "dev")) }
+            let info = ""
+            if query_flag(req, "sent", "1") {
+                info = "We sent a verification link to ${account.email}. Check your inbox to continue."
+            } else if query_flag(req, "resent", "1") {
+                info = "A new verification link has been sent to ${account.email}."
+            }
+            verify_email_page(req, account, "", info, dev_token, next_path, 200u16)
+        },
+    }
+}
+
+priv fn handle_verify_resend_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
+    match app.identity.guard(req) {
+        .Err(resp) => resp,
+        .Ok(account) => {
+            if account.email_verified_at > 0i64 { return web.http.see_other("/dashboard") }
+            let pairs = form_pairs(req)
+            let next_path = next_from_form(req, pairs)
+            let now = app.identity.now_ms()
+            let ip_key = rate_ip(req)
+            let email_key = rate_email(account.email.clone())
+            if rate_blocked("verify_ip", ip_key.clone(), 10, 900_000i64, now) || rate_blocked("verify_email", email_key.clone(), 3, 900_000i64, now) {
+                audit_event(req, account.id.clone(), "verify_resent", "throttled")
+                return verify_email_page(req, account, "Too many verification requests. Wait a few minutes and try again.", "", "", next_path, 429u16)
+            }
+            if throttle_recent("verify_resend", account.id, RESEND_WINDOW_MS, now) {
+                return verify_email_page(req, account, "Please wait a minute before requesting another verification link.", "", "", next_path, 429u16)
+            }
+            if !app.modules.mail.available() && !app.config.AppConfig.dev_mode() {
+                return verify_email_page(req, account, "Email delivery is not configured, so we cannot send a verification email right now. Contact the site administrator.", "", "", next_path, 200u16)
+            }
+            let token_raw = issue_verification_for(req, account.id, account.name.clone(), account.email.clone(), next_path.clone())
+            if token_raw.is_empty() {
+                return verify_email_page(req, account, "We could not prepare a new verification link. Please try again.", "", "", next_path, 200u16)
+            }
+            rate_record("verify_ip", ip_key.clone(), now)
+            rate_record("verify_email", email_key.clone(), now)
+            audit_event(req, account.id.clone(), "verify_resent", "ok")
+            let target = if app.config.AppConfig.dev_mode() {
+                "/verify-email?resent=1&dev=${token_raw}${next_fragment(next_path)}"
+            } else {
+                "/verify-email?resent=1${next_fragment(next_path)}"
+            }
+            web.http.see_other(target)
+        },
+    }
+}
+
+/// Confirms a single-use, unexpired token for the token's owner only. A signed-in visitor
+/// who is not the owner never gets verified; the owner still is, and the visitor is sent to
+/// /login?verified=1. Signed-in owners land on /dashboard?verified=1 (or their safe next path).
+priv fn handle_verify_token_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let token = req.param(0u64) ?? ""
+    let viewer = app.identity.current_user(req)
+    if token.is_empty() { return verify_invalid_page(viewer, 400u16) }
+    let token_hash = web.auth.hash_token(token)
+    let now = app.identity.now_ms()
+    match find_email_verification(token_hash, now) {
+        .None => verify_invalid_page(viewer, 400u16),
+        .Some(row) => {
+            match app.identity.find_user_by_id(row.user_id) {
+                .None => verify_invalid_page(viewer, 400u16),
+                .Some(account) => {
+                    if account.email != row.email {
+                        let _ = consume_email_verification(row.id, now) catch { _ => 0i64 }
+                        return verify_invalid_page(viewer, 400u16)
+                    }
+                    let consumed = consume_email_verification(row.id, now) catch { _ => return server_error() }
+                    if consumed <= 0i64 { return verify_invalid_page(viewer, 400u16) }
+                    let updated = set_email_verified(account.id, now) catch { _ => return server_error() }
+                    if updated <= 0i64 { return server_error() }
+                    audit_event(req, account.id.clone(), "email_verified", "ok")
+                    let next_path = safe_next(row.next_path, "")
+                    match viewer {
+                        .Some(active) => {
+                            if active.id == account.id {
+                                if next_path.is_empty() { return web.http.see_other("/dashboard?verified=1") }
+                                return web.http.see_other(next_path)
+                            }
+                            web.http.see_other("/login?verified=1")
+                        },
+                        .None => web.http.see_other("/login?verified=1"),
+                    }
+                },
+            }
+        },
+    }
+}

@@ -1,0 +1,68 @@
+/// SQL helpers for the passkeys module's own rate-limit tables (`passkeys_signin_attempts`,
+/// `passkeys_option_events`) and the outstanding-challenge ceiling. Passkey and challenge
+/// persistence comes from `web.auth.sql`; every helper here degrades to a safe default on SQL
+/// failure so a broken rate-limit table cannot take down verification.
+///
+/// Bucket keys are SHA-256 hashes (never raw email addresses, user IDs, or IP addresses) so
+/// the rate-limit tables hold no plaintext PII.
+namespace app.modules.passkeys
+
+/// Hashed rate-limit key for a normalized email; the unknown-credential bucket is literal.
+priv fn signin_key_for_email(email: str) -> str {
+    let normalized = app.identity.normalize_email(email)
+    if normalized.is_empty() { return "signin:unknown" }
+    let digest = web.auth.hash_token("passkeys|signin|${normalized}")
+    "signin:${digest}"
+}
+
+/// Rate-limit key for a failed sign-in whose credential did not resolve to an account.
+priv fn signin_key_unknown() -> str {
+    "signin:unknown"
+}
+
+/// Hashed rate-limit key for current-password confirmation while adding a passkey.
+priv fn register_key(user_id: str) -> str {
+    let digest = web.auth.hash_token("passkeys|register|${user_id}")
+    "register:${digest}"
+}
+
+priv fn attempt_count(key: str, now_ms: i64) -> i64 needs { sql.Db } {
+    let cutoff = now_ms - ATTEMPT_WINDOW_MS
+    sql"SELECT COUNT(*) AS n FROM passkeys_signin_attempts WHERE attempt_key = ${key} AND attempted_at_ms > ${cutoff}".scalar<i64>() catch { _ => 0i64 }
+}
+
+priv fn attempts_throttled(key: str, now_ms: i64) -> bool needs { sql.Db } {
+    attempt_count(key, now_ms) >= ATTEMPT_MAX_FAILURES
+}
+
+priv fn record_attempt(key: str, now_ms: i64) needs { sql.Db } {
+    let _ = sql"INSERT INTO passkeys_signin_attempts (attempt_key, attempted_at_ms) VALUES (${key}, ${now_ms})".exec() catch { _ => 0i64 }
+    let cutoff = now_ms - ATTEMPT_WINDOW_MS
+    let _ = sql"DELETE FROM passkeys_signin_attempts WHERE attempted_at_ms <= ${cutoff}".exec() catch { _ => 0i64 }
+}
+
+priv fn clear_attempts(key: str) needs { sql.Db } {
+    let _ = sql"DELETE FROM passkeys_signin_attempts WHERE attempt_key = ${key}".exec() catch { _ => 0i64 }
+}
+
+// --- issued-challenge counters -------------------------------------------------------
+
+priv fn option_event_count(key: str, now_ms: i64) -> i64 needs { sql.Db } {
+    let cutoff = now_ms - OPTION_WINDOW_MS
+    sql"SELECT COUNT(*) AS n FROM passkeys_option_events WHERE event_key = ${key} AND issued_at_ms > ${cutoff}".scalar<i64>() catch { _ => 0i64 }
+}
+
+priv fn option_events_throttled(key: str, now_ms: i64) -> bool needs { sql.Db } {
+    option_event_count(key, now_ms) >= OPTION_MAX_ISSUES
+}
+
+priv fn record_option_event(key: str, now_ms: i64) needs { sql.Db } {
+    let _ = sql"INSERT INTO passkeys_option_events (event_key, issued_at_ms) VALUES (${key}, ${now_ms})".exec() catch { _ => 0i64 }
+    let cutoff = now_ms - OPTION_WINDOW_MS
+    let _ = sql"DELETE FROM passkeys_option_events WHERE issued_at_ms <= ${cutoff}".exec() catch { _ => 0i64 }
+}
+
+/// Live (unexpired) challenge rows across all accounts; bounds challenge-table growth.
+priv fn outstanding_challenges(now_ms: i64) -> i64 needs { sql.Db } {
+    sql"SELECT COUNT(*) AS n FROM auth_passkey_challenges WHERE expires_at_ms > ${now_ms}".scalar<i64>() catch { _ => 0i64 }
+}

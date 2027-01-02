@@ -1,23 +1,69 @@
-/// Ownership and visibility policy for posts.
-/// Every edit/update/delete resolves the post through `find_owned`, so a post authored by
-/// another user is indistinguishable from a missing post: callers answer 404 and never render
-/// or mutate the row. Public reads go through the published-only queries in `repo.blood`.
+/// Authorization policy for posts, expressed once through app.authz.
+///
+/// Public reads are allowed for guests only when a post is published with a publish time.
+/// Authoring and management require an authenticated, verified author; foreign posts are
+/// indistinguishable from missing ones (not_found) so ids never leak.
 namespace app.modules.posts
 
-/// True when `user` is the author of `post`.
-priv fn can_access(user: app.identity.User, post: Post) -> bool {
-    post.user_id == user.id
+priv struct PostPolicy {}
+
+impl app.authz.Policy for PostPolicy {
+    fn view_any(actor: app.authz.Actor, _resource: app.authz.Resource) -> app.authz.Decision {
+        // The public blog index is readable by guests; author-only queries stay scoped by user id.
+        app.authz.allow()
+    }
+
+    fn view(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        if resource.is_public { return app.authz.allow() }
+        if actor.is_authenticated() && actor.id == resource.owner_id { return app.authz.allow() }
+        app.authz.not_found()
+    }
+
+    fn create(actor: app.authz.Actor, _resource: app.authz.Resource) -> app.authz.Decision {
+        if actor.is_authenticated() && actor.email_verified { app.authz.allow() } else { app.authz.deny() }
+    }
+
+    fn update(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        if actor.is_authenticated() && actor.email_verified && actor.id == resource.owner_id { app.authz.allow() } else { app.authz.not_found() }
+    }
+
+    fn delete(actor: app.authz.Actor, resource: app.authz.Resource) -> app.authz.Decision {
+        if actor.is_authenticated() && actor.email_verified && actor.id == resource.owner_id { app.authz.allow() } else { app.authz.not_found() }
+    }
 }
 
-/// Finds `post_id` only when `user` owns it; `None` for missing and foreign posts alike.
-priv fn find_owned(user: app.identity.User, post_id: str) -> Option<Post> needs { sql.Db } fails { sql.Error } {
-    let found = find_by_id(post_id)?
-    let .Some(post) = found else { return .None }
-    if !can_access(user, post) { return .None }
-    .Some(post)
+/// Registers the posts policy with the generated app.modules.gate().
+pub fn register_policies(mut gate: app.authz.Gate) {
+    gate.define("post", app.authz.VIEW_ANY, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => PostPolicy.view_any(a, r) })
+    gate.define("post", app.authz.VIEW, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => PostPolicy.view(a, r) })
+    gate.define("post", app.authz.CREATE, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => PostPolicy.create(a, r) })
+    gate.define("post", app.authz.UPDATE, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => PostPolicy.update(a, r) })
+    gate.define("post", app.authz.DELETE, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => PostPolicy.delete(a, r) })
 }
 
 /// True when a stored row is visible to the public: explicitly published with a publish time.
 priv fn is_public(post: Post) -> bool {
     post.status == STATUS_PUBLISHED && post.published_at_ms > 0i64
+}
+
+priv fn post_resource(post: Post) -> app.authz.Resource {
+    app.authz.Resource {
+        kind: "post",
+        id: post.id.clone(),
+        owner_id: post.user_id.clone(),
+        is_public: is_public(post),
+    }
+}
+
+/// Finds a post the signed-in author may edit/delete. Missing and foreign posts both return
+/// None so callers answer 404 without leaking existence.
+priv fn find_owned(user: app.identity.User, post_id: str) -> Option<Post> needs { sql.Db } fails { sql.Error } {
+    let found = find_by_id(post_id)?
+    let .Some(post) = found else { return .None }
+    let gate = app.modules.gate()
+    let actor = app.authz.Actor.from_user(user)
+    if !gate.allows(actor, app.authz.UPDATE, post_resource(post.clone())) {
+        return .None
+    }
+    .Some(post)
 }

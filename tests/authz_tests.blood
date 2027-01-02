@@ -1,0 +1,151 @@
+/// Core authorization library tests: gates, policies, hooks, guests, and team roles.
+namespace tests.authz
+
+priv struct NotePolicy {}
+
+impl app.authz.Policy for NotePolicy {
+    fn update(actor: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision {
+        if actor.id == r.owner_id { app.authz.allow() } else { app.authz.not_found() }
+    }
+
+    fn view(actor: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision {
+        if actor.id == r.owner_id || r.actor_team_role != "" { app.authz.allow() } else { app.authz.deny() }
+    }
+}
+
+priv fn register_notes(mut gate: app.authz.Gate) {
+    gate.define("note", app.authz.UPDATE, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => NotePolicy.update(a, r) })
+    gate.define("note", app.authz.VIEW, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => NotePolicy.view(a, r) })
+    gate.define("note", app.authz.DELETE, { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => NotePolicy.delete(a, r) })
+    gate.define("note", "archive", { (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => if a.id == r.owner_id { app.authz.allow() } else { app.authz.deny() } })
+}
+
+priv fn test_user(id: str, verified: bool) -> app.identity.User {
+    app.identity.User {
+        id: id.clone(),
+        name: "Test User",
+        email: "${id}@example.com",
+        password_hash: "not-used",
+        email_verified_at: if verified { 1i64 } else { 0i64 },
+        created_at_ms: 1i64,
+    }
+}
+
+priv fn guest_actor() -> app.authz.Actor {
+    app.authz.Actor.guest()
+}
+
+test "actor builds from user, optional, guest, and super admin" {
+    let guest = app.authz.Actor.guest()
+    assert guest.is_guest()
+    assert !guest.is_authenticated()
+    let user = test_user("u1", true)
+    let actor = app.authz.Actor.from_user(user)
+    assert actor.id == "u1"
+    assert actor.email_verified
+    assert actor.is_authenticated()
+    assert !actor.is_super_admin
+    let optional = app.authz.Actor.from_optional(.None)
+    assert optional.is_guest()
+    let optional_user = app.authz.Actor.from_optional(.Some(test_user("u2", false)))
+    assert optional_user.id == "u2"
+    assert !optional_user.email_verified
+    let admin = app.authz.Actor.super_admin(test_user("root", true))
+    assert admin.is_super_admin
+}
+
+test "resource builders carry owner, team role, target, and attrs" {
+    let owned = app.authz.Resource.owned("note", "n1", "u1")
+    assert owned.kind == "note"
+    assert owned.id == "n1"
+    assert owned.owner_id == "u1"
+    assert owned.actor_team_role == ""
+    let team = app.authz.Resource.team("team", "t1", "t1", "admin")
+    assert team.team_id == "t1"
+    assert team.actor_team_role == "admin"
+    let public_post = app.authz.Resource.public_resource("post", "p1")
+    assert public_post.is_public
+    let extra = app.authz.Resource { kind: "post", attrs: [("status", "draft")] }
+    assert extra.kind == "post"
+    assert app.authz.Resource.attr(extra, "status") == "draft"
+    assert app.authz.Resource.attr(extra, "missing") == ""
+}
+
+test "gate allows, denies, and defaults closed" {
+    let gate = app.authz.Gate.new()
+    register_notes(mut gate)
+    let owner = app.authz.Actor.from_user(test_user("u1", true))
+    let other = app.authz.Actor.from_user(test_user("u2", true))
+    let guest = app.authz.Actor.guest()
+    let note = app.authz.Resource.owned("note", "n1", "u1")
+    assert gate.allows(owner.clone(), app.authz.UPDATE, note.clone())
+    assert !gate.denies(owner.clone(), app.authz.UPDATE, note.clone())
+    assert gate.denies(other.clone(), app.authz.UPDATE, note.clone())
+    let denied = gate.authorize(other.clone(), app.authz.UPDATE, note.clone())
+    assert !denied.allowed
+    assert denied.status == 404u16
+    let guest_decision = gate.authorize(guest.clone(), app.authz.UPDATE, note.clone())
+    assert !guest_decision.allowed
+    assert guest_decision.status == 404u16
+    let unregistered = gate.authorize(guest.clone(), "unregistered", note.clone())
+    assert !unregistered.allowed
+    assert unregistered.status == 403u16
+    assert gate.denies(owner.clone(), app.authz.DELETE, note.clone())
+    assert gate.denies(owner.clone(), "unregistered", note.clone())
+    assert gate.denies(owner.clone(), app.authz.VIEW, app.authz.Resource.owned("other", "x", "u1"))
+}
+
+test "custom abilities, any/all/none, and global gates" {
+    let gate = app.authz.Gate.new()
+    register_notes(mut gate)
+    gate.define_global("manage-billing", { (a: app.authz.Actor, _r: app.authz.Resource) -> app.authz.Decision => if a.id == "u1" { app.authz.allow() } else { app.authz.deny() } })
+    let owner = app.authz.Actor.from_user(test_user("u1", true))
+    let other = app.authz.Actor.from_user(test_user("u2", true))
+    let note = app.authz.Resource.owned("note", "n1", "u1")
+    assert gate.allows(owner.clone(), "archive", note.clone())
+    assert gate.denies(other.clone(), "archive", note.clone())
+    assert gate.any(owner.clone(), [app.authz.VIEW, "archive"], note.clone())
+    assert gate.all(owner.clone(), [app.authz.VIEW, "archive"], note.clone())
+    assert gate.none(guest_actor(), [app.authz.VIEW], note.clone())
+    assert gate.allows(owner.clone(), "manage-billing", app.authz.Resource.owned("billing", "b1", "u1"))
+    assert gate.denies(other.clone(), "manage-billing", app.authz.Resource.owned("billing", "b1", "u1"))
+}
+
+test "super admin bypass and custom before hooks" {
+    let gate = app.authz.Gate.new()
+    register_notes(mut gate)
+    let admin = app.authz.Actor.super_admin(test_user("root", true))
+    let note = app.authz.Resource.owned("note", "n1", "u1")
+    let decision = gate.authorize(admin.clone(), app.authz.UPDATE, note.clone())
+    assert decision.allowed
+    assert gate.denies(app.authz.Actor.from_user(test_user("u2", true)), app.authz.UPDATE, note.clone())
+    gate.before({ (a: app.authz.Actor, _ability: str, _r: app.authz.Resource) -> app.authz.Hook => if a.id == "u1" { .Deny } else if a.id == "u2" { .Allow } else { .Abstain } })
+    let owner = app.authz.Actor.from_user(test_user("u1", true))
+    let other = app.authz.Actor.from_user(test_user("u2", true))
+    assert gate.denies(owner.clone(), app.authz.UPDATE, note.clone())
+    assert gate.allows(other.clone(), app.authz.UPDATE, note.clone())
+    assert gate.denies(admin.clone(), app.authz.UPDATE, note.clone())
+}
+
+test "team role matrix is owner > admin > member and denies by default" {
+    assert app.authz.role_valid("owner")
+    assert app.authz.role_valid("admin")
+    assert app.authz.role_valid("member")
+    assert !app.authz.role_valid("guest")
+    assert app.authz.role_rank("owner") > app.authz.role_rank("admin")
+    assert app.authz.role_rank("admin") > app.authz.role_rank("member")
+    assert app.authz.role_rank("unknown") == 0u8
+    for role in ["owner", "admin", "member"] {
+        assert app.authz.team_allows(role, app.authz.TEAM_VIEW)
+        assert !app.authz.team_allows(role, app.authz.TEAM_DELETE) || role == "owner"
+    }
+    assert app.authz.team_allows("owner", app.authz.TEAM_UPDATE)
+    assert app.authz.team_allows("admin", app.authz.TEAM_INVITE)
+    assert !app.authz.team_allows("member", app.authz.TEAM_INVITE)
+    assert !app.authz.team_allows("admin", app.authz.TEAM_CHANGE_ROLE)
+    assert app.authz.team_allows("member", app.authz.TEAM_LEAVE)
+    assert app.authz.team_allows("admin", app.authz.TEAM_LEAVE)
+    assert !app.authz.team_allows("owner", app.authz.TEAM_LEAVE)
+    assert !app.authz.team_allows("", app.authz.TEAM_VIEW)
+    assert !app.authz.team_allows("owner", "unknown")
+}

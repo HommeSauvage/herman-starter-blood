@@ -1,0 +1,23 @@
+/// Session management handlers: per-session revoke (owner-scoped, CSRF via guard_verified).
+namespace app.modules.auth
+
+/// POST /settings/sessions/{id}/revoke: signs out one owned session (the current one ends
+/// with the cookie cleared). Unknown or foreign ids are a no-op and never reveal ownership.
+priv fn handle_session_revoke_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Err(resp) => resp,
+        .Ok(account) => {
+            let target_id = req.param(0u64) ?? ""
+            if target_id.is_empty() { return web.http.see_other("/settings/security") }
+            let current_id = current_session_id(req)
+            let removed = app.identity.revoke_session(account.id.clone(), target_id.clone())
+            if removed {
+                audit_event(req, account.id.clone(), "session_revoked", "ok")
+                if target_id == current_id {
+                    return with_cleared_cookie(web.http.see_other("/login"))
+                }
+            }
+            web.http.see_other("/settings/security?session_revoked=1")
+        },
+    }
+}

@@ -1,0 +1,99 @@
+/// Mail module: durable SQLite outbox, transactional enqueue API for other modules,
+/// dev-only mailbox page, and the scheduled worker (log locally, Resend in production).
+namespace app.modules.mail
+
+pub const ROUTE_BASE: u32 = 800u32
+pub const ROUTE_LIMIT: u32 = 100u32
+/// Migration versions start at 8001 for the module's reserved route range.
+pub const MIGRATION_VERSION: i64 = 8001i64
+/// Delivery attempts before a message is marked failed.
+pub const MAX_ATTEMPTS: i64 = 5i64
+
+// Route ids owned by this module (800..899). Keep in sync with ROUTE_BASE/ROUTE_LIMIT.
+priv const R_DEV_MAILBOX: u32 = 800u32
+
+/// The mail module contributes no primary navigation; the dev mailbox stays unlinked.
+pub fn nav(_signed_in: bool) -> Vec<app.ui.NavItem> {
+    []
+}
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/dev/mailbox", R_DEV_MAILBOX)?
+}
+
+/// Forward-only additive DDL for the durable outbox. Version 8001 is reserved for mail.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: MIGRATION_VERSION,
+            name: "create_mail_outbox",
+            up: "CREATE TABLE mail_outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, to_email TEXT NOT NULL, subject TEXT NOT NULL, body_text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', attempts BIGINT NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, sent_at_ms BIGINT NOT NULL DEFAULT 0)",
+        },
+    ]
+}
+
+/// Mail has no demo rows to seed; idempotent no-op kept for the module contract.
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    0u64
+}
+
+/// Dispatches the module's reserved route ids; handlers catch their own failures.
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let rid = req.route_id()
+    if rid == R_DEV_MAILBOX {
+        return handle_dev_mailbox(req)
+    }
+    app.ui.error_page(404u16, "Not found", "The page does not exist.")
+}
+
+// --- public API for modules and the scheduled worker ---------------------------------
+
+/// True when mail can be delivered: log transport, or Resend with a non-empty API key.
+/// Reads AppConfig.mail_available(), which normalizes MAIL_TRANSPORT.
+pub fn available() -> bool needs { app.config.AppConfig } {
+    app.config.AppConfig.mail_available()
+}
+
+/// Why mail is unavailable; empty when available. Never includes secret values.
+pub fn unavailable_reason() -> str needs { app.config.AppConfig } {
+    let transport = app.config.AppConfig.mail_transport()
+    if transport == "log" { return "".clone() }
+    if transport == "resend" {
+        if app.config.AppConfig.resend_api_key().is_empty() {
+            return "MAIL_TRANSPORT=resend requires RESEND_API_KEY".clone()
+        }
+        return "".clone()
+    }
+    "MAIL_TRANSPORT=${transport} (set MAIL_TRANSPORT=log or resend to deliver mail)".clone()
+}
+
+/// Inserts a queued outbox row. SQL-only so modules need no new services; catches every
+/// failure (empty recipient, random/SQL errors) and returns false instead of failing.
+pub fn enqueue(kind: str, to_email: str, subject: str, body_text: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let recipient = to_email.trim().clone()
+    if recipient.is_empty() { return false }
+    let id = app.identity.new_id() catch { _ => return false }
+    let now = app.identity.now_ms()
+    let trimmed_kind = kind.trim().clone()
+    let mail_kind = if trimmed_kind.is_empty() { "generic".clone() } else { trimmed_kind }
+    let changed: i64 = sql"INSERT INTO mail_outbox (id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms) VALUES (${id}, ${mail_kind}, ${recipient}, ${subject}, ${body_text}, 'queued', ${0i64}, ${""}, ${now}, ${0i64})".exec() catch { _ => return false }
+    changed > 0i64
+}
+
+/// Scheduled worker entry: dispatches up to `limit` due rows to the configured transport and
+/// returns the number of rows attempted (sent + failed). Never fails; returns 0 when mail is
+/// unavailable, nothing is due, or limit is 0.
+pub fn work(limit: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    let transport = app.config.AppConfig.mail_transport()
+    if !available() {
+        std.sys.Stdio.eprintln("mail:work skipped: ${unavailable_reason()}")
+        return 0u64
+    }
+    let report = if transport == "resend" {
+        work_resend(limit)
+    } else {
+        work_log(limit)
+    }
+    std.sys.Stdio.eprintln("mail:work transport=${transport} attempted=${report.attempted} sent=${report.sent} failed=${report.failed}")
+    report.attempted
+}

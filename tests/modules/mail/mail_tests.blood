@@ -1,0 +1,461 @@
+/// Mail module tests: outbox enqueue, availability, safe links, retry helpers, transports, dev mailbox.
+namespace tests.modules.mail
+
+@derive(sql.Row)
+priv struct MailRow {
+    pub id: str
+    pub kind: str
+    pub to_email: str
+    pub subject: str
+    pub body_text: str
+    pub status: str
+    pub attempts: i64
+    pub last_error: str
+    pub created_at_ms: i64
+    pub sent_at_ms: i64
+}
+
+priv fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Mail Test Starter",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+        mail_transport: "log",
+        mail_from: "noreply@example.com",
+        mail_from_name: "Mail Test Starter",
+    }
+}
+
+priv fn load_row(id: str) -> Option<MailRow> needs { sql.Db } {
+    sql"SELECT id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms FROM mail_outbox WHERE id = ${id}".query_opt<MailRow>() catch { _ => .None }
+}
+
+priv fn log_config() -> app.config.Config {
+    test_config()
+}
+
+priv fn resend_config() -> app.config.Config {
+    let cfg = test_config()
+    cfg.mail_transport = "resend"
+    cfg.resend_api_key = "re_test_key"
+    cfg
+}
+
+priv fn prod_config() -> app.config.Config {
+    let cfg = test_config()
+    cfg.env = "production"
+    cfg.mail_transport = "none"
+    cfg
+}
+
+priv fn no_mail_config() -> app.config.Config {
+    let cfg = test_config()
+    cfg.mail_transport = "none"
+    cfg
+}
+
+test "mail migration 8001, empty seed, installed flag, and availability gating" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        app.db.migrate()?
+        assert app.modules.mail.seed() == 0u64
+        let ms = app.modules.mail.migrations()
+        assert ms.len() == 1u64
+        assert ms[0u64].version == 8001i64
+        assert app.modules.installed("mail")
+        assert app.modules.mail.available()
+        assert app.modules.mail.unavailable_reason().is_empty()
+    }
+    provide { app.config.Live(log_config()) } {
+        assert app.modules.mail.available()
+    }
+    provide { app.config.Live(no_mail_config()) } {
+        assert !app.modules.mail.available()
+        assert !app.modules.mail.unavailable_reason().is_empty()
+    }
+    provide { app.config.Live(resend_config()) } {
+        assert app.modules.mail.available()
+    }
+    let no_key = resend_config()
+    no_key.resend_api_key = ""
+    provide { app.config.Live(no_key) } {
+        assert !app.modules.mail.available()
+        assert app.modules.mail.unavailable_reason().contains("RESEND_API_KEY")
+    }
+    let typo = test_config()
+    typo.mail_transport = "smtp"
+    provide { app.config.Live(typo) } {
+        assert !app.modules.mail.available()
+    }
+    provide { app.config.Live(prod_config()) } {
+        assert !app.modules.mail.available()
+    }
+}
+
+test "mail enqueue inserts a queued row and catches failures without failing" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+        assert !app.modules.mail.enqueue("password_reset", "user@example.com", "Reset", "body")
+        app.db.migrate()?
+        assert app.modules.mail.enqueue("  password_reset  ", "  user@example.com  ", "Reset your password", "Click https://app.test/reset")
+        let rows: Vec<MailRow> = sql"SELECT id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms FROM mail_outbox".query_as<MailRow>()?
+        assert rows.len() == 1u64
+        let row = rows[0u64].clone()
+        assert row.kind == "password_reset"
+        assert row.to_email == "user@example.com"
+        assert row.subject == "Reset your password"
+        assert row.body_text == "Click https://app.test/reset"
+        assert row.status == "queued"
+        assert row.attempts == 0i64
+        assert row.last_error == ""
+        assert row.created_at_ms > 0i64
+        assert row.sent_at_ms == 0i64
+        assert row.id.len() > 0u64
+        assert !app.modules.mail.enqueue("generic", "   ", "No recipient", "body")
+        let blank_kind = app.modules.mail.enqueue("", "second@example.com", "Hi", "Body")
+        assert blank_kind
+        let second = load_row("missing")
+        assert second is .None
+        let count: i64 = sql"SELECT COUNT(*) FROM mail_outbox WHERE kind = 'generic' AND to_email = 'second@example.com'".scalar<i64>()?
+        assert count == 1i64
+    }
+}
+
+test "mail absolute_link uses APP_URL, env scheme, and validated Host with safe paths" {
+    provide { app.config.Live(test_config()) } {
+        assert app.modules.mail.absolute_link_for("app.test", "/verify-email?token=abc") == "http://app.test/verify-email?token=abc"
+        assert app.modules.mail.absolute_link_for("app.test:8080", "reset-password?t=1") == "http://app.test:8080/reset-password?t=1"
+        assert app.modules.mail.absolute_link_for("app.test", "") == "http://app.test"
+        assert "${app.modules.mail.absolute_link_for("app.test", "")}/notes" == "http://app.test/notes"
+        assert app.modules.mail.absolute_link_for("app.test", "/") == "http://app.test/"
+        assert app.modules.mail.absolute_link_for("evil.test/path", "/x") == "http://127.0.0.1/x"
+        assert app.modules.mail.absolute_link_for("user@evil.test", "/x") == "http://127.0.0.1/x"
+        assert app.modules.mail.absolute_link_for("evil.test:bad", "/x") == "http://127.0.0.1/x"
+        assert app.modules.mail.absolute_link_for("evil.test\r\nX: y", "/x") == "http://127.0.0.1/x"
+        assert app.modules.mail.absolute_link_for("app.test", "//evil.test/x") == "http://app.test/evil.test/x"
+    }
+    let with_url = test_config()
+    with_url.app_url = "https://portal.example/"
+    provide { app.config.Live(with_url) } {
+        assert app.modules.mail.configured_origin() == "https://portal.example"
+        assert app.modules.mail.absolute_link_for("ignored.test", "/reset?token=1") == "https://portal.example/reset?token=1"
+        assert app.modules.mail.absolute_link_for("ignored.test", "") == "https://portal.example"
+    }
+    let bad_url = test_config()
+    bad_url.app_url = "javascript:alert(1)"
+    provide { app.config.Live(bad_url) } {
+        assert app.modules.mail.configured_origin() == ""
+        assert app.modules.mail.absolute_link_for("app.test", "/x") == "http://app.test/x"
+    }
+    let prod = prod_config()
+    prod.host = "0.0.0.0"
+    prod.port = 8080u16
+    provide { app.config.Live(prod) } {
+        assert app.modules.mail.absolute_link_for("portal.example.com", "/dashboard") == "https://portal.example.com/dashboard"
+        assert app.modules.mail.absolute_link_for("portal.example.com", "") == "https://portal.example.com"
+        assert app.modules.mail.absolute_link_for("", "/dashboard") == "https://localhost:8080/dashboard"
+    }
+}
+
+test "mail retry backoff and due checks follow 1m, 5m, 15m, 1h up to five attempts" {
+    assert app.modules.mail.retry_delay_ms(0i64) == 0i64
+    assert app.modules.mail.retry_delay_ms(1i64) == 60_000i64
+    assert app.modules.mail.retry_delay_ms(2i64) == 300_000i64
+    assert app.modules.mail.retry_delay_ms(3i64) == 900_000i64
+    assert app.modules.mail.retry_delay_ms(4i64) == 3_600_000i64
+    assert app.modules.mail.retry_delay_ms(5i64) == 0i64
+    assert app.modules.mail.next_attempt_at_ms(1_000i64, 0i64) == 1_000i64
+    assert app.modules.mail.next_attempt_at_ms(1_000i64, 1i64) == 61_000i64
+    assert app.modules.mail.next_attempt_at_ms(1_000i64, 2i64) == 361_000i64
+    assert app.modules.mail.next_attempt_at_ms(1_000i64, 3i64) == 1_261_000i64
+    assert app.modules.mail.next_attempt_at_ms(1_000i64, 4i64) == 4_861_000i64
+    assert app.modules.mail.next_attempt_at_ms(1_000i64, 5i64) == 4_861_000i64
+    assert app.modules.mail.due_for_attempt(1_000i64, 0i64, 1_000i64)
+    assert !app.modules.mail.due_for_attempt(1_000i64, 1i64, 60_999i64)
+    assert app.modules.mail.due_for_attempt(1_000i64, 1i64, 61_000i64)
+    assert !app.modules.mail.due_for_attempt(1_000i64, 2i64, 360_999i64)
+    assert app.modules.mail.due_for_attempt(1_000i64, 2i64, 361_000i64)
+    assert !app.modules.mail.due_for_attempt(1_000i64, 5i64, 999_999_999_999i64)
+}
+
+@derive(std.Json)
+priv struct PayloadCheck {
+    pub from: str
+    pub to: Vec<str>
+    pub subject: str
+    pub text: str
+}
+
+test "mail transport helpers format From, log email, Resend JSON, and clipped errors" {
+    assert app.modules.mail.from_header("Herman", "noreply@example.com") == "Herman <noreply@example.com>"
+    assert app.modules.mail.from_header("", "team@example.com") == "team@example.com"
+    assert app.modules.mail.from_header("Herman", "") == "Herman <noreply@example.com>"
+    assert app.modules.mail.from_header("Bad\r\nName <x>", "a@b.test") == "BadName x <a@b.test>"
+    let logged = app.modules.mail.log_message("m1", "password_reset", "Herman <noreply@example.com>", "user@example.com", "Reset password", "Open https://app.test/reset?t=1")
+    assert logged.contains("From: Herman <noreply@example.com>")
+    assert logged.contains("To: user@example.com")
+    assert logged.contains("Subject: Reset password")
+    assert logged.contains("X-Mail-Kind: password_reset")
+    assert logged.contains("Open https://app.test/reset?t=1")
+    let payload = app.modules.mail.resend_payload("Herman <noreply@example.com>", "user@example.com", "Say \"hi\"\nnow", "Line 1\nLine 2")
+    let decoded = std.json.decode<PayloadCheck>(payload)?
+    assert decoded.from == "Herman <noreply@example.com>"
+    assert decoded.to.len() == 1u64
+    assert decoded.to[0u64] == "user@example.com"
+    assert decoded.subject == "Say \"hi\"\nnow"
+    assert decoded.text == "Line 1\nLine 2"
+    assert payload.contains("\"from\":")
+    assert app.modules.mail.clip_text("line1\nline2\tend", 64u64) == "line1 line2 end"
+    let clipped = app.modules.mail.clip_text("abcdefghij", 5u64)
+    assert clipped == "abcde"
+}
+
+test "mail work log transport prints the full email and marks it sent once" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+        sql.sqlite.Memory,
+        app.config.Live(log_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        app.db.migrate()?
+        assert app.modules.mail.enqueue("password_reset", "user@example.com", "Reset your password", "Open https://app.test/reset?t=1")
+        let processed = app.modules.mail.work(20u64)
+        assert processed == 1u64
+        let rows: Vec<MailRow> = sql"SELECT id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms FROM mail_outbox".query_as<MailRow>()?
+        assert rows.len() == 1u64
+        let row = rows[0u64].clone()
+        assert row.status == "sent"
+        assert row.attempts == 1i64
+        assert row.sent_at_ms > 0i64
+        assert row.last_error == ""
+        let captured = std.sys.Stdio.Capture.stderr_text()?
+        assert captured.contains("---- mail (log transport) ----")
+        assert captured.contains("From: Mail Test Starter <noreply@example.com>")
+        assert captured.contains("To: user@example.com")
+        assert captured.contains("Subject: Reset your password")
+        assert captured.contains("X-Mail-Kind: password_reset")
+        assert captured.contains("Open https://app.test/reset?t=1")
+        assert captured.contains("mail:work transport=log attempted=1 sent=1 failed=0")
+        assert app.modules.mail.work(20u64) == 0u64
+        assert app.modules.mail.work(0u64) == 0u64
+    }
+}
+
+test "mail work respects --limit, transport availability, and never fails when unavailable" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+        sql.sqlite.Memory,
+        app.config.Live(log_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        app.db.migrate()?
+        for i in 0..3u64 {
+            assert app.modules.mail.enqueue("generic", "user${i}@example.com", "Message ${i}", "Body ${i}")
+        }
+        assert app.modules.mail.work(2u64) == 2u64
+        let remaining: i64 = sql"SELECT COUNT(*) FROM mail_outbox WHERE status = 'queued'".scalar<i64>()?
+        assert remaining == 1i64
+        assert app.modules.mail.work(2u64) == 1u64
+        let sent: i64 = sql"SELECT COUNT(*) FROM mail_outbox WHERE status = 'sent' AND attempts = 1".scalar<i64>()?
+        assert sent == 3i64
+    }
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+        sql.sqlite.Memory,
+        app.config.Live(no_mail_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        app.db.migrate()?
+        assert app.modules.mail.enqueue("generic", "user@example.com", "Held", "Body")
+        assert app.modules.mail.work(20u64) == 0u64
+        let queued: i64 = sql"SELECT COUNT(*) FROM mail_outbox WHERE status = 'queued' AND attempts = 0".scalar<i64>()?
+        assert queued == 1i64
+        let captured = std.sys.Stdio.Capture.stderr_text()?
+        assert captured.contains("mail:work skipped:")
+    }
+}
+
+priv fn body_text_of(body: http.ClientBody) -> str {
+    match body {
+        http.ClientBody.Text { data } => data.clone(),
+        http.ClientBody.Json { data } => data.clone(),
+        http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+        http.ClientBody.Empty => "".clone(),
+    }
+}
+
+test "mail work resend posts Bearer JSON to Resend and marks 2xx responses sent" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+        sql.sqlite.Memory,
+        app.config.Live(resend_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.on_post("/emails", 200u16, "{\"id\":\"re_123\"}")
+        app.db.migrate()?
+        assert app.modules.mail.enqueue("verify_email", "user@example.com", "Verify your email", "Open https://app.test/verify?t=abc")
+        let processed = app.modules.mail.work(20u64)
+        assert processed == 1u64
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0u64].url == "https://api.resend.com/emails"
+        assert sent[0u64].headers.get("Authorization") == .Some("Bearer re_test_key")
+        assert sent[0u64].headers.get("Content-Type") == .Some("application/json")
+        let payload = body_text_of(sent[0u64].body.clone())
+        let decoded = std.json.decode<PayloadCheck>(payload)?
+        assert decoded.from == "Mail Test Starter <noreply@example.com>"
+        assert decoded.to.len() == 1u64
+        assert decoded.to[0u64] == "user@example.com"
+        assert decoded.subject == "Verify your email"
+        assert decoded.text == "Open https://app.test/verify?t=abc"
+        let rows: Vec<MailRow> = sql"SELECT id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms FROM mail_outbox".query_as<MailRow>()?
+        let row = rows[0u64].clone()
+        assert row.status == "sent"
+        assert row.attempts == 1i64
+        assert row.sent_at_ms > 0i64
+        assert row.last_error == ""
+    }
+}
+
+test "mail work resend records errors, backs off 1m/5m/15m/1h, and fails after five attempts" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+        sql.sqlite.Memory,
+        app.config.Live(resend_config()),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.on_post("/emails", 500u16, "{\"message\":\"provider down\"}")
+        app.db.migrate()?
+        assert app.modules.mail.enqueue("generic", "user@example.com", "Hello", "Body")
+        let now = app.identity.now_ms()
+        let rows: Vec<MailRow> = sql"SELECT id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms FROM mail_outbox".query_as<MailRow>()?
+        let id = rows[0u64].id.clone()
+        assert app.modules.mail.work(20u64) == 1u64
+        let first = load_row(id.clone()) ?? MailRow { id: "", kind: "", to_email: "", subject: "", body_text: "", status: "", attempts: 0i64, last_error: "", created_at_ms: 0i64, sent_at_ms: 0i64 }
+        assert first.attempts == 1i64
+        assert first.status == "queued"
+        assert first.sent_at_ms == 0i64
+        assert first.last_error.contains("resend status 500")
+        assert first.last_error.contains("provider down")
+        assert first.created_at_ms <= now
+        // Backoff: the failed row is not due again immediately (1m window from creation).
+        assert app.modules.mail.work(20u64) == 0u64
+        // Backdate creation so each retry falls due, and fail until the fifth attempt.
+        let old = now - 10_000_000i64
+        let _ = sql"UPDATE mail_outbox SET created_at_ms = ${old} WHERE id = ${id}".exec()?
+        assert app.modules.mail.work(20u64) == 1u64
+        assert (load_row(id.clone()) ?? first).attempts == 2i64
+        assert app.modules.mail.work(20u64) == 1u64
+        assert (load_row(id.clone()) ?? first).attempts == 3i64
+        assert app.modules.mail.work(20u64) == 1u64
+        assert (load_row(id.clone()) ?? first).attempts == 4i64
+        assert app.modules.mail.work(20u64) == 1u64
+        let last = load_row(id.clone()) ?? first
+        assert last.attempts == 5i64
+        assert last.status == "failed"
+        assert last.last_error.contains("resend status 500")
+        assert app.modules.mail.work(20u64) == 0u64
+        assert http.ClientStubCtrl.request_count() == 5u64
+    }
+}
+
+priv layer LinkProbe: http.App needs { app.config.AppConfig } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/link", 1u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        http.Response.ok(app.modules.mail.absolute_link(req, "/verify-email?token=abc"))
+    }
+}
+
+test "mail absolute_link reads the request Host header safely" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        LinkProbe,
+        http.Call.Loopback,
+    } {
+        let resp = http.Call.execute(http.ClientRequest.get("http://portal.example/link"))?
+        assert resp.status == 200u16
+        assert resp.text()? == "http://portal.example/verify-email?token=abc"
+        let local = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8080/link"))?
+        assert local.text()? == "http://127.0.0.1:8080/verify-email?token=abc"
+    }
+}
+
+test "mail dev mailbox lists bodies locally and is 404 in production and non-local guest mode" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(log_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        assert app.modules.mail.enqueue("password_reset", "user@example.com", "Reset your password", "Secret reset link https://app.test/reset?t=xyz")
+        let page = http.Call.execute(http.ClientRequest.get("http://app.test/dev/mailbox"))?
+        assert page.status == 200u16
+        let html = page.text()?
+        assert html.contains("Development mailbox")
+        assert html.contains("Reset your password")
+        assert html.contains("Secret reset link https://app.test/reset?t=xyz")
+        assert html.contains("user@example.com")
+        assert html.contains("Local development only")
+    }
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(prod_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        assert app.modules.mail.enqueue("password_reset", "user@example.com", "Reset your password", "Secret reset link https://app.test/reset?t=xyz")
+        let page = http.Call.execute(http.ClientRequest.get("http://app.test/dev/mailbox"))?
+        assert page.status == 404u16
+        let html = page.text()?
+        assert !html.contains("Secret reset link")
+    }
+    let staging = test_config()
+    staging.env = "staging"
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(staging),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        assert app.modules.mail.enqueue("password_reset", "user@example.com", "Reset your password", "Secret reset link https://app.test/reset?t=xyz")
+        let page = http.Call.execute(http.ClientRequest.get("http://app.test/dev/mailbox"))?
+        assert page.status == 404u16
+    }
+}

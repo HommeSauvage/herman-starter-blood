@@ -27,12 +27,6 @@ priv fn name_problem(name: str) -> str {
     ""
 }
 
-priv fn password_problem(password: str) -> str {
-    if password.len() < 8u64 { return "Password must be at least 8 characters." }
-    if password.len() > 256u64 { return "Password must be 256 characters or fewer." }
-    ""
-}
-
 /// Practical email check: single @, non-empty local and dotted domain, no spaces or controls.
 priv fn valid_email(email: str) -> bool {
     if email.len() < 3u64 || email.len() > 254u64 { return false }
@@ -81,65 +75,167 @@ priv fn password_matches(password: str, password_hash: str) -> bool needs { cryp
     web.auth.verify_password(password, password_hash) catch { _ => false }
 }
 
-/// Mints a fresh session, stores only its token hash, and returns the redirect with cookie.
-priv fn start_session_redirect(user_id: str, target: str) -> http.Response needs { web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
-    let entropy = app.identity.random_bytes(32u64) catch { _ => return server_error() }
-    let token = web.auth.mint_token(entropy) catch { _ => return server_error() }
-    let session_id = app.identity.new_id() catch { _ => return server_error() }
+/// Safe next target from a form's hidden `next` field, falling back to the query string.
+priv fn next_from_form(req: http.Request, pairs: [(str, str)]) -> str {
+    let raw = first_field(pairs, ["next"])
+    if raw.is_empty() { return safe_next(query_value(req, "next"), "") }
+    safe_next(raw, "")
+}
+
+/// Registration needs a delivery path in production (mail + APP_URL for a safe absolute
+/// link); local/dev may show the dev link inline.
+priv fn registration_available() -> bool needs { app.config.AppConfig } {
+    if app.config.AppConfig.dev_mode() { return true }
+    app.modules.mail.available() && !app.config.AppConfig.app_url().trim().is_empty()
+}
+
+/// Password reset needs mail delivery and, in production, an APP_URL so the emailed link
+/// cannot be derived from an attacker-controlled Host header.
+priv fn reset_available() -> bool needs { app.config.AppConfig } {
+    if !app.modules.mail.available() { return false }
+    if !app.config.AppConfig.dev_mode() && app.config.AppConfig.app_url().trim().is_empty() { return false }
+    true
+}
+
+/// Creates a fresh single-use verify token, queues the email when mail is available, and
+/// records the resend throttle. Returns the raw token (empty on failure); never logs it.
+priv fn issue_verification_for(req: http.Request, user_id: str, name: str, email: str, next_path: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let entropy = app.identity.random_bytes(32u64) catch { _ => return "" }
+    let minted = web.auth.mint_token(entropy, .{ prefix: "verify_" }) catch { _ => return "" }
+    let row_id = app.identity.new_id() catch { _ => return "" }
     let now = app.identity.now_ms()
-    let session = web.auth.Session {
-        id: session_id,
-        user_id: user_id.clone(),
-        token_hash: token.hash_hex.clone(),
-        roles: [],
-        scopes: [],
-        actor_kind: .Human,
-        created_at_ms: now,
-        expires_at_ms: now + app.identity.SESSION_TTL_MS,
-        max_expires_at_ms: now + app.identity.SESSION_MAX_TTL_MS,
+    if !create_email_verification(row_id, user_id, email, minted.hash_hex, next_path, now) { return "" }
+    throttle_record("verify_resend", user_id, now)
+    let link = absolute_link(req, "/verify-email/${minted.raw}")
+    if app.modules.mail.available() && !link.is_empty() {
+        let app_name = app.config.AppConfig.app_name()
+        let subject = "Verify your email for ${app_name}"
+        let text = "Hi ${name},\n\nConfirm your email address for ${app_name} by opening this link:\n${link}\n\nThis link expires in 24 hours and can be used once. If you did not create an account, you can ignore this email.\n"
+        if !app.modules.mail.enqueue("verify_email", email, subject, text) {
+            std.sys.Stdio.eprintln("auth: verification email enqueue failed")
+        }
     }
-    web.auth.Store.put_session(session) catch { _ => return server_error() }
-    match web.http.session_cookie_header(token.raw, app.config.AppConfig.cookie_options()) {
+    minted.raw
+}
+
+/// Creates a single-use reset token, queues the reset mail when available, records the
+/// request throttle, and returns the absolute link (shown inline only in dev mode).
+priv fn issue_reset_for(req: http.Request, account: app.identity.User) -> str needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let entropy = app.identity.random_bytes(32u64) catch { _ => return "" }
+    let minted = web.auth.mint_token(entropy, .{ prefix: "reset_" }) catch { _ => return "" }
+    let reset_id = app.identity.new_id() catch { _ => return "" }
+    let now = app.identity.now_ms()
+    if !create_password_reset(reset_id, account.id, minted.hash_hex, now) { return "" }
+    throttle_record("reset_request", account.id, now)
+    let link = absolute_link(req, "/reset-password/${minted.raw}")
+    if link.is_empty() { return "" }
+    let app_name = app.config.AppConfig.app_name()
+    let subject = "Reset your ${app_name} password"
+    let text = "Hi ${account.name},\n\nWe received a request to reset your password. Open this link to choose a new one:\n${link}\n\nThis link expires in 30 minutes and can be used once. If you did not request a password reset, you can ignore this email.\n"
+    if app.modules.mail.available() {
+        if !app.modules.mail.enqueue("password_reset", account.email, subject, text) {
+            std.sys.Stdio.eprintln("auth: password reset email enqueue failed")
+        }
+    }
+    if app.config.AppConfig.dev_mode() {
+        std.sys.Stdio.eprintln("auth: password reset link for ${account.email}: ${link}")
+    }
+    link
+}
+
+/// Mints a fresh session for `user_id`, revoking any session presented with this request
+/// (login / 2FA completion / email-change rotation), records trusted-proxy IP + user agent
+/// metadata, and returns the redirect with the HttpOnly session cookie.
+priv fn start_session_redirect(req: http.Request, user_id: str, target: str) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let old_id = match app.identity.current_principal(req) {
+        .Some(principal) => principal.session_id.clone(),
+        .None => "".clone(),
+    }
+    let issued: Result<app.identity.SessionIssue, web.auth.Error> = try { app.identity.rotate_session(req, user_id, old_id)? }
+    let issue = match issued {
+        .Ok(value) => value,
+        .Err(_) => return server_error(),
+    }
+    match web.http.session_cookie_header(issue.token_raw, app.config.AppConfig.cookie_options()) {
         .Some(header) => web.http.see_other(target).with_header("Set-Cookie", header),
         .None => server_error(),
     }
 }
 
+/// Session completion after a 2FA challenge: rotates the session cookie and clears bw_2fa.
+priv fn start_session_and_clear_two_factor(req: http.Request, user_id: str, target: str) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let resp = start_session_redirect(req, user_id, target)
+    if resp.status != 303u16 { return resp }
+    clear_two_factor_cookie(resp)
+}
+
 // --- sign in ------------------------------------------------------------------------
 
 priv fn handle_login_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
-    if app.identity.signed_in(req) { return web.http.see_other("/dashboard") }
-    login_page(req, "", "", 200u16)
+    let next_path = safe_next(query_value(req, "next"), "")
+    if app.identity.signed_in(req) {
+        if next_path.is_empty() { return web.http.see_other("/dashboard") }
+        return web.http.see_other(next_path)
+    }
+    login_page(req, "", "", 200u16, next_path)
 }
 
 priv fn handle_login_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
-    if !web.http.check_csrf(req, "", app.config.AppConfig.trust_forwarded_host()) { return forbidden_response() }
+    if !csrf_ok(req) { return forbidden_response() }
     let pairs = form_pairs(req)
     let email_raw = field(pairs, "email")
     let password = field(pairs, "password")
+    let next_path = next_from_form(req, pairs)
     let email = app.identity.normalize_email(email_raw)
     if email.is_empty() || password.is_empty() {
-        return login_page(req, email_raw, "Enter your email and password.", 200u16)
+        return login_page(req, email_raw, "Enter your email and password.", 200u16, next_path)
     }
     let now = app.identity.now_ms()
-    if login_throttled(email, now) {
-        return login_page(req, email_raw, "Too many failed sign-in attempts. Wait a few minutes and try again.", 429u16)
+    let ip_key = rate_ip(req)
+    let global_fail_key = rate_global("login_fail")
+    if rate_blocked("login_global", global_fail_key.clone(), 500, 600_000i64, now) || rate_blocked("login_ip", ip_key.clone(), 20, 600_000i64, now) || rate_blocked("login_ip_all", ip_key.clone(), 60, 600_000i64, now) || login_throttled(email.clone(), now) {
+        audit_event(req, "".clone(), "login_throttled", "throttled")
+        return login_page(req, email_raw, "Too many failed sign-in attempts. Wait a few minutes and try again.", 429u16, next_path)
     }
+    let _ = rate_hit("login_ip_all", ip_key.clone(), 60, 600_000i64, now)
     let user = app.identity.find_user_by_email(email)
     match user {
         .None => {
             // Spend the same Argon2id work as a real verification to blunt timing-based email discovery.
             let _ = hash_new_password("invalid-password-placeholder")
-            record_login_failure(email, now)
-            login_page(req, email_raw, "Invalid email or password.", 200u16)
+            record_login_failure(email.clone(), now)
+            rate_record("login_ip", ip_key.clone(), now)
+            rate_record("login_global", global_fail_key.clone(), now)
+            audit_event(req, "".clone(), "login_failure", "fail")
+            login_page(req, email_raw, "Invalid email or password.", 200u16, next_path)
         },
         .Some(account) => {
             if !password_matches(password, account.password_hash) {
-                record_login_failure(email, now)
-                return login_page(req, email_raw, "Invalid email or password.", 200u16)
+                record_login_failure(email.clone(), now)
+                rate_record("login_ip", ip_key.clone(), now)
+                rate_record("login_global", global_fail_key.clone(), now)
+                audit_event(req, account.id.clone(), "login_failure", "fail")
+                return login_page(req, email_raw, "Invalid email or password.", 200u16, next_path)
             }
             clear_login_failures(email)
-            start_session_redirect(account.id, "/dashboard")
+            if two_factor_enabled(account.id) {
+                audit_event(req, account.id.clone(), "two_factor_challenge", "ok")
+                let entropy = app.identity.random_bytes(32u64) catch { _ => return server_error() }
+                let minted = web.auth.mint_token(entropy, .{ prefix: "2fa_" }) catch { _ => return server_error() }
+                let challenge_id = app.identity.new_id() catch { _ => return server_error() }
+                if !create_two_factor_challenge(challenge_id, account.id, minted.hash_hex, next_path, now) { return server_error() }
+                match web.http.session_cookie_header(minted.raw, two_factor_cookie_options()) {
+                    .Some(header) => web.http.see_other("/two-factor-challenge").with_header("Set-Cookie", header),
+                    .None => server_error(),
+                }
+            } else if account.email_verified_at <= 0i64 {
+                audit_event(req, account.id.clone(), "login_success", "ok")
+                let target = if next_path.is_empty() { "/verify-email" } else { "/verify-email?next=${web.percent_encode(next_path)}" }
+                start_session_redirect(req, account.id, target)
+            } else {
+                audit_event(req, account.id.clone(), "login_success", "ok")
+                start_session_redirect(req, account.id, if next_path.is_empty() { "/dashboard" } else { next_path })
+            }
         },
     }
 }
@@ -147,35 +243,55 @@ priv fn handle_login_post(req: http.Request) -> http.Response needs { sql.Db, we
 // --- registration -------------------------------------------------------------------
 
 priv fn handle_register_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
-    if app.identity.signed_in(req) { return web.http.see_other("/dashboard") }
-    register_page("", "", "", 200u16)
+    let next_path = safe_next(query_value(req, "next"), "")
+    if app.identity.signed_in(req) {
+        if next_path.is_empty() { return web.http.see_other("/dashboard") }
+        return web.http.see_other(next_path)
+    }
+    if !registration_available() { return register_disabled_page() }
+    register_page("", "", "", 200u16, next_path)
 }
 
-priv fn handle_register_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
-    if !web.http.check_csrf(req, "", app.config.AppConfig.trust_forwarded_host()) { return forbidden_response() }
+priv fn handle_register_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
+    if !csrf_ok(req) { return forbidden_response() }
     let pairs = form_pairs(req)
     let name_raw = field(pairs, "name")
     let email_raw = field(pairs, "email")
     let password = field(pairs, "password")
+    let next_path = next_from_form(req, pairs)
+    if !registration_available() { return register_disabled_page() }
+    let rate_now = app.identity.now_ms()
+    let ip_key = rate_ip(req)
+    if rate_hit("register_ip", ip_key, 10, 600_000i64, rate_now) || rate_hit("register_global", rate_global("register"), 200, 600_000i64, rate_now) {
+        audit_event(req, "".clone(), "register", "throttled")
+        return register_page(name_raw, email_raw, "Too many attempts. Wait a few minutes and try again.", 429u16, next_path)
+    }
     let name = name_raw.trim().clone()
     let email = app.identity.normalize_email(email_raw)
     let problem = name_problem(name)
-    if !problem.is_empty() { return register_page(name_raw, email_raw, problem, 200u16) }
-    if !valid_email(email) { return register_page(name_raw, email_raw, "Enter a valid email address.", 200u16) }
-    let pw_problem = password_problem(password)
-    if !pw_problem.is_empty() { return register_page(name_raw, email_raw, pw_problem, 200u16) }
+    if !problem.is_empty() { return register_page(name_raw, email_raw, problem, 200u16, next_path) }
+    if !valid_email(email) { return register_page(name_raw, email_raw, "Enter a valid email address.", 200u16, next_path) }
+    let pw_problem = password_problem(password, name.clone(), email.clone())
+    if !pw_problem.is_empty() { return register_page(name_raw, email_raw, pw_problem, 200u16, next_path) }
     if app.identity.find_user_by_email(email) is .Some(_) {
-        return register_page(name_raw, email_raw, "An account with this email already exists. Try signing in instead.", 200u16)
+        return register_page(name_raw, email_raw, "An account with this email already exists. Try signing in instead.", 200u16, next_path)
     }
     let password_hash = match hash_new_password(password) { .Some(h) => h, .None => return server_error() }
     let id = app.identity.new_id() catch { _ => return server_error() }
     let now = app.identity.now_ms()
     let created = insert_user(id, name, email, password_hash, 0i64, now) catch {
-        sql.Error.UniqueViolation => return register_page(name_raw, email_raw, "An account with this email already exists. Try signing in instead.", 200u16),
+        sql.Error.UniqueViolation => return register_page(name_raw, email_raw, "An account with this email already exists. Try signing in instead.", 200u16, next_path),
         _ => return server_error(),
     }
     if created <= 0i64 { return server_error() }
-    start_session_redirect(id, "/dashboard")
+    audit_event(req, id.clone(), "register", "ok")
+    let token_raw = issue_verification_for(req, id, name, email, next_path.clone())
+    let target = if app.config.AppConfig.dev_mode() && !token_raw.is_empty() {
+        "/verify-email?sent=1&dev=${token_raw}${next_fragment(next_path)}"
+    } else {
+        "/verify-email?sent=1${next_fragment(next_path)}"
+    }
+    start_session_redirect(req, id, target)
 }
 
 // --- logout -------------------------------------------------------------------------
@@ -187,15 +303,16 @@ priv fn handle_logout_post(req: http.Request) -> http.Response needs { sql.Db, w
         .Err(resp) => {
             if resp.status == 303u16 { with_cleared_cookie(move resp) } else { resp }
         },
-        .Ok(_account) => {
+        .Ok(account) => {
             match app.identity.current_principal(req) {
                 .Some(principal) => {
                     if !principal.session_id.is_empty() {
-                        let _ = web.auth.Store.delete_session(principal.session_id) catch { _ => false }
+                        let _ = app.identity.revoke_session(account.id.clone(), principal.session_id.clone())
                     }
                 },
                 .None => {},
             }
+            audit_event(req, account.id.clone(), "logout", "ok")
             with_cleared_cookie(web.http.see_other("/login"))
         },
     }
@@ -204,12 +321,14 @@ priv fn handle_logout_post(req: http.Request) -> http.Response needs { sql.Db, w
 // --- dashboard ----------------------------------------------------------------------
 
 priv fn handle_dashboard_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
-    match app.identity.guard(req) {
+    match app.identity.guard_verified(req) {
         .Err(resp) => resp,
         .Ok(account) => {
             let now = app.identity.now_ms()
             let sessions = count_active_sessions(account.id, now)
-            dashboard_page(account, sessions, now)
+            let two_factor_on = two_factor_enabled(account.id)
+            let show_verified = query_flag(req, "verified", "1")
+            dashboard_page(account, sessions, now, two_factor_on, show_verified)
         },
     }
 }
@@ -223,7 +342,7 @@ priv fn handle_profile_get(req: http.Request) -> http.Response needs { sql.Db, w
     }
 }
 
-priv fn handle_profile_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+priv fn handle_profile_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
     match app.identity.guard(req) {
         .Err(resp) => resp,
         .Ok(account) => {
@@ -240,12 +359,30 @@ priv fn handle_profile_post(req: http.Request) -> http.Response needs { sql.Db, 
                     return profile_page(req, account, name_raw, email_raw, "That email address is already in use.", 200u16)
                 }
             }
-            let verified = if email == account.email { account.email_verified_at } else { 0i64 }
+            let email_changed = email != account.email
+            if email_changed && !registration_available() {
+                return profile_page(req, account, name_raw, email_raw, "Changing your email address is unavailable because email delivery is not configured.", 200u16)
+            }
+            let verified = if email_changed { 0i64 } else { account.email_verified_at }
             let updated = update_user_profile(account.id, name, email, verified) catch {
                 sql.Error.UniqueViolation => return profile_page(req, account, name_raw, email_raw, "That email address is already in use.", 200u16),
                 _ => return server_error(),
             }
             if updated <= 0i64 { return server_error() }
+            if email_changed {
+                purge_email_verifications(account.id)
+                purge_two_factor_challenges(account.id)
+                let token_raw = issue_verification_for(req, account.id, name, email.clone(), "")
+                notify_security_alert(req, account.id, "email_changed", "Your email address was changed", "The email address on your account was changed to ${email}. If you did not make this change, reset your password immediately and contact the site administrator.", "/settings/security")
+                let target = if app.config.AppConfig.dev_mode() && !token_raw.is_empty() {
+                    "/verify-email?sent=1&dev=${token_raw}"
+                } else {
+                    "/verify-email?sent=1"
+                }
+                // Rotate on email change and sign out every other session.
+                let _ = app.identity.revoke_user_sessions(account.id.clone())
+                return start_session_redirect(req, account.id, target)
+            }
             web.http.see_other("/settings/profile?saved=1")
         },
     }
@@ -254,18 +391,20 @@ priv fn handle_profile_post(req: http.Request) -> http.Response needs { sql.Db, 
 // --- security settings --------------------------------------------------------------
 
 priv fn handle_security_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
-    match app.identity.guard(req) {
+    match app.identity.guard_verified(req) {
         .Err(resp) => resp,
         .Ok(account) => {
             let now = app.identity.now_ms()
             let sessions = count_active_sessions(account.id, now)
-            security_page(req, account, sessions, "", 200u16)
+            let two_factor_on = two_factor_enabled(account.id)
+            let recovery_left = if two_factor_on { count_unused_recovery_codes(account.id) } else { 0i64 }
+            security_page(req, account, sessions, two_factor_on, recovery_left, "", 200u16)
         },
     }
 }
 
 priv fn handle_security_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
-    match app.identity.guard(req) {
+    match app.identity.guard_verified(req) {
         .Err(resp) => resp,
         .Ok(account) => {
             let pairs = form_pairs(req)
@@ -274,27 +413,43 @@ priv fn handle_security_post(req: http.Request) -> http.Response needs { sql.Db,
             let confirm = first_field(pairs, ["confirm_password", "password_confirmation"])
             let now = app.identity.now_ms()
             let sessions = count_active_sessions(account.id, now)
-            if current.is_empty() { return security_page(req, account, sessions, "Enter your current password.", 200u16) }
-            let problem = password_problem(new_password)
-            if !problem.is_empty() { return security_page(req, account, sessions, problem, 200u16) }
-            if !confirm.is_empty() && confirm != new_password { return security_page(req, account, sessions, "New passwords do not match.", 200u16) }
-            if !password_matches(current, account.password_hash) { return security_page(req, account, sessions, "Your current password is incorrect.", 200u16) }
+            let two_factor_on = two_factor_enabled(account.id)
+            let recovery_left = if two_factor_on { count_unused_recovery_codes(account.id) } else { 0i64 }
+            let pw_fail_key = rate_subject("password_change", account.id.clone())
+            if rate_blocked("password_change_fail", pw_fail_key.clone(), 10, 900_000i64, now) {
+                audit_event(req, account.id.clone(), "password_change_failed", "throttled")
+                return security_page(req, account, sessions, two_factor_on, recovery_left, "Too many failed password attempts. Wait a few minutes and try again.", 429u16)
+            }
+            if current.is_empty() { return security_page(req, account, sessions, two_factor_on, recovery_left, "Enter your current password.", 200u16) }
+            let problem = password_problem(new_password, account.name.clone(), account.email.clone())
+            if !problem.is_empty() { return security_page(req, account, sessions, two_factor_on, recovery_left, problem, 200u16) }
+            if !confirm.is_empty() && confirm != new_password { return security_page(req, account, sessions, two_factor_on, recovery_left, "New passwords do not match.", 200u16) }
+            if !password_matches(current, account.password_hash) {
+                rate_record("password_change_fail", pw_fail_key.clone(), now)
+                audit_event(req, account.id.clone(), "password_change_failed", "fail")
+                return security_page(req, account, sessions, two_factor_on, recovery_left, "Your current password is incorrect.", 200u16)
+            }
+            if password_matches(new_password, account.password_hash) { return security_page(req, account, sessions, two_factor_on, recovery_left, "Choose a new password that is different from your current one.", 200u16) }
             let password_hash = match hash_new_password(new_password) { .Some(h) => h, .None => return server_error() }
             let updated = update_user_password(account.id, password_hash) catch { _ => return server_error() }
             if updated <= 0i64 { return server_error() }
             // Revoke every existing session, then issue a fresh one for this browser.
-            let _ = web.auth.Store.delete_user_sessions(account.id) catch { _ => return server_error() }
+            let _ = app.identity.revoke_user_sessions(account.id.clone())
+            purge_two_factor_challenges(account.id)
             clear_login_failures(account.email)
-            start_session_redirect(account.id, "/settings/security?password_changed=1")
+            rate_clear("password_change_fail", pw_fail_key.clone())
+            notify_security_alert(req, account.id, "password_changed", "Your password was changed", "Your account password was changed and all other sessions were signed out. If you did not make this change, reset your password immediately.", "/settings/security")
+            start_session_redirect(req, account.id, "/settings/security?password_changed=1")
         },
     }
 }
 
 priv fn handle_sign_out_all_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
-    match app.identity.guard(req) {
+    match app.identity.guard_verified(req) {
         .Err(resp) => resp,
         .Ok(account) => {
-            let _ = web.auth.Store.delete_user_sessions(account.id) catch { _ => return server_error() }
+            let _ = app.identity.revoke_user_sessions(account.id.clone())
+            audit_event(req, account.id.clone(), "sign_out_all", "ok")
             with_cleared_cookie(web.http.see_other("/login"))
         },
     }
@@ -304,37 +459,40 @@ priv fn handle_sign_out_all_post(req: http.Request) -> http.Response needs { sql
 
 priv fn handle_forgot_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
     if app.identity.signed_in(req) { return web.http.see_other("/dashboard") }
-    if !app.config.AppConfig.dev_mode() { return forgot_unavailable_page() }
+    if !reset_available() { return forgot_unavailable_page() }
     forgot_page("", "", "", "", 200u16)
 }
 
-priv fn issue_reset_link(email: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
-    if !app.config.AppConfig.dev_mode() { return "" }
-    let .Some(account) = app.identity.find_user_by_email(email) else { return "" }
-    let entropy = app.identity.random_bytes(32u64) catch { _ => return "" }
-    let minted = web.auth.mint_token(entropy, .{ prefix: "reset_" }) catch { _ => return "" }
-    let reset_id = app.identity.new_id() catch { _ => return "" }
-    let now = app.identity.now_ms()
-    if !create_password_reset(reset_id, account.id, minted.hash_hex, now) { return "" }
-    let path = "/reset-password/${minted.raw}"
-    let base = app.config.AppConfig.app_url().trim().clone()
-    let link = if base.is_empty() { path } else { "${base}${path}" }
-    std.sys.Stdio.eprintln("auth: password reset link for ${account.email}: ${link}")
-    link
-}
-
 priv fn handle_forgot_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
-    if !web.http.check_csrf(req, "", app.config.AppConfig.trust_forwarded_host()) { return forbidden_response() }
-    if !app.config.AppConfig.dev_mode() { return forgot_unavailable_page() }
+    if !csrf_ok(req) { return forbidden_response() }
+    if !reset_available() { return forgot_unavailable_page() }
     let pairs = form_pairs(req)
     let email_raw = field(pairs, "email")
     let email = app.identity.normalize_email(email_raw)
     if !valid_email(email) {
         return forgot_page(email_raw, "Enter a valid email address.", "", "", 200u16)
     }
-    let link = issue_reset_link(email)
+    let rate_now = app.identity.now_ms()
+    let ip_key = rate_ip(req)
+    let email_key = rate_email(email.clone())
+    if rate_hit("forgot_ip", ip_key, 10, 900_000i64, rate_now) || rate_hit("forgot_email", email_key, 5, 900_000i64, rate_now) {
+        audit_event(req, "".clone(), "password_reset_requested", "throttled")
+        return forgot_page(email_raw, "", "Too many reset requests. Wait a few minutes and try again.", "", 429u16)
+    }
     let info = "If an account exists for that email, a password reset link has been prepared."
-    forgot_page(email_raw, "", info, link, 200u16)
+    let now = rate_now
+    let dev_link = ""
+    match app.identity.find_user_by_email(email) {
+        .Some(account) => {
+            if !throttle_recent("reset_request", account.id, RESEND_WINDOW_MS, now) {
+                audit_event(req, account.id.clone(), "password_reset_requested", "ok")
+                let link = issue_reset_for(req, account)
+                if app.config.AppConfig.dev_mode() { dev_link = link }
+            }
+        },
+        .None => {},
+    }
+    forgot_page(email_raw, "", info, dev_link, 200u16)
 }
 
 priv fn handle_reset_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
@@ -349,35 +507,42 @@ priv fn handle_reset_get(req: http.Request) -> http.Response needs { sql.Db, std
 }
 
 priv fn handle_reset_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
-    if !web.http.check_csrf(req, "", app.config.AppConfig.trust_forwarded_host()) { return forbidden_response() }
+    if !csrf_ok(req) { return forbidden_response() }
     let token = req.param(0u64) ?? ""
     if token.is_empty() { return reset_invalid_page() }
     let token_hash = web.auth.hash_token(token)
     let now = app.identity.now_ms()
+    let ip_key = rate_ip(req)
+    let token_key = rate_subject("reset_token", token_hash.clone())
+    if rate_hit("reset_ip", ip_key, 10, 900_000i64, now) || rate_hit("reset_token", token_key, 5, 900_000i64, now) {
+        return too_many_page()
+    }
     match find_password_reset(token_hash, now) {
         .None => reset_invalid_page(),
         .Some(reset) => {
             let pairs = form_pairs(req)
             let password = first_field(pairs, ["password", "new_password"])
             let confirm = first_field(pairs, ["confirm_password", "password_confirmation"])
-            let problem = password_problem(password)
-            if !problem.is_empty() { return reset_page(token, problem, 200u16) }
             if !confirm.is_empty() && confirm != password { return reset_page(token, "Passwords do not match.", 200u16) }
             match app.identity.find_user_by_id(reset.user_id) {
                 .None => reset_invalid_page(),
                 .Some(account) => {
+                    let problem = password_problem(password, account.name.clone(), account.email.clone())
+                    if !problem.is_empty() { return reset_page(token, problem, 200u16) }
+                    if password_matches(password, account.password_hash) { return reset_page(token, "Choose a new password that is different from your current one.", 200u16) }
                     let password_hash = match hash_new_password(password) { .Some(h) => h, .None => return server_error() }
                     let consumed = consume_password_reset(reset.id, now) catch { _ => return server_error() }
                     if consumed <= 0i64 { return reset_invalid_page() }
                     let updated = update_user_password(account.id, password_hash) catch { _ => return server_error() }
                     if updated <= 0i64 { return server_error() }
                     purge_password_resets(account.id)
-                    let _ = web.auth.Store.delete_user_sessions(account.id) catch { _ => return server_error() }
+                    purge_two_factor_challenges(account.id)
+                    let _ = app.identity.revoke_user_sessions(account.id.clone())
                     clear_login_failures(account.email)
-                    web.http.see_other("/login?reset=1")
+                    notify_security_alert(req, account.id, "password_changed", "Your password was reset", "Your account password was reset with an email reset link, and all sessions were signed out. If you did not do this, contact the site administrator immediately.", "/settings/security")
+                    with_cleared_cookie(web.http.see_other("/login?reset=1"))
                 },
             }
         },
     }
 }
-

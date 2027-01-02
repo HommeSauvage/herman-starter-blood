@@ -1,0 +1,255 @@
+/// Notes module tests: team filter, search, counts, empty states, pagination, and query-string
+/// preservation across pager links.
+namespace tests.modules.notes
+
+test "list filters by team and search, with counts and filtered empty states" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        insert_user("u_bob", "Bob", "bob@example.com")?
+        insert_user("u_carol", "Carol", "carol@example.com")?
+        let alice = sign_in("u_alice", 81u8)?
+        let bob = sign_in("u_bob", 82u8)?
+        let carol = sign_in("u_carol", 83u8)?
+        make_team("team_alpha", "Team Alpha", "u_alice")?
+        add_team_member("team_alpha", "u_bob", "member")?
+        make_team("team_beta", "Team Beta", "u_carol")?
+
+        // Alice: 3 personal + 2 Team Alpha; Bob: 1 personal + 1 Team Alpha; Carol: 1 Team Beta.
+        let r1 = http.Call.execute(req_post_form("/notes", alice, form_body("Alpha plan", "budget notes")))?
+        assert r1.status == 303u16
+        let r2 = http.Call.execute(req_post_form("/notes", alice, form_body("Beta plan", "has a needle in the body")))?
+        assert r2.status == 303u16
+        let r3 = http.Call.execute(req_post_form("/notes", alice, form_body("Gamma memo", "misc")))?
+        assert r3.status == 303u16
+        let r4 = http.Call.execute(req_post_form("/notes", alice, form_body_team("Team needle", "shared needle", "team_alpha")))?
+        assert r4.status == 303u16
+        let r5 = http.Call.execute(req_post_form("/notes", bob, form_body_team("Sprint review", "other", "team_alpha")))?
+        assert r5.status == 303u16
+        let r6 = http.Call.execute(req_post_form("/notes", bob, form_body("Bob private needle", "hidden")))?
+        assert r6.status == 303u16
+        let r7 = http.Call.execute(req_post_form("/notes", carol, form_body_team("Carol secret needle", "hidden", "team_beta")))?
+        assert r7.status == 303u16
+
+        // All: own personal + current team notes, with team badges, authors, and counts.
+        let all = http.Call.execute(req_get("/notes", alice))?
+        assert all.status == 200u16
+        let all_html = all.text()?
+        assert all_html.contains("5 notes")
+        assert all_html.contains("Alpha plan")
+        assert all_html.contains("Beta plan")
+        assert all_html.contains("Gamma memo")
+        assert all_html.contains("Team needle")
+        assert all_html.contains("Sprint review")
+        assert all_html.contains("Team Alpha")
+        assert all_html.contains("Personal")
+        assert all_html.contains("Alice")
+        assert all_html.contains("Bob")
+        assert !all_html.contains("Bob private needle")
+        assert !all_html.contains("Carol secret needle")
+        assert all_html.contains("Personal</option>")
+        assert all_html.contains("Team Alpha</option>")
+        assert !all_html.contains("Team Beta")
+
+        // Team filter: Personal and one team.
+        let personal = http.Call.execute(req_get("/notes?team=personal", alice))?
+        assert personal.status == 200u16
+        let personal_html = personal.text()?
+        assert personal_html.contains("3 notes")
+        assert personal_html.contains("Alpha plan")
+        assert personal_html.contains("Beta plan")
+        assert personal_html.contains("Gamma memo")
+        assert !personal_html.contains("Team needle")
+        assert !personal_html.contains("Sprint review")
+        let only_alpha = http.Call.execute(req_get("/notes?team=team_alpha", alice))?
+        assert only_alpha.status == 200u16
+        let alpha_html = only_alpha.text()?
+        assert alpha_html.contains("2 notes")
+        assert alpha_html.contains("Team needle")
+        assert alpha_html.contains("Sprint review")
+        assert alpha_html.contains("Team Alpha")
+        assert !alpha_html.contains("Alpha plan")
+
+        // A non-member team filter is not offered and falls back to All with a notice.
+        let beta = http.Call.execute(req_get("/notes?team=team_beta", alice))?
+        assert beta.status == 200u16
+        let beta_html = beta.text()?
+        assert beta_html.contains("That team is no longer available. Showing all notes.")
+        assert beta_html.contains("5 notes")
+        assert beta_html.contains("Alpha plan")
+        assert !beta_html.contains("Team Beta")
+        assert !beta_html.contains("Carol secret needle")
+
+        // Search matches title or body, case-insensitively, and never widens visibility.
+        let search = http.Call.execute(req_get("/notes?q=needle", alice))?
+        assert search.status == 200u16
+        let search_html = search.text()?
+        assert search_html.contains("2 notes")
+        assert search_html.contains("Beta plan")
+        assert search_html.contains("Team needle")
+        assert !search_html.contains("Alpha plan")
+        assert !search_html.contains("Gamma memo")
+        assert !search_html.contains("Sprint review")
+        assert !search_html.contains("Bob private needle")
+        assert !search_html.contains("Carol secret needle")
+        let upper = http.Call.execute(req_get("/notes?q=NEEDLE", alice))?
+        let upper_html = upper.text()?
+        assert upper_html.contains("2 notes")
+        assert upper_html.contains("Beta plan")
+        assert upper_html.contains("Team needle")
+        let body_search = http.Call.execute(req_get("/notes?q=budget", alice))?
+        let body_search_html = body_search.text()?
+        assert body_search_html.contains("1 note")
+        assert body_search_html.contains("Alpha plan")
+        assert !body_search_html.contains("Beta plan")
+        let trimmed = http.Call.execute(req_get("/notes?q=+needle+", alice))?
+        assert (trimmed.text()?).contains("2 notes")
+
+        // Combined team + search filter.
+        let combined = http.Call.execute(req_get("/notes?team=team_alpha&q=needle", alice))?
+        assert combined.status == 200u16
+        let combined_html = combined.text()?
+        assert combined_html.contains("1 note")
+        assert combined_html.contains("Team needle")
+        assert !combined_html.contains("Beta plan")
+        assert !combined_html.contains("Sprint review")
+
+        // Filtered empty state: no rows, no count, Clear filters CTA, form stays visible.
+        let none = http.Call.execute(req_get("/notes?team=team_alpha&q=absent", alice))?
+        assert none.status == 200u16
+        let none_html = none.text()?
+        assert none_html.contains("No notes match")
+        assert none_html.contains("Clear filters")
+        assert none_html.contains("Apply filters")
+        assert !none_html.contains("Alpha plan")
+        assert !none_html.contains("1 note")
+
+        // Bob's search only reaches his own personal note + Team Alpha notes.
+        let bob_search = http.Call.execute(req_get("/notes?q=needle", bob))?
+        let bob_search_html = bob_search.text()?
+        assert bob_search_html.contains("2 notes")
+        assert bob_search_html.contains("Team needle")
+        assert bob_search_html.contains("Bob private needle")
+        assert !bob_search_html.contains("Beta plan")
+        let bob_personal = http.Call.execute(req_get("/notes?team=personal", bob))?
+        let bob_personal_html = bob_personal.text()?
+        assert bob_personal_html.contains("1 note")
+        assert bob_personal_html.contains("Bob private needle")
+        assert !bob_personal_html.contains("Team needle")
+
+        // Carol sees only her Team Beta note.
+        let carol_all = http.Call.execute(req_get("/notes", carol))?
+        let carol_html = carol_all.text()?
+        assert carol_html.contains("1 note")
+        assert carol_html.contains("Carol secret needle")
+        assert carol_html.contains("Team Beta")
+        assert !carol_html.contains("Alpha plan")
+    }
+}
+
+test "list paginates ten per page and preserves team and search query strings" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_pager", "Pager", "pager@example.com")?
+        let token = sign_in("u_pager", 91u8)?
+        // 12 personal notes, oldest first, so newest-first pages are Note 12..03 then 02..01.
+        for i in 1u64..=12u64 {
+            let suffix = if i < 10u64 { "0${i}" } else { "${i}" }
+            let title = "Note ${suffix}"
+            let body = "Body ${suffix}"
+            let made = http.Call.execute(req_post_form("/notes", token, form_body(title, body)))?
+            assert made.status == 303u16
+        }
+        assert count_notes()? == 12i64
+
+        // Page 1: newest 10, count summary, next link.
+        let page1 = http.Call.execute(req_get("/notes", token))?
+        assert page1.status == 200u16
+        let p1_html = page1.text()?
+        assert p1_html.contains("Showing 1-10 of 12 notes")
+        assert p1_html.contains("Note 12")
+        assert p1_html.contains("Note 03")
+        assert !p1_html.contains("Note 02")
+        assert !p1_html.contains("Note 01")
+        assert p1_html.contains("href=\"/notes?page=2\"")
+        assert p1_html.contains("Page 1 of 2")
+
+        // Page 2: remaining 2 notes, previous link.
+        let page2 = http.Call.execute(req_get("/notes?page=2", token))?
+        assert page2.status == 200u16
+        let p2_html = page2.text()?
+        assert p2_html.contains("Showing 11-12 of 12 notes")
+        assert p2_html.contains("Note 02")
+        assert p2_html.contains("Note 01")
+        assert !p2_html.contains("Note 12")
+        assert p2_html.contains("href=\"/notes?page=1\"")
+        assert p2_html.contains("Page 2 of 2")
+
+        // Out-of-range and malformed page values clamp to valid pages.
+        let high = http.Call.execute(req_get("/notes?page=99", token))?
+        let high_html = high.text()?
+        assert high_html.contains("Showing 11-12 of 12 notes")
+        assert high_html.contains("Note 01")
+        assert high_html.contains("Page 2 of 2")
+        let zero = http.Call.execute(req_get("/notes?page=0", token))?
+        let zero_html = zero.text()?
+        assert zero_html.contains("Showing 1-10 of 12 notes")
+        assert zero_html.contains("Note 12")
+        let junk = http.Call.execute(req_get("/notes?page=abc", token))?
+        let junk_html = junk.text()?
+        assert junk_html.contains("Showing 1-10 of 12 notes")
+        assert junk_html.contains("Note 12")
+
+        // Team + search filters are preserved in pager links and across pages.
+        let filtered1 = http.Call.execute(req_get("/notes?team=personal&q=Note", token))?
+        assert filtered1.status == 200u16
+        let f1_html = filtered1.text()?
+        assert f1_html.contains("Showing 1-10 of 12 notes")
+        assert f1_html.contains("Note 12")
+        assert !f1_html.contains("Note 01")
+        assert f1_html.contains("href=\"/notes?team=personal&amp;q=Note&amp;page=2\"")
+        let filtered2 = http.Call.execute(req_get("/notes?team=personal&q=Note&page=2", token))?
+        assert filtered2.status == 200u16
+        let f2_html = filtered2.text()?
+        assert f2_html.contains("Showing 11-12 of 12 notes")
+        assert f2_html.contains("Note 02")
+        assert f2_html.contains("Note 01")
+        assert f2_html.contains("href=\"/notes?team=personal&amp;q=Note&amp;page=1\"")
+
+        // A search with a space survives encoding in the form value and pager base path.
+        let spaced = http.Call.execute(req_get("/notes?team=personal&q=Note+01", token))?
+        let spaced_html = spaced.text()?
+        assert spaced_html.contains("1 note")
+        assert spaced_html.contains("Note 01")
+        assert !spaced_html.contains("Note 02")
+        assert !spaced_html.contains("Page 1 of")
+        let lower = http.Call.execute(req_get("/notes?q=note+01", token))?
+        let lower_html = lower.text()?
+        assert lower_html.contains("1 note")
+        assert lower_html.contains("Note 01")
+
+        // No matches: filtered empty state, no pager.
+        let empty = http.Call.execute(req_get("/notes?q=zzz", token))?
+        assert empty.status == 200u16
+        let empty_html = empty.text()?
+        assert empty_html.contains("No notes match")
+        assert empty_html.contains("Clear filters")
+        assert !empty_html.contains("Page 1 of")
+    }
+}

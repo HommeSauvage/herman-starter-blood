@@ -1,0 +1,261 @@
+/// Outbox rows, retry schedule, transport formatting, and the delivery worker.
+namespace app.modules.mail
+
+/// Resend transactional email endpoint (HTTPS only; TLS is provided by main for work mode).
+pub const RESEND_ENDPOINT: str = "https://api.resend.com/emails"
+
+/// One row of the durable mail outbox.
+@derive(sql.Row)
+pub struct OutboxRow {
+    pub id: str
+    pub kind: str
+    pub to_email: str
+    pub subject: str
+    pub body_text: str
+    pub status: str
+    pub attempts: i64
+    pub last_error: str
+    pub created_at_ms: i64
+    pub sent_at_ms: i64
+}
+
+/// Result of one worker run: attempted = sent + failed.
+pub struct WorkReport {
+    pub attempted: u64
+    pub sent: u64
+    pub failed: u64
+}
+
+pub fn empty_report() -> WorkReport {
+    WorkReport { attempted: 0u64, sent: 0u64, failed: 0u64 }
+}
+
+// --- retry schedule ----------------------------------------------------------------
+
+/// Delay before retrying after `failed_attempts` consecutive failures: 1m, 5m, 15m, 1h.
+/// Returns 0 before the first attempt and once MAX_ATTEMPTS is exhausted.
+pub fn retry_delay_ms(failed_attempts: i64) -> i64 {
+    if failed_attempts == 1i64 { return 60_000i64 }
+    if failed_attempts == 2i64 { return 300_000i64 }
+    if failed_attempts == 3i64 { return 900_000i64 }
+    if failed_attempts == 4i64 { return 3_600_000i64 }
+    0i64
+}
+
+/// Earliest timestamp (ms since epoch) at which the next attempt is due, measured from the
+/// row's enqueue time. The outbox schema carries no next-attempt column, so the cumulative
+/// backoff window is derived from created_at_ms and the number of failed attempts.
+pub fn next_attempt_at_ms(created_at_ms: i64, failed_attempts: i64) -> i64 {
+    let capped = if failed_attempts < 0i64 { 0i64 } else if failed_attempts > 4i64 { 4i64 } else { failed_attempts }
+    let wait: i64 = 0i64
+    if capped >= 1i64 { wait += 60_000i64 }
+    if capped >= 2i64 { wait += 300_000i64 }
+    if capped >= 3i64 { wait += 900_000i64 }
+    if capped >= 4i64 { wait += 3_600_000i64 }
+    created_at_ms + wait
+}
+
+/// True when a queued row with `failed_attempts` failures is due at `now_ms`.
+pub fn due_for_attempt(created_at_ms: i64, failed_attempts: i64, now_ms: i64) -> bool {
+    if failed_attempts >= MAX_ATTEMPTS { return false }
+    if failed_attempts < 0i64 { return true }
+    now_ms >= next_attempt_at_ms(created_at_ms, failed_attempts)
+}
+
+// --- transport helpers (pure; exercised by tests without network) -------------------
+
+/// Formats the From header: `Name <addr>` when a display name is set, else the address.
+pub fn from_header(from_name: str, from_email: str) -> str {
+    let addr = from_email.trim().clone()
+    let email = if addr.is_empty() { app.config.DEFAULT_MAIL_FROM.clone() } else { addr }
+    let name = sanitize_header(from_name)
+    if name.is_empty() { email } else { "${name} <${email}>" }
+}
+
+/// Renders the full log-transport email (headers and body) printed to stderr.
+pub fn log_message(id: str, kind: str, from: str, to_email: str, subject: str, body_text: str) -> str {
+    "---- mail (log transport) ----\nFrom: ${from}\nTo: ${to_email}\nSubject: ${subject}\nX-Mail-Kind: ${kind}\nX-Mail-Id: ${id}\n\n${body_text}\n---- end mail ----"
+}
+
+@derive(std.Json)
+priv struct ResendPayload {
+    pub from: str
+    pub to: Vec<str>
+    pub subject: str
+    pub text: str
+}
+
+/// JSON request body for Resend: {"from":...,"to":[recipient],"subject":...,"text":...}.
+pub fn resend_payload(from: str, to_email: str, subject: str, body_text: str) -> str {
+    let recipients: Vec<str> = Vec.with_capacity(1u64)
+    recipients.push(to_email.clone())
+    std.json.encode(ResendPayload {
+        from: from.clone(),
+        to: recipients,
+        subject: subject.clone(),
+        text: body_text.clone(),
+    })
+}
+
+/// Collapses control characters and cuts an error/snippet to `max_len` UTF-8 bytes.
+pub fn clip_text(raw: str, max_len: u64) -> str {
+    let limit = if raw.len() > max_len { std.text.floor_char_boundary(raw, max_len) } else { raw.len() }
+    let out: Vec<u8> = []
+    for i in 0..limit {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+priv fn sanitize_header(raw: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 || b == '<' || b == '>' { continue }
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+priv fn sender_header() -> str needs { app.config.AppConfig } {
+    from_header(app.config.AppConfig.mail_from_name(), app.config.AppConfig.mail_from())
+}
+
+// --- outbox state ------------------------------------------------------------------
+
+pub fn queued_rows() -> Vec<OutboxRow> needs { sql.Db } {
+    let rows: Vec<OutboxRow> = sql"SELECT id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms FROM mail_outbox WHERE status = 'queued' AND attempts < ${MAX_ATTEMPTS} ORDER BY created_at_ms ASC, id ASC".query_as<OutboxRow>() catch { _ => [] }
+    rows
+}
+
+/// Most recent outbox rows (newest first), capped at 100 for the dev mailbox.
+pub fn recent_rows(limit: u64) -> Vec<OutboxRow> needs { sql.Db } {
+    let cap = if limit == 0u64 { 1u64 } else if limit > 100u64 { 100u64 } else { limit }
+    let lim = cap.to_i64()
+    let rows: Vec<OutboxRow> = sql"SELECT id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms FROM mail_outbox ORDER BY created_at_ms DESC, id DESC LIMIT ${lim}".query_as<OutboxRow>() catch { _ => [] }
+    rows
+}
+
+priv fn mark_sent(id: str, expected_attempts: i64, sent_at_ms: i64) -> bool needs { sql.Db } {
+    let next_attempts = expected_attempts + 1i64
+    let changed: i64 = sql"UPDATE mail_outbox SET status = 'sent', attempts = ${next_attempts}, sent_at_ms = ${sent_at_ms}, last_error = '' WHERE id = ${id} AND status = 'queued' AND attempts = ${expected_attempts}".exec() catch { _ => -1i64 }
+    changed > 0i64
+}
+
+priv fn record_failure(id: str, expected_attempts: i64, error: str) -> bool needs { sql.Db } {
+    let next_attempts = expected_attempts + 1i64
+    let new_status = if next_attempts >= MAX_ATTEMPTS { "failed".clone() } else { "queued".clone() }
+    let changed: i64 = sql"UPDATE mail_outbox SET attempts = ${next_attempts}, status = ${new_status}, last_error = ${error} WHERE id = ${id} AND status = 'queued' AND attempts = ${expected_attempts}".exec() catch { _ => -1i64 }
+    changed > 0i64
+}
+
+// --- transports --------------------------------------------------------------------
+
+/// Log transport: prints every due email in full to stderr and marks it sent.
+priv fn work_log(limit: u64) -> WorkReport needs { sql.Db, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let report = empty_report()
+    if limit == 0u64 { return report }
+    let now = app.identity.now_ms()
+    let rows = queued_rows()
+    let from = sender_header()
+    for i in 0..rows.len() {
+        if report.attempted >= limit { break }
+        let row = rows[i].clone()
+        if !due_for_attempt(row.created_at_ms, row.attempts, now) { continue }
+        let message = log_message(row.id.clone(), row.kind.clone(), from.clone(), row.to_email.clone(), row.subject.clone(), row.body_text.clone())
+        std.sys.Stdio.eprintln(message)
+        let sent_at = app.identity.now_ms()
+        if mark_sent(row.id.clone(), row.attempts, sent_at) {
+            report.sent += 1u64
+        } else {
+            report.failed += 1u64
+            std.sys.Stdio.eprintln("mail:work log delivery error: could not mark ${row.id} as sent")
+        }
+        report.attempted += 1u64
+    }
+    report
+}
+
+/// Resend transport: POSTs each due message to api.resend.com with Bearer auth.
+priv fn work_resend(limit: u64) -> WorkReport needs { http.Client, sql.Db, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let report = empty_report()
+    if limit == 0u64 { return report }
+    let api_key = app.config.AppConfig.resend_api_key()
+    if api_key.is_empty() { return report }
+    let now = app.identity.now_ms()
+    let rows = queued_rows()
+    let from = sender_header()
+    for i in 0..rows.len() {
+        if report.attempted >= limit { break }
+        let row = rows[i].clone()
+        if !due_for_attempt(row.created_at_ms, row.attempts, now) { continue }
+        let payload = resend_payload(from.clone(), row.to_email.clone(), row.subject.clone(), row.body_text.clone())
+        let result = send_resend(api_key.clone(), payload)
+        let attempted_at = app.identity.now_ms()
+        report.attempted += 1u64
+        match result {
+            .Ok(status) => {
+                if mark_sent(row.id.clone(), row.attempts, attempted_at) {
+                    report.sent += 1u64
+                    std.sys.Stdio.eprintln("mail:work resend sent id=${row.id} to=${row.to_email} status=${status}")
+                } else {
+                    report.failed += 1u64
+                    std.sys.Stdio.eprintln("mail:work resend error: could not mark ${row.id} as sent")
+                }
+            },
+            .Err(error) => {
+                let clipped = clip_text(error, 400u64)
+                let recorded = record_failure(row.id.clone(), row.attempts, clipped.clone())
+                report.failed += 1u64
+                let attempt_no = row.attempts + 1i64
+                if recorded {
+                    std.sys.Stdio.eprintln("mail:work resend failed id=${row.id} attempt=${attempt_no}/${MAX_ATTEMPTS}: ${clipped}")
+                } else {
+                    std.sys.Stdio.eprintln("mail:work resend error: could not record failure for ${row.id}: ${clipped}")
+                }
+            },
+        }
+    }
+    report
+}
+
+priv fn send_resend(api_key: str, payload: str) -> Result<u16, str> needs { http.Client } {
+    let built: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let req = http.ClientRequest.post(RESEND_ENDPOINT).with_timeout(http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 10_000u64,
+            total_ms: 20_000u64,
+            idle_ms: 10_000u64,
+        })
+        let req = req.with_bearer(api_key)?
+        let req = req.with_header("Content-Type", "application/json")?
+        req.with_text_body(payload)
+    }
+    let req = match built {
+        .Ok(r) => r,
+        .Err(_) => return .Err("invalid Resend request headers".clone()),
+    }
+    let executed: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req)? }
+    match executed {
+        .Err(err) => .Err("resend request failed: ${err.describe()}".clone()),
+        .Ok(resp) => {
+            let status = resp.status
+            if status >= 200u16 && status < 300u16 {
+                .Ok(status)
+            } else {
+                let detail = resp.text() catch { _ => "".clone() }
+                let body = clip_text(detail, 300u64)
+                if body.is_empty() {
+                    .Err("resend status ${status}".clone())
+                } else {
+                    .Err("resend status ${status}: ${body}".clone())
+                }
+            }
+        },
+    }
+}

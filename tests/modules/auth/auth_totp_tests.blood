@@ -1,0 +1,348 @@
+/// Native tests for TOTP two-factor auth: enable, login challenge, replay, recovery codes,
+/// disable, regenerate, CSRF, attempt limits, and production cookie flags.
+namespace app.tests.auth_totp
+
+const STRONG: str = "Violet-Canyon-42"
+
+test "auth two-factor enable: setup key, recovery codes shown once, hashes only, alert" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
+        let sec = app.tests.auth_support.get("/settings/security", cookie)?
+        assert sec.status == 200u16
+        let sec_html = app.tests.auth_support.body_text(sec)
+        assert sec_html.contains("Two-factor authentication")
+        assert sec_html.contains("Set up two-factor authentication")
+        assert sec_html.contains("/settings/two-factor")
+        let page = app.tests.auth_support.get("/settings/two-factor", cookie)?
+        assert page.status == 200u16
+        let html = app.tests.auth_support.body_text(page)
+        assert html.contains("Enable two-factor authentication")
+        assert html.contains("/settings/two-factor/begin")
+        let bad_begin = app.tests.auth_support.post("/settings/two-factor/begin", app.tests.auth_support.form_of_password_only("Wrong-Pass-99"), cookie)?
+        assert bad_begin.status == 200u16
+        assert app.tests.auth_support.body_text(bad_begin).contains("current password is incorrect")
+        let begin = app.tests.auth_support.post("/settings/two-factor/begin", "", cookie)?
+        assert begin.status == 303u16
+        assert app.tests.auth_support.location_of(begin) == "/settings/two-factor?setup=1"
+        let setup = app.tests.auth_support.get("/settings/two-factor?setup=1", cookie)?
+        assert setup.status == 200u16
+        let setup_html = app.tests.auth_support.body_text(setup)
+        let secret = app.tests.auth_support.totp_secret_from_html(setup_html)
+        assert secret.len() == 32u64
+        assert setup_html.contains("otpauth://totp/")
+        assert setup_html.contains("id=\"totp-uri\"")
+        let wrong = app.tests.auth_support.wrong_totp_code(secret)
+        let bad = app.tests.auth_support.post("/settings/two-factor/enable", app.tests.auth_support.form_of_code(wrong), cookie)?
+        assert bad.status == 200u16
+        assert app.tests.auth_support.body_text(bad).contains("valid 6-digit code")
+        assert sql"SELECT COUNT(*) AS n FROM auth_two_factor WHERE enabled = 1".scalar<i64>()? == 0i64
+        let code = app.tests.auth_support.totp_code_now(secret)
+        let enabled = app.tests.auth_support.post("/settings/two-factor/enable", app.tests.auth_support.form_of_code(code), cookie)?
+        assert enabled.status == 200u16
+        let enabled_html = app.tests.auth_support.body_text(enabled)
+        assert enabled_html.contains("Save your recovery codes")
+        let codes = app.tests.auth_support.code_values(enabled_html)
+        assert codes.len() == 10u64
+        assert codes[0u64].len() == 11u64
+        assert codes[0u64].byte(5u64) == '-'
+        assert sql"SELECT COUNT(*) AS n FROM auth_two_factor WHERE enabled = 1".scalar<i64>()? == 1i64
+        assert sql"SELECT COUNT(*) AS n FROM auth_recovery_codes".scalar<i64>()? == 10i64
+        let stored_hash: str = sql"SELECT code_hash FROM auth_recovery_codes LIMIT 1".scalar<str>()?
+        assert stored_hash.len() == 64u64
+        let raw_stored: i64 = sql"SELECT COUNT(*) AS n FROM auth_recovery_codes WHERE code_hash = ${codes[0u64]}".scalar<i64>()?
+        assert raw_stored == 0i64
+        assert app.tests.auth_support.security_notification_count("alice@example.com", "two_factor_enabled") == 1i64
+        // Recovery codes are shown once and never again; the secret is not re-displayed.
+        let again = app.tests.auth_support.get("/settings/two-factor", cookie)?
+        assert again.status == 200u16
+        let again_html = app.tests.auth_support.body_text(again)
+        assert again_html.contains("Enabled")
+        assert again_html.contains("Recovery codes remaining: 10 of 10")
+        assert again_html.contains("Disable two-factor authentication")
+        assert !again_html.contains(codes[0u64])
+        assert !again_html.contains(codes[9u64])
+        assert !again_html.contains(secret)
+        let sec2 = app.tests.auth_support.get("/settings/security", cookie)?
+        assert sec2.status == 200u16
+        let sec2_html = app.tests.auth_support.body_text(sec2)
+        assert sec2_html.contains("Enabled")
+        assert sec2_html.contains("Manage two-factor authentication")
+        assert sec2_html.contains("Recovery codes remaining: 10 of 10")
+    }
+}
+
+test "auth 2FA login challenge: HttpOnly bw_2fa cookie, TOTP verify, replay rejected" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
+        let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
+        assert fixture.codes.len() == 10u64
+        assert app.tests.auth_support.location_of(app.tests.auth_support.post("/logout", "", cookie)?) == "/login"
+        let login = app.tests.auth_support.login("alice@example.com", STRONG)?
+        assert login.status == 303u16
+        assert app.tests.auth_support.location_of(login) == "/two-factor-challenge"
+        let sets = app.tests.auth_support.set_cookies(login)
+        assert sets.len() == 1u64
+        let twofa_set = sets[0u64]
+        assert twofa_set.starts_with("bw_2fa=2fa_")
+        assert twofa_set.contains("; Path=/")
+        assert twofa_set.contains("; Max-Age=600")
+        assert twofa_set.contains("; HttpOnly")
+        assert twofa_set.contains("; SameSite=Lax")
+        assert !twofa_set.contains("bw_session")
+        let challenge_cookie = app.tests.auth_support.cookie_of(login)
+        assert challenge_cookie.starts_with("bw_2fa=2fa_")
+        assert sql"SELECT COUNT(*) AS n FROM auth_sessions".scalar<i64>()? == 0i64
+        let page = app.tests.auth_support.get("/two-factor-challenge", challenge_cookie)?
+        assert page.status == 200u16
+        let page_html = app.tests.auth_support.body_text(page)
+        assert page_html.contains("Two-factor authentication")
+        assert page_html.contains("alice@example.com")
+        assert page_html.contains("Cancel sign-in")
+        let wrong = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(app.tests.auth_support.wrong_totp_code(fixture.secret)), challenge_cookie)?
+        assert wrong.status == 200u16
+        assert app.tests.auth_support.body_text(wrong).contains("Invalid authentication or recovery code")
+        assert (app.tests.auth_support.get("/dashboard", "")?).status == 303u16
+        let code = app.tests.auth_support.totp_code_now(fixture.secret)
+        let ok = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(code), challenge_cookie)?
+        assert ok.status == 303u16
+        assert app.tests.auth_support.location_of(ok) == "/dashboard"
+        assert app.tests.auth_support.has_cleared_cookie(ok, "bw_2fa")
+        let session = app.tests.auth_support.cookie_of(ok)
+        assert session.starts_with("bw_session=sess_")
+        assert (app.tests.auth_support.get("/dashboard", session)?).status == 200u16
+        assert sql"SELECT COUNT(*) AS n FROM auth_sessions".scalar<i64>()? == 1i64
+        assert (app.tests.auth_support.get("/two-factor-challenge", challenge_cookie)?).status == 303u16
+        // Replay prevention: the same step code is rejected on a fresh challenge.
+        assert (app.tests.auth_support.post("/logout", "", session)?).status == 303u16
+        let login2 = app.tests.auth_support.login("alice@example.com", STRONG)?
+        let challenge2 = app.tests.auth_support.cookie_of(login2)
+        let replay = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(code), challenge2)?
+        assert replay.status == 200u16
+        assert app.tests.auth_support.body_text(replay).contains("Invalid authentication or recovery code")
+        assert (app.tests.auth_support.get("/dashboard", "")?).status == 303u16
+        // A new step window (simulated) accepts a fresh code on the same challenge.
+        app.tests.auth_support.reset_last_used_step("alice@example.com")
+        let fresh = app.tests.auth_support.totp_code_now(fixture.secret)
+        let ok2 = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(fresh), challenge2)?
+        assert ok2.status == 303u16
+        assert app.tests.auth_support.location_of(ok2) == "/dashboard"
+        assert (app.tests.auth_support.get("/dashboard", app.tests.auth_support.cookie_of(ok2))?).status == 200u16
+    }
+}
+
+test "auth 2FA recovery codes are single-use and accepted instead of TOTP" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
+        let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
+        assert fixture.codes.len() == 10u64
+        assert (app.tests.auth_support.post("/logout", "", cookie)?).status == 303u16
+        let login = app.tests.auth_support.login("alice@example.com", STRONG)?
+        let challenge = app.tests.auth_support.cookie_of(login)
+        let first = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(fixture.codes[0u64]), challenge)?
+        assert first.status == 303u16
+        assert app.tests.auth_support.location_of(first) == "/dashboard"
+        let session = app.tests.auth_support.cookie_of(first)
+        assert (app.tests.auth_support.get("/dashboard", session)?).status == 200u16
+        let unused: i64 = sql"SELECT COUNT(*) AS n FROM auth_recovery_codes WHERE used_at_ms = 0".scalar<i64>()?
+        assert unused == 9i64
+        // Reusing the same recovery code fails, but the same challenge accepts another code.
+        assert (app.tests.auth_support.post("/logout", "", session)?).status == 303u16
+        let login2 = app.tests.auth_support.login("alice@example.com", STRONG)?
+        let challenge2 = app.tests.auth_support.cookie_of(login2)
+        let reused = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(fixture.codes[0u64]), challenge2)?
+        assert reused.status == 200u16
+        assert app.tests.auth_support.body_text(reused).contains("Invalid authentication or recovery code")
+        let second = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(fixture.codes[1u64]), challenge2)?
+        assert second.status == 303u16
+        assert app.tests.auth_support.location_of(second) == "/dashboard"
+        let unused2: i64 = sql"SELECT COUNT(*) AS n FROM auth_recovery_codes WHERE used_at_ms = 0".scalar<i64>()?
+        assert unused2 == 8i64
+    }
+}
+
+test "auth 2FA challenge expiry, max five attempts, cancel, and CSRF" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
+        let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
+        assert (app.tests.auth_support.post("/logout", "", cookie)?).status == 303u16
+        let wrong = app.tests.auth_support.wrong_totp_code(fixture.secret)
+        // CSRF is checked before any attempt count changes.
+        let login = app.tests.auth_support.login("alice@example.com", STRONG)?
+        let c1 = app.tests.auth_support.cookie_of(login)
+        assert (app.tests.auth_support.post_no_origin("/two-factor-challenge", app.tests.auth_support.form_of_code(app.tests.auth_support.totp_code_now(fixture.secret)), c1)?).status == 403u16
+        // Cancel via GET clears the challenge and cookie.
+        let cancel = app.tests.auth_support.get("/two-factor-challenge/cancel", c1)?
+        assert cancel.status == 303u16
+        assert app.tests.auth_support.location_of(cancel) == "/login"
+        assert app.tests.auth_support.has_cleared_cookie(cancel, "bw_2fa")
+        assert (app.tests.auth_support.get("/two-factor-challenge", c1)?).status == 303u16
+        // Cancel via POST cancel=1.
+        let login2 = app.tests.auth_support.login("alice@example.com", STRONG)?
+        let c2 = app.tests.auth_support.cookie_of(login2)
+        let cancel2 = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_cancel(), c2)?
+        assert cancel2.status == 303u16
+        assert app.tests.auth_support.location_of(cancel2) == "/login"
+        assert (app.tests.auth_support.get("/two-factor-challenge", c2)?).status == 303u16
+        // Expired challenge is cleared and refused.
+        let login3 = app.tests.auth_support.login("alice@example.com", STRONG)?
+        let c3 = app.tests.auth_support.cookie_of(login3)
+        app.tests.auth_support.expire_challenges("alice@example.com")
+        assert (app.tests.auth_support.get("/two-factor-challenge", c3)?).status == 303u16
+        // Five wrong attempts lock the challenge; the fifth redirects to /login?challenge=locked.
+        let login4 = app.tests.auth_support.login("alice@example.com", STRONG)?
+        let c4 = app.tests.auth_support.cookie_of(login4)
+        for i in 0..4u64 {
+            let bad = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(wrong.clone()), c4)?
+            assert bad.status == 200u16
+        }
+        let fifth = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(wrong.clone()), c4)?
+        assert fifth.status == 303u16
+        assert app.tests.auth_support.location_of(fifth) == "/login?challenge=locked"
+        assert app.tests.auth_support.has_cleared_cookie(fifth, "bw_2fa")
+        let after = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(app.tests.auth_support.totp_code_now(fixture.secret)), c4)?
+        assert after.status == 303u16
+        assert app.tests.auth_support.location_of(after) == "/login"
+        let locked_page = app.tests.auth_support.get("/login?challenge=locked", "")?
+        assert locked_page.status == 200u16
+        assert app.tests.auth_support.body_text(locked_page).contains("Too many verification attempts")
+        // A fresh login still works with a valid code.
+        let login5 = app.tests.auth_support.login("alice@example.com", STRONG)?
+        let c5 = app.tests.auth_support.cookie_of(login5)
+        let ok = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(app.tests.auth_support.totp_code_now(fixture.secret)), c5)?
+        assert ok.status == 303u16
+        assert app.tests.auth_support.location_of(ok) == "/dashboard"
+    }
+}
+
+test "auth 2FA disable requires password and code, disables the second factor, and alerts" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
+        let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
+        assert fixture.codes.len() == 10u64
+        for path in ["/settings/two-factor/begin", "/settings/two-factor/enable", "/settings/two-factor/disable", "/settings/two-factor/recovery-codes"] {
+            let csrf = app.tests.auth_support.post_no_origin(path, "", cookie)?
+            assert csrf.status == 403u16
+        }
+        assert sql"SELECT COUNT(*) AS n FROM auth_two_factor WHERE enabled = 1".scalar<i64>()? == 1i64
+        let bad_pw = app.tests.auth_support.post("/settings/two-factor/disable", app.tests.auth_support.form_of_two_factor("Wrong-Pass-99", app.tests.auth_support.totp_code_now(fixture.secret)), cookie)?
+        assert bad_pw.status == 200u16
+        assert app.tests.auth_support.body_text(bad_pw).contains("current password is incorrect")
+        let bad_code = app.tests.auth_support.post("/settings/two-factor/disable", app.tests.auth_support.form_of_two_factor(STRONG, app.tests.auth_support.wrong_totp_code(fixture.secret)), cookie)?
+        assert bad_code.status == 200u16
+        assert app.tests.auth_support.body_text(bad_code).contains("valid authentication or recovery code")
+        assert sql"SELECT COUNT(*) AS n FROM auth_two_factor WHERE enabled = 1".scalar<i64>()? == 1i64
+        let ok = app.tests.auth_support.post("/settings/two-factor/disable", app.tests.auth_support.form_of_two_factor(STRONG, app.tests.auth_support.totp_code_now(fixture.secret)), cookie)?
+        assert ok.status == 303u16
+        assert app.tests.auth_support.location_of(ok) == "/settings/two-factor?disabled=1"
+        assert sql"SELECT COUNT(*) AS n FROM auth_two_factor".scalar<i64>()? == 0i64
+        assert sql"SELECT COUNT(*) AS n FROM auth_recovery_codes".scalar<i64>()? == 0i64
+        assert app.tests.auth_support.security_notification_count("alice@example.com", "two_factor_disabled") == 1i64
+        let page = app.tests.auth_support.get("/settings/two-factor?disabled=1", cookie)?
+        assert page.status == 200u16
+        let html = app.tests.auth_support.body_text(page)
+        assert html.contains("Two-factor authentication has been disabled")
+        assert html.contains("Enable two-factor authentication")
+        assert (app.tests.auth_support.post("/logout", "", cookie)?).status == 303u16
+        let login = app.tests.auth_support.login("alice@example.com", STRONG)?
+        assert login.status == 303u16
+        assert app.tests.auth_support.location_of(login) == "/dashboard"
+    }
+}
+
+test "auth recovery-code regeneration replaces old codes and alerts" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
+        let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
+        let old_codes = fixture.codes
+        assert old_codes.len() == 10u64
+        let bad_pw = app.tests.auth_support.post("/settings/two-factor/recovery-codes", app.tests.auth_support.form_of_two_factor("Wrong-Pass-99", app.tests.auth_support.totp_code_now(fixture.secret)), cookie)?
+        assert bad_pw.status == 200u16
+        assert app.tests.auth_support.body_text(bad_pw).contains("current password is incorrect")
+        let bad_code = app.tests.auth_support.post("/settings/two-factor/recovery-codes", app.tests.auth_support.form_of_two_factor(STRONG, app.tests.auth_support.wrong_totp_code(fixture.secret)), cookie)?
+        assert bad_code.status == 200u16
+        assert app.tests.auth_support.body_text(bad_code).contains("valid authentication or recovery code")
+        let regen = app.tests.auth_support.post("/settings/two-factor/recovery-codes", app.tests.auth_support.form_of_two_factor(STRONG, app.tests.auth_support.totp_code_now(fixture.secret)), cookie)?
+        assert regen.status == 200u16
+        let regen_html = app.tests.auth_support.body_text(regen)
+        assert regen_html.contains("New recovery codes")
+        let new_codes = app.tests.auth_support.code_values(regen_html)
+        assert new_codes.len() == 10u64
+        assert new_codes[0u64] != old_codes[0u64]
+        assert sql"SELECT COUNT(*) AS n FROM auth_recovery_codes".scalar<i64>()? == 10i64
+        assert app.tests.auth_support.security_notification_count("alice@example.com", "recovery_codes_regenerated") == 1i64
+        assert (app.tests.auth_support.post("/logout", "", cookie)?).status == 303u16
+        let login = app.tests.auth_support.login("alice@example.com", STRONG)?
+        let challenge = app.tests.auth_support.cookie_of(login)
+        let old_login = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(old_codes[0u64]), challenge)?
+        assert old_login.status == 200u16
+        assert app.tests.auth_support.body_text(old_login).contains("Invalid authentication or recovery code")
+        let new_login = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(new_codes[0u64]), challenge)?
+        assert new_login.status == 303u16
+        assert app.tests.auth_support.location_of(new_login) == "/dashboard"
+    }
+}
+
+test "auth 2FA management failures throttle after ten attempts" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = app.tests.auth_support.register_verified_cookie("Alice", "alice@example.com", STRONG)?
+        let fixture = app.tests.auth_support.enable_two_factor_for(cookie, STRONG)?
+        assert fixture.codes.len() == 10u64
+        let code = app.tests.auth_support.totp_code_now(fixture.secret)
+        for i in 0..10u64 {
+            let failed = app.tests.auth_support.post("/settings/two-factor/recovery-codes", app.tests.auth_support.form_of_two_factor("Wrong-Pass-99", code.clone()), cookie)?
+            assert failed.status == 200u16
+        }
+        let blocked = app.tests.auth_support.post("/settings/two-factor/recovery-codes", app.tests.auth_support.form_of_two_factor(STRONG, code.clone()), cookie)?
+        assert blocked.status == 429u16
+        assert app.tests.auth_support.body_text(blocked).contains("Too many failed second-factor attempts")
+        app.tests.auth_support.age_throttles_for_email("two_factor", "alice@example.com", 600_001i64)
+        let ok = app.tests.auth_support.post("/settings/two-factor/recovery-codes", app.tests.auth_support.form_of_two_factor(STRONG, code.clone()), cookie)?
+        assert ok.status == 200u16
+        assert app.tests.auth_support.body_text(ok).contains("New recovery codes")
+    }
+}
+
+test "auth production 2FA challenge uses __Host-bw_2fa Secure cookie" {
+    let seed_env = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.prod_config()), app.routes.Site, http.Call.Loopback, std.sys.Env.Overlay(seed_env) } {
+        app.db.migrate()?
+        assert app.modules.auth.seed() == 1u64
+        let login = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert login.status == 303u16
+        let cookie = app.tests.auth_support.cookie_of(login)
+        assert cookie.starts_with("__Host-bw_session=sess_")
+        let fixture = app.tests.auth_support.enable_two_factor_for(cookie, "password123")?
+        assert fixture.codes.len() == 10u64
+        assert (app.tests.auth_support.post("/logout", "", cookie)?).status == 303u16
+        let login2 = app.tests.auth_support.login("demo@example.com", "password123")?
+        assert login2.status == 303u16
+        assert app.tests.auth_support.location_of(login2) == "/two-factor-challenge"
+        let sets = app.tests.auth_support.set_cookies(login2)
+        assert sets.len() == 1u64
+        let twofa_set = sets[0u64]
+        assert twofa_set.starts_with("__Host-bw_2fa=2fa_")
+        assert twofa_set.contains("; Secure")
+        assert twofa_set.contains("; HttpOnly")
+        assert twofa_set.contains("; Path=/")
+        assert twofa_set.contains("; Max-Age=600")
+        let challenge_cookie = app.tests.auth_support.cookie_of(login2)
+        assert challenge_cookie.starts_with("__Host-bw_2fa=2fa_")
+        let page = app.tests.auth_support.get("/two-factor-challenge", challenge_cookie)?
+        assert page.status == 200u16
+        assert app.tests.auth_support.body_text(page).contains("demo@example.com")
+        let ok = app.tests.auth_support.post("/two-factor-challenge", app.tests.auth_support.form_of_code(app.tests.auth_support.totp_code_now(fixture.secret)), challenge_cookie)?
+        assert ok.status == 303u16
+        assert app.tests.auth_support.location_of(ok) == "/dashboard"
+        assert app.tests.auth_support.has_cleared_cookie(ok, "__Host-bw_2fa")
+        let session = app.tests.auth_support.cookie_of(ok)
+        assert session.starts_with("__Host-bw_session=sess_")
+        assert (app.tests.auth_support.get("/dashboard", session)?).status == 200u16
+    }
+}

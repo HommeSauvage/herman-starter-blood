@@ -1,0 +1,120 @@
+/// Delivery layer: in-app rows + email through the mail module, with per-category preferences.
+/// Security alerts and team invitations are mandatory (ignoring opt-outs); product/team updates
+/// respect preferences. Email is only attempted when the mail module reports a configured transport.
+namespace app.modules.notifications
+
+/// In-app and (when enabled) email notification to a user. Unknown categories/kinds, empty or
+/// oversized text, and unknown users return false.
+pub fn notify(req: http.Request, user_id: str, category: str, kind: str, title: str, body: str, action_path: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let base = app.modules.mail.absolute_link(req, "")
+    notify_with_base(base, user_id, category, kind, title, body, action_path)
+}
+
+/// Request-free variant of notify() for service code and tests; links are built from base_url.
+pub fn notify_with_base(base_url: str, user_id: str, category: str, kind: str, title: str, body: str, action_path: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    deliver(base_url, user_id, category, kind, title, body, action_path, false)
+}
+
+/// Mandatory security alert: always creates the in-app row and always attempts email
+/// (regardless of preferences). Used for password, email, 2FA, and passkey changes.
+pub fn notify_security(req: http.Request, user_id: str, kind: str, title: str, body: str, action_path: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let base = app.modules.mail.absolute_link(req, "")
+    notify_security_with_base(base, user_id, kind, title, body, action_path)
+}
+
+pub fn notify_security_with_base(base_url: str, user_id: str, kind: str, title: str, body: str, action_path: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    deliver(base_url, user_id, CAT_SECURITY, kind, title, body, action_path, true)
+}
+
+/// Team invitation: always emails the invited address, and also creates an in-app notification
+/// when that address belongs to an existing account. Works for non-users too.
+pub fn notify_invite(req: http.Request, to_email: str, team_name: str, inviter_name: str, invite_path: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let base = app.modules.mail.absolute_link(req, "")
+    notify_invite_with_base(base, to_email, team_name, inviter_name, invite_path)
+}
+
+pub fn notify_invite_with_base(base_url: str, to_email: str, team_name: str, inviter_name: str, invite_path: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let email = app.identity.normalize_email(to_email)
+    if email.is_empty() || email.len() > 254u64 || email.contains(" ") { return false }
+    let team = team_name.trim().clone()
+    let inviter = inviter_name.trim().clone()
+    if team.is_empty() || team.len() > 100u64 { return false }
+    let inviter_display = if inviter.is_empty() { "A team member".clone() } else { inviter.clone() }
+    let clean_path = safe_action_path(invite_path)
+    let app_name = app.config.AppConfig.app_name()
+    let title = "You're invited to join ${team}"
+    let body = "${inviter_display} invited you to join ${team} on ${app_name}. Accept the invitation to join the team."
+    match app.identity.find_user_by_email(email.clone()) {
+        .Some(account) => deliver(base_url, account.id, CAT_TEAM, "team_invite", title, body, clean_path, true),
+        .None => {
+            if !app.modules.mail.available() { return false }
+            let email_body = compose_email(base_url, CAT_TEAM, body, clean_path)
+            app.modules.mail.enqueue("team_invite", email.clone(), title, email_body)
+        },
+    }
+}
+
+/// True when the mail module has a configured transport.
+pub fn email_available() -> bool needs { app.config.AppConfig } {
+    app.modules.mail.available()
+}
+
+/// Unread count for a user; safe on invalid/missing rows.
+pub fn unread_count(user_id: str) -> i64 needs { sql.Db } {
+    count_unread(user_id)
+}
+
+priv fn join_link(base_url: str, path: str) -> str {
+    let raw = base_url.trim().clone()
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == '/' { end -= 1u64 }
+    let base = raw[0u64..end].clone()
+    if path.is_empty() { return base }
+    if base.is_empty() { return path.clone() }
+    "${base}${path}".clone()
+}
+
+priv fn compose_email(base_url: str, category: str, body: str, action_path: str) -> str needs { app.config.AppConfig } {
+    let text = body.clone()
+    if !action_path.is_empty() {
+        let link = join_link(base_url, action_path)
+        text.push("\n\n${link}")
+    }
+    let app_name = app.config.AppConfig.app_name()
+    text.push("\n\n— ${app_name}")
+    if category != CAT_SECURITY {
+        let prefs = join_link(base_url, "/settings/notifications")
+        text.push("\nManage notification preferences: ${prefs}")
+    }
+    text
+}
+
+priv fn deliver(base_url: str, user_id: str, category: str, kind: str, title: str, body: str, action_path: str, force: bool) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    if user_id.is_empty() || !category_valid(category) || !valid_kind(kind) { return false }
+    let clean_title = title.trim().clone()
+    let clean_body = body.trim().clone()
+    if clean_title.is_empty() || clean_title.len() > TITLE_MAX { return false }
+    if clean_body.is_empty() || clean_body.len() > BODY_MAX { return false }
+    let path = safe_action_path(action_path)
+    let prefs = pref_for(user_id, category)
+    let force_all = force || category == CAT_SECURITY
+    let want_in_app = force_all || prefs.in_app_enabled
+    let want_email = force_all || prefs.email_enabled
+    if !want_in_app && !want_email { return false }
+    let .Some(account) = app.identity.find_user_by_id(user_id) else { return false }
+    let can_email = want_email && !account.email.is_empty() && app.modules.mail.available()
+    let emailed = if can_email {
+        let email_body = compose_email(base_url, category.clone(), clean_body.clone(), path.clone())
+        app.modules.mail.enqueue(kind.clone(), account.email.clone(), clean_title.clone(), email_body)
+    } else {
+        false
+    }
+    let now = app.identity.now_ms()
+    let in_app = if want_in_app {
+        let id = app.identity.new_id() catch { _ => "".clone() }
+        if id.is_empty() { false } else { insert_notification(id, user_id, category.clone(), kind.clone(), clean_title.clone(), clean_body.clone(), path.clone(), emailed, now) }
+    } else {
+        false
+    }
+    in_app || emailed
+}

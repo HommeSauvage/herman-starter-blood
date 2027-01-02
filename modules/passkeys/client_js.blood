@@ -1,0 +1,278 @@
+/// Browser JavaScript for passkey sign-in and passkey management, served from the module
+/// route GET /passkeys/client.js (Loader: classic deferred script under the Tap CSP).
+///
+/// Plain browser JavaScript only: no modules, npm, WASM, inline handlers, eval, innerHTML,
+/// regex, template literals, or dynamic HTML. It uses navigator.credentials.get/create,
+/// base64url <-> ArrayBuffer helpers, same-origin fetch with credentials, and textContent
+/// status updates in the starter alert classes. All redirects are validated local paths.
+namespace app.modules.passkeys
+
+/// The client script body, embedded in the module so the installer owns only .blood files.
+priv fn client_script() -> str {
+    """
+    (function () {
+      "use strict";
+
+      function b64urlToBuffer(value) {
+        var normalized = String(value || "").split("-").join("+").split("_").join("/");
+        while (normalized.length % 4 !== 0) { normalized += "="; }
+        var binary = atob(normalized);
+        var bytes = new Uint8Array(binary.length);
+        for (var i = 0; i < binary.length; i += 1) { bytes[i] = binary.charCodeAt(i); }
+        return bytes.buffer;
+      }
+
+      function bufferToB64url(buffer) {
+        var bytes = new Uint8Array(buffer);
+        var binary = "";
+        for (var i = 0; i < bytes.length; i += 1) { binary += String.fromCharCode(bytes[i]); }
+        var encoded = btoa(binary).split("+").join("-").split("/").join("_");
+        while (encoded.charAt(encoded.length - 1) === "=") { encoded = encoded.slice(0, -1); }
+        return encoded;
+      }
+
+      function setStatus(element, kind, message) {
+        if (!element) { return; }
+        if (!message) {
+          element.className = "";
+          element.textContent = "";
+          element.removeAttribute("role");
+          return;
+        }
+        element.className = "alert alert-" + kind;
+        element.textContent = message;
+        element.setAttribute("role", kind === "error" ? "alert" : "status");
+      }
+
+      function setBusy(button, busy, label) {
+        if (!button) { return; }
+        button.disabled = busy;
+        button.textContent = label;
+        if (busy) { button.setAttribute("aria-busy", "true"); } else { button.removeAttribute("aria-busy"); }
+      }
+
+      function localRedirect(target, fallback) {
+        if (typeof target !== "string" || target.length === 0 || target.length > 512) { return fallback; }
+        if (target.charAt(0) !== "/" || target.charAt(1) === "/") { return fallback; }
+        for (var i = 0; i < target.length; i += 1) {
+          var code = target.charCodeAt(i);
+          if (code < 32 || code === 127 || code === 92) { return fallback; }
+        }
+        return target;
+      }
+
+      function postJson(url, payload) {
+        return fetch(url, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
+          body: JSON.stringify(payload),
+        }).then(function (response) {
+          return response.json().catch(function () { return null; }).then(function (data) {
+            if (!response.ok) {
+              var message = data && typeof data.message === "string" && data.message
+                ? data.message
+                : "Something went wrong. Please try again.";
+              var error = new Error(message);
+              error.isServerError = true;
+              throw error;
+            }
+            return data || {};
+          });
+        });
+      }
+
+      function friendlyError(error, action) {
+        if (error && error.isServerError) { return error.message; }
+        var name = error && error.name ? error.name : "";
+        if (name === "NotAllowedError" || name === "AbortError") {
+          if (action === "create") { return "Passkey creation was cancelled or timed out. Try again when you are ready."; }
+          return "Passkey sign-in was cancelled, timed out, or no matching passkey was found. Try again.";
+        }
+        if (name === "InvalidStateError") { return "This device already has a passkey for this account."; }
+        if (name === "NotSupportedError") { return "This browser or device does not support passkeys."; }
+        if (name === "SecurityError") { return "Passkeys are not available at this site address. Use the site URL configured for this server."; }
+        if (action === "create") { return "Passkey creation could not be completed. Try again."; }
+        return "Passkey sign-in could not be completed. Try again or use your password.";
+      }
+
+      function credentialDescriptors(items) {
+        return (items || []).map(function (item) {
+          var entry = { type: item.type || "public-key", id: b64urlToBuffer(item.id) };
+          if (item.transports && item.transports.length) { entry.transports = item.transports; }
+          return entry;
+        });
+      }
+
+      function prepareGetOptions(options) {
+        return {
+          challenge: b64urlToBuffer(options.challenge),
+          rpId: options.rpId,
+          timeout: options.timeout,
+          userVerification: options.userVerification || "required",
+          allowCredentials: credentialDescriptors(options.allowCredentials),
+        };
+      }
+
+      function prepareCreateOptions(options) {
+        var rp = options.rp || {};
+        var user = options.user || {};
+        return {
+          challenge: b64urlToBuffer(options.challenge),
+          rp: { id: rp.id, name: rp.name },
+          user: { id: b64urlToBuffer(user.id), name: user.name, displayName: user.displayName },
+          pubKeyCredParams: options.pubKeyCredParams || [],
+          timeout: options.timeout,
+          attestation: options.attestation || "none",
+          authenticatorSelection: options.authenticatorSelection || {},
+          excludeCredentials: credentialDescriptors(options.excludeCredentials),
+        };
+      }
+
+      function assertionPayload(credential) {
+        var response = credential.response;
+        var payload = {
+          id: credential.id,
+          rawId: bufferToB64url(credential.rawId),
+          type: credential.type || "public-key",
+          response: {
+            clientDataJSON: bufferToB64url(response.clientDataJSON),
+            authenticatorData: bufferToB64url(response.authenticatorData),
+            signature: bufferToB64url(response.signature),
+          },
+        };
+        if (response.userHandle) { payload.response.userHandle = bufferToB64url(response.userHandle); }
+        return payload;
+      }
+
+      function registrationPayload(credential) {
+        var response = credential.response;
+        var transports = [];
+        if (typeof response.getTransports === "function") {
+          try { transports = response.getTransports() || []; } catch (error) { transports = []; }
+        }
+        return {
+          id: credential.id,
+          rawId: bufferToB64url(credential.rawId),
+          type: credential.type || "public-key",
+          response: {
+            clientDataJSON: bufferToB64url(response.clientDataJSON),
+            attestationObject: bufferToB64url(response.attestationObject),
+            transports: transports,
+          },
+        };
+      }
+
+      function wireSignIn() {
+        var form = document.querySelector("[data-passkey-signin-form]");
+        if (!form) { return; }
+        var status = document.querySelector("[data-passkey-signin-status]");
+        var button = form.querySelector("[data-passkey-signin-submit]");
+        var busy = false;
+        form.addEventListener("submit", function (event) {
+          event.preventDefault();
+          if (busy) { return; }
+          if (!window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.get) {
+            setStatus(status, "error", "This browser does not support passkeys. Sign in with your password instead.");
+            return;
+          }
+          var emailInput = form.querySelector("input[name='email']");
+          var email = emailInput ? emailInput.value.trim() : "";
+          busy = true;
+          setStatus(status, "info", "Follow the prompt from your browser or device to use your passkey.");
+          setBusy(button, true, "Waiting for passkey...");
+          postJson("/passkeys/sign-in/options", { email: email })
+            .then(function (options) {
+              return navigator.credentials.get({ publicKey: prepareGetOptions(options) });
+            })
+            .then(function (credential) {
+              if (!credential) { throw new Error("Passkey sign-in was cancelled."); }
+              return postJson("/passkeys/sign-in/verify", assertionPayload(credential));
+            })
+            .then(function (result) {
+              setStatus(status, "success", "Signed in. Redirecting...");
+              window.location.assign(localRedirect(result.redirect, "/dashboard"));
+            })
+            .catch(function (error) {
+              busy = false;
+              setBusy(button, false, "Sign in with passkey");
+              setStatus(status, "error", friendlyError(error, "get"));
+            });
+        });
+      }
+
+      function wireAdd() {
+        var form = document.querySelector("[data-passkey-add-form]");
+        if (!form) { return; }
+        var status = document.querySelector("[data-passkey-add-status]");
+        var button = form.querySelector("[data-passkey-add-submit]");
+        var busy = false;
+        function startAdd(event) {
+          if (event) { event.preventDefault(); }
+          if (busy) { return; }
+          if (!window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.create) {
+            setStatus(status, "error", "This browser does not support passkeys. Use a browser with WebAuthn support.");
+            return;
+          }
+          var labelInput = form.querySelector("input[name='label']");
+          var passwordInput = form.querySelector("input[name='password']");
+          var label = labelInput ? labelInput.value.trim() : "";
+          var password = passwordInput ? passwordInput.value : "";
+          if (!label) {
+            setStatus(status, "error", "Enter a name for this passkey.");
+            if (labelInput) { labelInput.focus(); }
+            return;
+          }
+          if (!password) {
+            setStatus(status, "error", "Enter your current password to add a passkey.");
+            if (passwordInput) { passwordInput.focus(); }
+            return;
+          }
+          busy = true;
+          setStatus(status, "info", "Confirm your current password and follow your device prompt to create the passkey.");
+          setBusy(button, true, "Waiting for your device...");
+          postJson("/passkeys/register/options", { label: label, password: password })
+            .then(function (options) {
+              if (passwordInput) { passwordInput.value = ""; }
+              return navigator.credentials.create({ publicKey: prepareCreateOptions(options) });
+            })
+            .then(function (credential) {
+              if (!credential) { throw new Error("Passkey creation was cancelled."); }
+              return postJson("/passkeys/register/verify", { label: label, response: registrationPayload(credential) });
+            })
+            .then(function (result) {
+              setStatus(status, "success", "Passkey added. Redirecting...");
+              window.location.assign(localRedirect(result.redirect, "/passkeys?added=1"));
+            })
+            .catch(function (error) {
+              busy = false;
+              setBusy(button, false, "Add passkey");
+              if (passwordInput) { passwordInput.value = ""; }
+              setStatus(status, "error", friendlyError(error, "create"));
+            });
+        }
+        form.addEventListener("submit", startAdd);
+        if (button) { button.addEventListener("click", startAdd); }
+      }
+
+      function boot() {
+        wireSignIn();
+        wireAdd();
+      }
+
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", boot);
+      } else {
+        boot();
+      }
+    })();
+    """
+}
+
+/// GET /passkeys/client.js: same-origin, no-store, nosniff JavaScript asset.
+priv fn handle_client_js(req: http.Request) -> http.Response {
+    http.Response.text(200u16, client_script())
+        .with_content_type("text/javascript; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}

@@ -1,0 +1,404 @@
+/// Notes module tests: team visibility/edit/delete, membership validation, orphan fallback,
+/// and destructive delete confirmation with CSRF.
+namespace tests.modules.notes
+
+test "team notes are visible to members and denied to non-members" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        insert_user("u_bob", "Bob", "bob@example.com")?
+        insert_user("u_carol", "Carol", "carol@example.com")?
+        let alice = sign_in("u_alice", 41u8)?
+        let bob = sign_in("u_bob", 42u8)?
+        let carol = sign_in("u_carol", 43u8)?
+        make_team("team_alpha", "Team Alpha", "u_alice")?
+        add_team_member("team_alpha", "u_bob", "member")?
+        make_team("team_beta", "Team Beta", "u_carol")?
+
+        // Alice creates one personal note and two Team Alpha notes.
+        let personal = http.Call.execute(req_post_form("/notes", alice, form_body("Alice personal", "Only Alice")))?
+        assert personal.status == 303u16
+        let personal_id = created_id(location_of(personal))
+        let shared = http.Call.execute(req_post_form("/notes", alice, form_body_team("Alpha shared", "Team body", "team_alpha")))?
+        assert shared.status == 303u16
+        let shared_id = created_id(location_of(shared))
+        assert stored_team_id(shared_id)? == "team_alpha"
+        assert stored_author(shared_id)? == "u_alice"
+        let disposable = http.Call.execute(req_post_form("/notes", alice, form_body_team("Alpha disposable", "Delete me", "team_alpha")))?
+        assert disposable.status == 303u16
+        let disposable_id = created_id(location_of(disposable))
+
+        // Detail shows visibility and author to a member.
+        let alice_detail = http.Call.execute(req_get("/notes/${shared_id}", alice))?
+        assert alice_detail.status == 200u16
+        let alice_html = alice_detail.text()?
+        assert alice_html.contains("Alpha shared")
+        assert alice_html.contains("Team Alpha")
+        assert alice_html.contains("Alice")
+
+        // Bob (member) sees Team Alpha notes in his list but never Alice's personal note.
+        let bob_list = http.Call.execute(req_get("/notes", bob))?
+        assert bob_list.status == 200u16
+        let bob_html = bob_list.text()?
+        assert bob_html.contains("Alpha shared")
+        assert bob_html.contains("Alpha disposable")
+        assert !bob_html.contains("Alice personal")
+
+        // Bob reads and edits the shared note; author stays Alice and team stays Alpha.
+        let bob_detail = http.Call.execute(req_get("/notes/${shared_id}", bob))?
+        assert bob_detail.status == 200u16
+        let bob_detail_html = bob_detail.text()?
+        assert bob_detail_html.contains("Alpha shared")
+        assert bob_detail_html.contains("Team Alpha")
+        assert bob_detail_html.contains("Alice")
+        let bob_update = http.Call.execute(req_post_form("/notes/${shared_id}", bob, form_body_team("Alpha updated by Bob", "Bob edit", "team_beta")))?
+        assert bob_update.status == 303u16
+        assert location_of(bob_update) == "/notes/${shared_id}?notice=updated"
+        assert stored_title(shared_id)? == "Alpha updated by Bob"
+        assert stored_body(shared_id)? == "Bob edit"
+        // Edit keeps the team fixed even when another team id is posted; author never changes.
+        assert stored_team_id(shared_id)? == "team_alpha"
+        assert stored_author(shared_id)? == "u_alice"
+        let after_edit = http.Call.execute(req_get("/notes/${shared_id}", alice))?
+        let after_edit_html = after_edit.text()?
+        assert after_edit_html.contains("Alpha updated by Bob")
+        assert after_edit_html.contains("Team Alpha")
+        assert after_edit_html.contains("Alice")
+
+        // Any current team member may delete a team note (Bob deletes Alice's disposable note).
+        let bob_confirm = http.Call.execute(req_get("/notes/${disposable_id}/delete", bob))?
+        assert bob_confirm.status == 200u16
+        let bob_confirm_html = bob_confirm.text()?
+        assert bob_confirm_html.contains("Alpha disposable")
+        assert bob_confirm_html.contains("Team Alpha")
+        let bob_delete = http.Call.execute(req_post_form("/notes/${disposable_id}/delete", bob, confirm_body()))?
+        assert bob_delete.status == 303u16
+        assert count_by_title("Alpha disposable")? == 0i64
+
+        // Carol (non-member) is denied everywhere: list, show, edit, confirm, update, delete.
+        let carol_list = http.Call.execute(req_get("/notes", carol))?
+        assert carol_list.status == 200u16
+        let carol_html = carol_list.text()?
+        assert !carol_html.contains("Alpha updated by Bob")
+        assert !carol_html.contains("Alice personal")
+        let carol_show = http.Call.execute(req_get("/notes/${shared_id}", carol))?
+        assert carol_show.status == 404u16
+        assert !(carol_show.text()?).contains("Alpha updated by Bob")
+        let carol_personal = http.Call.execute(req_get("/notes/${personal_id}", carol))?
+        assert carol_personal.status == 404u16
+        let carol_edit = http.Call.execute(req_get("/notes/${shared_id}/edit", carol))?
+        assert carol_edit.status == 404u16
+        let carol_confirm = http.Call.execute(req_get("/notes/${shared_id}/delete", carol))?
+        assert carol_confirm.status == 404u16
+        let carol_update = http.Call.execute(req_post_form("/notes/${shared_id}", carol, form_body("Carol edit", "No")))?
+        assert carol_update.status == 404u16
+        let carol_delete = http.Call.execute(req_post_form("/notes/${shared_id}/delete", carol, confirm_body()))?
+        assert carol_delete.status == 404u16
+        assert stored_title(shared_id)? == "Alpha updated by Bob"
+
+        // Bob still cannot read/update/delete Alice's personal note.
+        let bob_personal = http.Call.execute(req_get("/notes/${personal_id}", bob))?
+        assert bob_personal.status == 404u16
+        let bob_personal_update = http.Call.execute(req_post_form("/notes/${personal_id}", bob, form_body("Hijack", "No")))?
+        assert bob_personal_update.status == 404u16
+        let bob_personal_delete = http.Call.execute(req_post_form("/notes/${personal_id}/delete", bob, confirm_body()))?
+        assert bob_personal_delete.status == 404u16
+
+        // Removing Bob from the team revokes access immediately (server-side membership).
+        remove_team_member("team_alpha", "u_bob")?
+        let bob_after_removal = http.Call.execute(req_get("/notes/${shared_id}", bob))?
+        assert bob_after_removal.status == 404u16
+        let bob_edit_after = http.Call.execute(req_get("/notes/${shared_id}/edit", bob))?
+        assert bob_edit_after.status == 404u16
+        let bob_update_after = http.Call.execute(req_post_form("/notes/${shared_id}", bob, form_body("Bob later", "No")))?
+        assert bob_update_after.status == 404u16
+        let bob_list_after = http.Call.execute(req_get("/notes", bob))?
+        assert !(bob_list_after.text()?).contains("Alpha updated by Bob")
+
+        // The author still sees the team note and can delete it.
+        let alice_list = http.Call.execute(req_get("/notes", alice))?
+        let alice_list_html = alice_list.text()?
+        assert alice_list_html.contains("Alpha updated by Bob")
+        assert alice_list_html.contains("Alice personal")
+        let alice_delete = http.Call.execute(req_post_form("/notes/${shared_id}/delete", alice, confirm_body()))?
+        assert alice_delete.status == 303u16
+        assert location_of(alice_delete) == "/notes?notice=deleted"
+        assert count_by_title("Alpha updated by Bob")? == 0i64
+    }
+}
+
+test "team create validates membership and edits keep visibility fixed" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        insert_user("u_carol", "Carol", "carol@example.com")?
+        let alice = sign_in("u_alice", 51u8)?
+        make_team("team_alpha", "Team Alpha", "u_alice")?
+        make_team("team_beta", "Team Beta", "u_carol")?
+
+        // New form lists only Alice's teams and defaults to Personal visibility.
+        let new_page = http.Call.execute(req_get("/notes/new", alice))?
+        assert new_page.status == 200u16
+        let new_html = new_page.text()?
+        assert new_html.contains("name=\"team_id\"")
+        assert new_html.contains("Personal")
+        assert new_html.contains("Team Alpha")
+        assert !new_html.contains("Team Beta")
+
+        // Assigning a note to a non-member team is rejected (422) and creates nothing.
+        let denied = http.Call.execute(req_post_form("/notes", alice, form_body_team("Not mine", "Body", "team_beta")))?
+        assert denied.status == 422u16
+        let denied_html = denied.text()?
+        assert denied_html.contains("Choose a team you belong to.")
+        assert denied_html.contains("Team Alpha")
+        assert !denied_html.contains("Team Beta")
+        assert count_notes()? == 0i64
+        // Unknown or deleted team ids are rejected the same way (membership is server-side).
+        let ghost = http.Call.execute(req_post_form("/notes", alice, form_body_team("Ghost team", "Body", "team_ghost")))?
+        assert ghost.status == 422u16
+        assert count_notes()? == 0i64
+
+        // Valid team create: author is Alice, visibility is Team Alpha.
+        let created = http.Call.execute(req_post_form("/notes", alice, form_body_team("Alpha note", "Body", "team_alpha")))?
+        assert created.status == 303u16
+        let note_id = created_id(location_of(created))
+        assert stored_team_id(note_id)? == "team_alpha"
+        assert stored_author(note_id)? == "u_alice"
+        let detail = http.Call.execute(req_get("/notes/${note_id}", alice))?
+        let detail_html = detail.text()?
+        assert detail_html.contains("Team Alpha")
+        assert detail_html.contains("Alice")
+
+        // Edit page shows fixed visibility (no select) for live team notes.
+        let edit_page = http.Call.execute(req_get("/notes/${note_id}/edit", alice))?
+        assert edit_page.status == 200u16
+        let edit_html = edit_page.text()?
+        assert edit_html.contains("Visibility is fixed after creation (Team Alpha).")
+        assert edit_html.contains("Team Alpha")
+        assert edit_html.contains("Alice")
+        assert !edit_html.contains("name=\"team_id\"")
+
+        // Even after joining Team Beta, posting team_beta on update keeps the note in Alpha.
+        add_team_member("team_beta", "u_alice", "member")?
+        let update = http.Call.execute(req_post_form("/notes/${note_id}", alice, form_body_team("Alpha note v2", "Body 2", "team_beta")))?
+        assert update.status == 303u16
+        assert stored_team_id(note_id)? == "team_alpha"
+        assert stored_title(note_id)? == "Alpha note v2"
+
+        // Personal notes stay personal even when an update posts a team id.
+        let personal = http.Call.execute(req_post_form("/notes", alice, form_body("My personal", "Private")))?
+        assert personal.status == 303u16
+        let personal_id = created_id(location_of(personal))
+        let p_update = http.Call.execute(req_post_form("/notes/${personal_id}", alice, form_body_team("My personal v2", "Private 2", "team_alpha")))?
+        assert p_update.status == 303u16
+        assert stored_team_id(personal_id)? == ""
+        assert stored_title(personal_id)? == "My personal v2"
+        let p_edit = http.Call.execute(req_get("/notes/${personal_id}/edit", alice))?
+        let p_edit_html = p_edit.text()?
+        assert p_edit_html.contains("Visibility is fixed after creation (Personal).")
+        assert !p_edit_html.contains("name=\"team_id\"")
+    }
+}
+
+test "orphaned team notes fall back to the author as former team" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        insert_user("u_bob", "Bob", "bob@example.com")?
+        insert_user("u_carol", "Carol", "carol@example.com")?
+        let alice = sign_in("u_alice", 61u8)?
+        let bob = sign_in("u_bob", 62u8)?
+        let carol = sign_in("u_carol", 63u8)?
+        make_team("team_gamma", "Team Gamma", "u_alice")?
+        add_team_member("team_gamma", "u_bob", "member")?
+
+        // Alice: one personal note and one Team Gamma note; Bob: one Team Gamma note.
+        let a_personal = http.Call.execute(req_post_form("/notes", alice, form_body("Alice personal", "Private")))?
+        let a_personal_id = created_id(location_of(a_personal))
+        let a_team = http.Call.execute(req_post_form("/notes", alice, form_body_team("Gamma kickoff", "Shared plans", "team_gamma")))?
+        let a_id = created_id(location_of(a_team))
+        let b_team = http.Call.execute(req_post_form("/notes", bob, form_body_team("Bob gamma note", "Bob shared", "team_gamma")))?
+        let b_id = created_id(location_of(b_team))
+        assert count_by_team("team_gamma")? == 2i64
+
+        // Delete the team rows (as teams delete does); notes rows stay untouched.
+        delete_team_rows("team_gamma")?
+        assert count_by_team("team_gamma")? == 2i64
+
+        // Author Alice keeps her orphaned note in All and Personal, labeled Former team.
+        let alice_list = http.Call.execute(req_get("/notes", alice))?
+        assert alice_list.status == 200u16
+        let alice_html = alice_list.text()?
+        assert alice_html.contains("Gamma kickoff")
+        assert alice_html.contains("Former team")
+        assert alice_html.contains("Alice personal")
+        assert alice_html.contains("2 notes")
+        assert !alice_html.contains("Bob gamma note")
+        assert !alice_html.contains("Team Gamma")
+        let alice_personal_list = http.Call.execute(req_get("/notes?team=personal", alice))?
+        let alice_personal_html = alice_personal_list.text()?
+        assert alice_personal_html.contains("Gamma kickoff")
+        assert alice_personal_html.contains("Alice personal")
+        assert alice_personal_html.contains("2 notes")
+        let alice_detail = http.Call.execute(req_get("/notes/${a_id}", alice))?
+        assert alice_detail.status == 200u16
+        let alice_detail_html = alice_detail.text()?
+        assert alice_detail_html.contains("Gamma kickoff")
+        assert alice_detail_html.contains("Former team")
+        assert alice_detail_html.contains("Alice")
+
+        // Bob (non-author) loses access to Alice's orphan; he keeps only his own as Former team.
+        let bob_read_alice = http.Call.execute(req_get("/notes/${a_id}", bob))?
+        assert bob_read_alice.status == 404u16
+        let alice_read_bob = http.Call.execute(req_get("/notes/${b_id}", alice))?
+        assert alice_read_bob.status == 404u16
+        let bob_list = http.Call.execute(req_get("/notes", bob))?
+        assert bob_list.status == 200u16
+        let bob_html = bob_list.text()?
+        assert bob_html.contains("Bob gamma note")
+        assert bob_html.contains("Former team")
+        assert bob_html.contains("1 note")
+        assert !bob_html.contains("Gamma kickoff")
+        let carol_list = http.Call.execute(req_get("/notes", carol))?
+        assert (carol_list.text()?).contains("No notes yet")
+        assert (http.Call.execute(req_get("/notes/${a_id}", carol))?).status == 404u16
+
+        // The deleted team is not a filter option; requesting it falls back to All with a notice.
+        let fallback = http.Call.execute(req_get("/notes?team=team_gamma", alice))?
+        assert fallback.status == 200u16
+        let fallback_html = fallback.text()?
+        assert fallback_html.contains("That team is no longer available. Showing all notes.")
+        assert fallback_html.contains("Gamma kickoff")
+        assert !fallback_html.contains("Team Gamma")
+        assert !fallback_html.contains("value=\"team_gamma\"")
+        let fallback_search = http.Call.execute(req_get("/notes?team=team_gamma&q=gamma", alice))?
+        let fallback_search_html = fallback_search.text()?
+        assert fallback_search_html.contains("Gamma kickoff")
+        assert fallback_search_html.contains("1 note")
+
+        // Editing an orphan exposes a Visibility select and saving defaults it to Personal.
+        let edit_page = http.Call.execute(req_get("/notes/${a_id}/edit", alice))?
+        assert edit_page.status == 200u16
+        let edit_html = edit_page.text()?
+        assert edit_html.contains("This team no longer exists.")
+        assert edit_html.contains("Former team")
+        assert edit_html.contains("name=\"team_id\"")
+        assert edit_html.contains("Personal")
+        let moved = http.Call.execute(req_post_form("/notes/${a_id}", alice, form_body("Gamma kickoff (moved)", "Moved body")))?
+        assert moved.status == 303u16
+        assert location_of(moved) == "/notes/${a_id}?notice=updated"
+        assert stored_team_id(a_id)? == ""
+        assert stored_title(a_id)? == "Gamma kickoff (moved)"
+        let after_move = http.Call.execute(req_get("/notes/${a_id}", alice))?
+        let after_move_html = after_move.text()?
+        assert after_move_html.contains("Personal")
+        assert !after_move_html.contains("Former team")
+
+        // Bob's orphan rejects a non-member team, then can move to a team Bob belongs to.
+        let bad_move = http.Call.execute(req_post_form("/notes/${b_id}", bob, form_body_team("Bob gamma moved", "Moved", "team_ghost")))?
+        assert bad_move.status == 422u16
+        assert (bad_move.text()?).contains("Choose a team you belong to.")
+        assert stored_team_id(b_id)? == "team_gamma"
+        make_team("team_delta", "Team Delta", "u_bob")?
+        let good_move = http.Call.execute(req_post_form("/notes/${b_id}", bob, form_body_team("Bob gamma moved", "Moved", "team_delta")))?
+        assert good_move.status == 303u16
+        assert stored_team_id(b_id)? == "team_delta"
+        let bob_detail = http.Call.execute(req_get("/notes/${b_id}", bob))?
+        let bob_detail_html = bob_detail.text()?
+        assert bob_detail_html.contains("Team Delta")
+        assert !bob_detail_html.contains("Former team")
+        let alice_reads_moved = http.Call.execute(req_get("/notes/${b_id}", alice))?
+        assert alice_reads_moved.status == 404u16
+        assert stored_author(a_personal_id)? == "u_alice"
+    }
+}
+
+test "delete confirmation requires confirm=delete and CSRF" {
+    provide {
+        std.sys.Host,
+        sql.sqlite.Memory,
+        web.auth.sql.Store,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(test_config()),
+        app.routes.Site,
+        http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        insert_user("u_alice", "Alice", "alice@example.com")?
+        insert_user("u_bob", "Bob", "bob@example.com")?
+        let alice = sign_in("u_alice", 71u8)?
+        let bob = sign_in("u_bob", 72u8)?
+        make_team("team_alpha", "Team Alpha", "u_alice")?
+        add_team_member("team_alpha", "u_bob", "member")?
+        let team_note = http.Call.execute(req_post_form("/notes", alice, form_body_team("Shared to delete", "Team body", "team_alpha")))?
+        let team_id = created_id(location_of(team_note))
+        let personal_note = http.Call.execute(req_post_form("/notes", alice, form_body("Personal to delete", "Private body")))?
+        let personal_id = created_id(location_of(personal_note))
+
+        // A member sees the confirmation page; anonymous visitors are sent to /login.
+        let anon_confirm = http.Call.execute(req_get_anon("/notes/${team_id}/delete"))?
+        assert anon_confirm.status == 303u16
+        assert location_of(anon_confirm) == "/login"
+        let confirm_page = http.Call.execute(req_get("/notes/${team_id}/delete", bob))?
+        assert confirm_page.status == 200u16
+        let confirm_html = confirm_page.text()?
+        assert confirm_html.contains("Shared to delete")
+        assert confirm_html.contains("Team Alpha")
+        assert confirm_html.contains("This cannot be undone.")
+        assert confirm_html.contains("action=\"/notes/${team_id}/delete\"")
+        assert confirm_html.contains("name=\"confirm\"")
+        assert confirm_html.contains("value=\"delete\"")
+
+        // Missing or wrong confirm value: 422, nothing deleted.
+        let missing_confirm = http.Call.execute(req_post_form("/notes/${personal_id}/delete", alice, form_body("title=x", "body=y")))?
+        assert missing_confirm.status == 422u16
+        assert (missing_confirm.text()?).contains("Please confirm the deletion")
+        assert stored_title(personal_id)? == "Personal to delete"
+        let wrong_confirm = http.Call.execute(req_post_form("/notes/${personal_id}/delete", alice, "confirm=yes"))?
+        assert wrong_confirm.status == 422u16
+        assert stored_title(personal_id)? == "Personal to delete"
+
+        // CSRF: no Origin or a foreign Origin is 403 even with confirm=delete.
+        let no_origin = http.Call.execute(req_post_no_origin("/notes/${personal_id}/delete", alice, confirm_body()))?
+        assert no_origin.status == 403u16
+        assert stored_title(personal_id)? == "Personal to delete"
+        let foreign = http.Call.execute(req_post_foreign_origin("/notes/${personal_id}/delete", alice, confirm_body()))?
+        assert foreign.status == 403u16
+        assert stored_title(personal_id)? == "Personal to delete"
+
+        // Confirmed + CSRF-valid delete works for a member on a team note and for the author.
+        let team_deleted = http.Call.execute(req_post_form("/notes/${team_id}/delete", bob, confirm_body()))?
+        assert team_deleted.status == 303u16
+        assert location_of(team_deleted) == "/notes?notice=deleted"
+        assert count_by_title("Shared to delete")? == 0i64
+        assert (http.Call.execute(req_get("/notes/${team_id}/delete", bob))?).status == 404u16
+        let personal_deleted = http.Call.execute(req_post_form("/notes/${personal_id}/delete", alice, confirm_body()))?
+        assert personal_deleted.status == 303u16
+        assert count_by_title("Personal to delete")? == 0i64
+        assert count_notes()? == 0i64
+    }
+}

@@ -1,0 +1,124 @@
+/// Confirmation screens and ownership transfer handlers.
+namespace app.modules.teams
+
+priv fn handle_member_remove_confirm(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    let target_id = req.param(1u64) ?? ""
+    if target_id.is_empty() { return member_not_found() }
+    let .Some(target_role) = find_member_role(team_id, target_id) else { return member_not_found() }
+    if target_role == "owner" || target_id == team.owner_id {
+        return bad_request("Owner protected", "The team owner cannot be removed. Transfer ownership first.")
+    }
+    let leaving_self = target_id == user.id
+    let actor = app.authz.Actor.from_user(user)
+    match remove_permission_error(actor, team, target_id, target_role, leaving_self) {
+        .Some(resp) => return resp,
+        .None => {},
+    }
+    let .Some(target) = find_member_row(team_id, target_id) else { return member_not_found() }
+    render_remove_confirm(move user, team, target, leaving_self, "")
+}
+
+priv fn handle_invite_revoke_confirm(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    let actor = app.authz.Actor.from_user(user)
+    if !allowed_for_team(actor, app.authz.TEAM_REVOKE_INVITATION, team, "", "") {
+        return forbidden("Only the team owner or an admin can revoke invitations.")
+    }
+    let inv_id = req.param(1u64) ?? ""
+    let .Some(inv) = find_team_invitation(team_id, inv_id) else { return invitation_not_found() }
+    render_revoke_confirm(move user, team, inv, app.identity.now_ms(), "")
+}
+
+priv fn handle_team_transfer_confirm(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    let actor = app.authz.Actor.from_user(user)
+    if !allowed_for_team(actor, app.authz.TEAM_TRANSFER_OWNERSHIP, team, "", "") {
+        return forbidden("Only the team owner can transfer ownership.")
+    }
+    let pairs = query_pairs(req)
+    let to_raw = http.Form.get_cloned(pairs, "to") ?? ""
+    let target_id = to_raw.trim().clone()
+    if target_id.is_empty() {
+        return bad_request("Choose a member", "Pick a team member to transfer ownership to.")
+    }
+    if target_id == user.id {
+        return bad_request("Ownership unchanged", "You already own this team.")
+    }
+    let .Some(target) = find_member_row(team_id, target_id) else { return member_not_found() }
+    if target.role == "owner" || target_id == team.owner_id {
+        return bad_request("Ownership unchanged", "That member is already the owner.")
+    }
+    if !allowed_for_team(actor, app.authz.TEAM_TRANSFER_OWNERSHIP, team, target_id, target.role.clone()) {
+        return forbidden("Only the team owner can transfer ownership.")
+    }
+    render_transfer_confirm(move user, team, target, "")
+}
+
+priv fn handle_team_transfer(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let user = match app.identity.guard(req) {
+        .Ok(u) => u,
+        .Err(resp) => return resp,
+    }
+    let team_id = req.param(0u64) ?? ""
+    let .Some(team) = find_team_for(team_id, user.id) else { return team_not_found() }
+    let actor = app.authz.Actor.from_user(user)
+    if !allowed_for_team(actor, app.authz.TEAM_TRANSFER_OWNERSHIP, team, "", "") {
+        return forbidden("Only the team owner can transfer ownership.")
+    }
+    let pairs = form_pairs(req)
+    let to_raw = http.Form.get_cloned(pairs, "to") ?? ""
+    let target_id = to_raw.trim().clone()
+    if target_id.is_empty() {
+        return bad_request("Choose a member", "Pick a team member to transfer ownership to.")
+    }
+    if target_id == user.id {
+        return bad_request("Ownership unchanged", "You already own this team.")
+    }
+    let .Some(target) = find_member_row(team_id, target_id) else { return member_not_found() }
+    if target.role == "owner" || target_id == team.owner_id {
+        return bad_request("Ownership unchanged", "That member is already the owner.")
+    }
+    if !allowed_for_team(actor, app.authz.TEAM_TRANSFER_OWNERSHIP, team, target_id, target.role.clone()) {
+        return forbidden("Only the team owner can transfer ownership.")
+    }
+    let confirm = http.Form.get_cloned(pairs, "confirm") ?? ""
+    if confirm != "transfer" {
+        let resp = render_transfer_confirm(move user, team, target, "Confirm the transfer to continue.")
+        resp.status = 400u16
+        return resp
+    }
+    // Promote the target first, then demote the old owner, then move teams.owner_id. All in one
+    // transaction, so the team is never ownerless even transiently and any failure rolls back.
+    let transferred: Result<bool, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let promoted = tx.exec(sql"UPDATE team_members SET role = 'owner' WHERE team_id = ${team_id} AND user_id = ${target_id} AND role IN ('admin', 'member')")?
+            if promoted != 1i64 { return false }
+            let demoted = tx.exec(sql"UPDATE team_members SET role = 'admin' WHERE team_id = ${team_id} AND user_id = ${user.id} AND role = 'owner'")?
+            if demoted != 1i64 { return false }
+            let moved = tx.exec(sql"UPDATE teams SET owner_id = ${target_id} WHERE id = ${team_id} AND owner_id = ${user.id}")?
+            if moved != 1i64 { return false }
+            true
+        }?
+    }
+    match transferred {
+        .Ok(true) => web.http.see_other("/teams/${team_id}?notice=transferred"),
+        .Ok(false) => server_error("Ownership could not be transferred because the team changed. Refresh and try again."),
+        .Err(_) => server_error("We could not transfer ownership. Please try again."),
+    }
+}

@@ -6,7 +6,7 @@ test "team list shows only the viewer's teams with roles and member counts" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -28,14 +28,14 @@ test "team list shows only the viewer's teams with roles and member counts" {
         assert alice_html.contains("Alpha")
         assert !alice_html.contains("Beta")
         assert alice_html.contains("Owner")
-        assert alice_html.contains("<td class=\"num\">2</td>")
+        assert alice_html.contains("data-label=\"Members\">2</td>")
         let bob_list = get_as("http://app.test/teams", bob)?
         let bob_html = bob_list.text()?
         assert bob_html.contains("Alpha")
         assert bob_html.contains("Beta")
         assert bob_html.contains("Admin")
-        assert bob_html.contains("<td class=\"num\">2</td>")
-        assert bob_html.contains("<td class=\"num\">1</td>")
+        assert bob_html.contains("data-label=\"Members\">2</td>")
+        assert bob_html.contains("data-label=\"Members\">1</td>")
         let bob_alpha = get_as("http://app.test${alpha_path}", bob)?
         assert bob_alpha.status == 200u16
         let bob_alpha_html = bob_alpha.text()?
@@ -52,7 +52,7 @@ test "invitation tokens are hashed at rest and gated by the invited email" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -84,10 +84,13 @@ test "invitation tokens are hashed at rest and gated by the invited email" {
         assert role == "admin"
         let accepted: i64 = sql"SELECT accepted_at_ms FROM team_invitations WHERE team_id = ${team_id}".scalar<i64>()?
         assert accepted == 0i64
-        let with_link = get_as("http://app.test${team_path}?invited=${token}", alice)?
+        let invite_loc = invite_resp.header("Location") ?? ""
+        assert invite_loc.contains("mail=queued")
+        let with_link = get_as("http://app.test${invite_loc}", alice)?
+        assert with_link.status == 200u16
         let link_html = with_link.text()?
         assert link_html.contains("/invitations/${token}")
-        assert link_html.contains("Invitation created. Share this link")
+        assert link_html.contains("queued for delivery")
         assert link_html.contains("bob@example.com")
         let plain = get_as("http://app.test${team_path}", alice)?
         let plain_html = plain.text()?
@@ -127,7 +130,7 @@ test "accepting an email-bound invitation joins with the invited role and cannot
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -178,7 +181,7 @@ test "declining an invitation deletes it without granting membership" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -225,7 +228,7 @@ test "expired invitations are rejected and can still be revoked" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -258,7 +261,7 @@ test "expired invitations are rejected and can still be revoked" {
         assert alice_html.contains("Expired")
         let inv_id = revoke_id_from_page(alice_html, team_id)
         assert !inv_id.is_empty()
-        let revoke = post_as("http://app.test${team_path}/invitations/${inv_id}/revoke", alice, "http://app.test", "")?
+        let revoke = post_as("http://app.test${team_path}/invitations/${inv_id}/revoke", alice, "http://app.test", "confirm=yes")?
         assert revoke.status == 303u16
         assert (revoke.header("Location") ?? "") == "/teams/${team_id}?notice=revoked"
         let invites: i64 = sql"SELECT COUNT(*) FROM team_invitations".scalar<i64>()?
@@ -271,7 +274,7 @@ test "invitation validation and revocation keep pending state consistent" {
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -303,7 +306,7 @@ test "invitation validation and revocation keep pending state consistent" {
         let alice_html = alice_team.text()?
         let inv_id = revoke_id_from_page(alice_html, team_id)
         assert !inv_id.is_empty()
-        let revoke = post_as("http://app.test${team_path}/invitations/${inv_id}/revoke", alice, "http://app.test", "")?
+        let revoke = post_as("http://app.test${team_path}/invitations/${inv_id}/revoke", alice, "http://app.test", "confirm=yes")?
         assert revoke.status == 303u16
         assert (revoke.header("Location") ?? "") == "/teams/${team_id}?notice=revoked"
         let revoked_get = get_as("http://app.test/invitations/${token1}", "")?
@@ -334,7 +337,7 @@ test "admins can rename and remove, owners can delete, and deletion cleans relat
         std.sys.Host,
         sql.sqlite.Memory,
         web.auth.sql.Store,
-        crypto.Unaudited,
+        crypto.awslc.Sys, crypto.awslc.Live,
         app.config.Live(test_config()),
         app.routes.Site,
         http.Call.Loopback,
@@ -359,14 +362,14 @@ test "admins can rename and remove, owners can delete, and deletion cleans relat
         assert member_rename.status == 403u16
         let still_renamed: str = sql"SELECT name FROM teams WHERE id = ${team_id}".scalar<str>()?
         assert still_renamed == "Renamed Team"
-        let remove = post_as("http://app.test${team_path}/members/u_carol/remove", bob, "http://app.test", "")?
+        let remove = post_as("http://app.test${team_path}/members/u_carol/remove", bob, "http://app.test", "confirm=yes")?
         assert remove.status == 303u16
         assert (remove.header("Location") ?? "") == "/teams/${team_id}?notice=removed"
         let carol_team = get_as("http://app.test${team_path}", carol)?
         assert carol_team.status == 404u16
         let left_members: i64 = sql"SELECT COUNT(*) FROM team_members WHERE team_id = ${team_id}".scalar<i64>()?
         assert left_members == 2i64
-        let leave = post_as("http://app.test${team_path}/members/u_bob/remove", bob, "http://app.test", "")?
+        let leave = post_as("http://app.test${team_path}/members/u_bob/remove", bob, "http://app.test", "confirm=yes")?
         assert leave.status == 303u16
         assert (leave.header("Location") ?? "") == "/teams?notice=left"
         let bob_team = get_as("http://app.test${team_path}", bob)?
@@ -378,9 +381,9 @@ test "admins can rename and remove, owners can delete, and deletion cleans relat
         let dave_inv = invite_email(team_path, alice, "dave@example.com", "member")?
         assert dave_inv.status == 303u16
         let dave_token = invited_token(dave_inv)
-        let del = post_as("http://app.test${team_path}/delete", alice, "http://app.test", "")?
+        let del = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("Renamed Team"))?
         assert del.status == 303u16
-        assert (del.header("Location") ?? "") == "/teams?notice=deleted"
+        assert (del.header("Location") ?? "") == "/teams?deleted=1"
         let teams: i64 = sql"SELECT COUNT(*) FROM teams".scalar<i64>()?
         assert teams == 0i64
         let members: i64 = sql"SELECT COUNT(*) FROM team_members".scalar<i64>()?
@@ -391,11 +394,11 @@ test "admins can rename and remove, owners can delete, and deletion cleans relat
         assert gone_team.status == 404u16
         let gone_invite = get_as("http://app.test/invitations/${dave_token}", "")?
         assert gone_invite.status == 404u16
-        let alice_list = get_as("http://app.test/teams?notice=deleted", alice)?
+        let alice_list = get_as("http://app.test/teams?deleted=1", alice)?
         let alice_html = alice_list.text()?
         assert alice_html.contains("Team deleted.")
         assert alice_html.contains("You are not a member of any teams yet.")
-        let del_again = post_as("http://app.test${team_path}/delete", alice, "http://app.test", "")?
+        let del_again = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("Renamed Team"))?
         assert del_again.status == 404u16
     }
 }
