@@ -77,6 +77,12 @@ reset — change the demo password before exposing the app.
 `./scripts/check.sh` runs `blood check --all-errors`, `blood test --engine native`, and a fast
 build (151 native tests). `./scripts/check.sh --lint` additionally runs `blood lint` (opt-in
 and advisory: 0 errors, ~800 style warnings; not part of the default gate).
+`./scripts/check.sh` takes the starter's compiler lock for the whole gate; while iterating use
+`./scripts/check.sh --quick` (check + pure VM tests) or targeted `./scripts/blood.sh ...`
+runs. Blood's compiler is the memory-heavy part: a cold full native test peaks around 4 GB
+(warm ~2.3 GB / 4 s) and a cold fast build around 3 GB, while the compiled server runs at
+~35 MB RSS and stays flat under load. The scripts serialize heavy compiles so concurrent
+agents wait instead of multiplying that peak; see `AGENTS.md` ("Compiler memory and locking").
 `./scripts/preflight.sh` prints one line per environment fact (toolchain, DB, modules,
 mail, worker, APP_KEY, passkeys; exit 1 only on fatal issues). `./scripts/report.sh` prints one JSON line for
 agents. `./scripts/modules.sh list|validate|remove` manages installed modules locally.
@@ -145,6 +151,12 @@ installer refuses missing/unsatisfied dependencies and refuses removing a module
 installed module requires. Reinstalling/adding catalog modules requires the `blood-modules`
 installer. See `CONTRACT.txt` for the module contract and `blood-modules` skill for workflows.
 
+List pages and workers are bounded in SQL: the notes list filters, searches, counts, and
+paginates in SQL (10 rows per page, no note bodies loaded for the table), posts keeps a slim
+card projection and paginates the author manage page, and the mail worker selects only the due
+batch (see `modules/notes`, `modules/posts`, `modules/mail`). New modules should follow those
+patterns rather than loading all rows and filtering in memory.
+
 ## Layout
 
 ```
@@ -152,7 +164,7 @@ app/            core config, identity/authz, mail config, DB, routes, UI, entry
 modules/        installed source modules + tests under tests/modules/
 tests/          core and module test blocks (native Blood tests)
 public/         static assets (app.css; favicon.svg optional)
-scripts/        setup, build, check, dev, migrate, seed, work, preflight, report, modules
+scripts/        setup, build, check, dev, migrate, seed, work, preflight, report, modules, blood (locked passthrough)
 tools/          modules.blood — starter-local module manager
 .agents/skills/ agent skills for Blood development, UI, security, modules, testing, deploy, mail, notifications, authz
 docs/           architecture + recipes (feature walkthroughs)
@@ -201,3 +213,7 @@ rotation is manual; audit log is local (90-day retention); email verification do
 the session (login/2FA completion/password change/email change/passkey sign-in rotate;
 password reset revokes all; 2FA disable revokes other sessions); invitations show their link
 once (best-effort delivery); Posts Markdown is a safe subset (no raw HTML/images/tables).
+Compiler memory: a cold full native test peaks around 4 GB (warm ~2.3 GB) and a cold fast
+build around 3 GB; scripts serialize heavy compiles so only one runs at a time. The compiled
+server stays around 35 MB RSS and flat under load. See `AGENTS.md` ("Compiler memory and
+locking").

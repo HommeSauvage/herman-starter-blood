@@ -10,4 +10,7 @@ source "${SCRIPT_DIR}/common.sh"
 
 require_blood
 cd "$ROOT"
+# Deliberately no compiler lock: `blood run` of this std-only tool is a cached
+# run (warm: ~0.5s, ~11 MB RSS), not a heavy app compile, and report.sh /
+# preflight.sh call this script and must stay fast while a build is running.
 exec "$BLOOD_BIN" run tools/modules.blood -- "$@"

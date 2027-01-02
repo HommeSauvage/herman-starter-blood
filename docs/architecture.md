@@ -26,6 +26,13 @@ module; no `public/` asset).
 5. Pages are `web.http.page(head, .Static, false)`: strict CSP, no inline styles/scripts, all
    CSS in `public/app.css` (Registry & Seal tokens, light/dark).
 
+List and worker paths are bounded in SQL rather than in memory: module list pages push
+visibility, team filter, search, `COUNT(*)`, and `LIMIT/OFFSET` into SQL and select slim rows
+(no bodies), and the mail worker selects only the due batch. See `modules/notes/repo.blood`,
+`modules/posts/repo.blood`, and `modules/mail/outbox.blood`. The compiled server stays around
+35 MB RSS under load; the Blood compiler is the memory-heavy part, so heavy scripts serialize
+compiles through `target/.compiler.lock` (see `AGENTS.md`, "Compiler memory and locking").
+
 ## Services and effects
 
 Modules receive a fixed service envelope (no new services): `sql.Db`, `web.auth.Store`,

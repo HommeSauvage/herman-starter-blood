@@ -19,12 +19,12 @@ freely** for product work. Never hand-edit `app/modules.blood` or `modules.lock.
 |---|---|---|---|
 | 100–199 | `auth` | `mail`, `notifications` | Accounts/sessions, email verification, login throttling, password reset (via mail), TOTP 2FA + recovery codes, security settings, session revocation/audit, security alerts. `providesAuth: true`. Legacy 1001–1004 + new 9001–9009 (flows) + 9051–9054 (hardening); 0.2.0. |
 | 200–299 | `teams` | `notifications`, `mail` | Teams, members/roles, email-bound invitations (+queued email), ownership transfer confirm page, typed-name delete, helper API for notes, Gate policies (`policies: true`). 2001–2003; 0.2.0. |
-| 300–399 | `notes` | `teams` | Team-scoped shared notes + personal notes, All/Personal/team filters, search/pagination, author labels, "Former team" orphans, delete confirm page, Gate policies. 3001 + 9100; 0.2.0. |
-| 400–499 | `posts` | — | Public blog at `/posts` (published-only, paginated) + author drafts/publishing at `/posts/manage`, safe Markdown subset, Gate policies (`policies: true`). 4001 only; 0.2.0. |
+| 300–399 | `notes` | `teams` | Team-scoped shared notes + personal notes, All/Personal/team filters, search/pagination **in SQL** (10/page, slim list rows with no bodies), author labels, "Former team" orphans, delete confirm page, Gate policies. 3001 + 9100; 0.2.0. |
+| 400–499 | `posts` | — | Public blog at `/posts` (published-only, paginated, slim card projection) + author drafts/publishing at `/posts/manage` (paginated 10/page, summary rows without bodies), safe Markdown subset, Gate policies (`policies: true`). 4001 only; 0.2.0. |
 | 500–599 | `passkeys` | `auth`, `notifications` | WebAuthn sign-in + management (`/passkeys`, `/passkeys/sign-in`, JSON options/verify, routes 500–508), browser JS served by the module at `GET /passkeys/client.js` (no `public/` asset); migrations 9301–9304 (rate-limit tables); 0.2.0; Gate policies (`PasskeyPolicy`: VIEW/UPDATE/DELETE, kind `passkey`); alerts passkey_added/renamed/removed; production requires `APP_URL`. |
 | 600–699 | `uploads` | `auth` | **Paused / catalog-only, not installed** (if ever delivered: 0.2.0, migrations 6001+). Safe image library at `/media`; stores under `DATABASE_PATH` parent + `/uploads`. |
 | 700–799 | `notifications` | `mail` | In-app inbox (`/notifications`, open/read/read-all, paginated) + preferences (`/settings/notifications`) + email channel; exports `notify`, `notify_security`, `notify_invite`, `unread_count`, `email_available` (+ `*_with_base`). 7001/7002; 0.2.0. |
-| 800–899 | `mail` | — | Outbox + worker (`worker: true`), transports `log`/`resend`, retries/backoff, dev mailbox `GET /dev/mailbox` (non-production only). No nav item. 8001; 0.2.0. |
+| 800–899 | `mail` | — | Outbox + worker (`worker: true`) loading only the due batch in SQL, transports `log`/`resend`, retries/backoff, dev mailbox `GET /dev/mailbox` (non-production only). No nav item. 8001; 0.2.0. |
 
 Dependency graph: `mail` ← `notifications` ← `auth`, `teams`; `auth` + `notifications` ←
 `passkeys`; `teams` ← `notes`; `posts` independent; `uploads` ← `auth`. Installing requires dependencies already installed
@@ -32,6 +32,35 @@ and satisfying the version range; removing refuses while another installed modul
 (even with `--force`); upgrades that would break a dependent are refused. Registry order is
 deterministic: routeBase ascending (id tie-break); ranges never overlap. Module removal keeps
 DB data/tables (no destructive migration).
+
+## Memory and scaling (what "light modules" means here)
+
+The compiled app is small (server ~35 MB RSS, flat under load); the Blood compiler and data
+volume are what grow. Follow these patterns so modules stay bounded:
+
+- **Lists are SQL-scoped.** Push visibility, team filter, search, `COUNT(*)`, and
+  `LIMIT/OFFSET` into SQL; load only the page's rows. Select slim list columns (never full
+  bodies/HTML), resolve labels with JOINs, and avoid per-row queries or policy checks in render
+  loops. Reference: `modules/notes/repo.blood` + `listing.blood` (10/page, own/team/orphan
+  visibility mirrored from `policy.blood`), plus `modules/posts` (`PostCard`, `PostSummary`,
+  manage pagination). Search uses `instr(lower(title), ${needle}) > 0` with an ASCII-lowercased
+  needle so `%`/`_` stay literal and SQLite ASCII folding matches `std.text.ascii_lower_str`.
+- **Workers fetch a batch, not the outbox.** Put the due predicate and `LIMIT` in SQL, claim
+  rows before delivery, and keep payloads per row bounded. Reference:
+  `modules/mail/outbox.blood`. Audit/inbox lists are also capped (50/20 per page).
+- **Keep row types honest.** Separate `PostCard`/`PostSummary` from the full `Post`; a list row
+  should not carry a 20 KB body it never renders. Normalize large submitted bodies in one
+  pass (`Vec<u8>` with capacity) rather than chained `replace` copies.
+- **Clone ladder from the guide:** parameters borrow; use `.clone()` only when storing or
+  returning an owner; `get_view` borrows, `move` transfers, `Vec.with_capacity` for known
+  sizes. Passkeys ceremonies show `move`/borrow cleanup (and the compiler enforces it).
+- **Teams** list members/invitations/teams without pagination (constant queries per page, no
+  long bodies); paginate if a team can grow large. Auth audit and notifications inbox are
+  bounded; the remaining risk is per-page rendering of very large lists.
+- **Compiler cost:** a module edit triggers the full compiler (cold test ~4 GB); run heavy
+  `blood` commands through `scripts/blood.sh` / `scripts/check.sh` so compiles serialize, and
+  keep pure tests in core files (VM ~0.7 GB) when they don't need the app graph. See
+  `blood-testing`.
 
 ## Starter-local manager (`scripts/modules.sh`)
 

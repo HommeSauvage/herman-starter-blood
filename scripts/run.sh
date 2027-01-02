@@ -12,6 +12,9 @@ Usage: scripts/run.sh [serve|migrate|seed] [options] [-- app args...]
 Run the compiled starter at target/app. When target/app is missing, a fast
 build (--opt 0) is made first; --build forces a fast rebuild.
 
+Building takes the starter's per-checkout compiler lock; if another check or
+build is compiling, this waits (BLOOD_COMPILER_LOCK_TIMEOUT, default 900s).
+
 Modes:
   serve     Start the HTTP server (default)
   migrate   Apply database migrations, then exit

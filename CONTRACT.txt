@@ -19,6 +19,11 @@ Toolchain (use this exact env for every Blood command):
   blood build app.main -o target/app --opt 0
   # scripts/common.sh resolves the same toolchain / package cache; scripts fail with a
   # clear message when blood 0.0.30 is missing.
+  # Heavy compiler calls in scripts/* take one per-checkout kernel lock
+  # (target/.compiler.lock; lockf on macOS, util-linux flock on Linux) and wait with a
+  # visible [blood] message (override BLOOD_COMPILER_LOCK_FILE to share across copies).
+  # Do not run bare blood test/build concurrently: use
+  # scripts/check.sh or scripts/blood.sh. Cold full test ~4 GB, warm ~2.3 GB, server ~35 MB.
   # wasm-ld only for optional WASM builds (not required by the default path):
   BLOOD_WASM_LD=/Users/aladdin/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld
 
@@ -80,7 +85,8 @@ STARTER ARCHITECTURE (v1)
   tests/core_tests.blood tests/authz_tests.blood tests/modules/<id>/*.blood.
   tools/modules.blood + scripts/modules.sh   starter-local module manager.
   scripts/             setup, build, check, dev, migrate, seed, work, preflight, report,
-                       modules, toolchain, common, run.
+                       modules, toolchain, common, run, blood (locked passthrough),
+                       lib/compiler-lock.sh.
   herman.yaml          deploy declaration (build/runtime/databases/schedules strict schema).
   Dockerfile           multi-stage production image (AWS-LC FFI build, pinned Blood 0.0.30).
 
@@ -412,7 +418,8 @@ MAIL (installable module; routeBase 800; requires nothing; worker: true; 0.2.0)
   ROUTE_LIMIT 100, MIGRATION_VERSION 8001, MAX_ATTEMPTS 5.
 - Migration 8001: mail_outbox (id TEXT PK, kind, to_email, subject, body_text, status
   DEFAULT 'queued', attempts, last_error, created_at_ms, sent_at_ms). Statuses: queued, sent,
-  failed. Retry backoff 1m, 5m, 15m, 1h; max 5 attempts; log transport prints full message
+  failed. Retry backoff 1m, 5m, 15m, 1h; max 5 attempts; the worker selects only the due
+  batch in SQL (predicate + LIMIT), never the whole outbox; log transport prints full message
   to stderr and marks sent; resend POSTs JSON {from,to,subject,text} to
   https://api.resend.com/emails with Bearer RESEND_API_KEY; 2xx -> sent; errors recorded in
   last_error; none/unknown leaves rows queued.
@@ -574,6 +581,10 @@ AUTH HARDENING (auth module + auth-security-eng + core)
   author/visibility labels; deleted teams show "Former team" (author keeps access; editing
   can clear to Personal); permissions through register_policies on app.modules.gate()
   (viewAny/view/create/update/delete); seed = 2 personal + 1 shared in Demo Team.
+  Listing/search/count/pagination run in SQL (LIMIT/OFFSET, 10/page): visibility mirrors
+  the policy (own personal + current-team + own orphaned), search uses literal
+  instr(lower(title/body), needle), page rows are slim (id/title/updated/labels, no body) and
+  labels come from JOINs (no per-row policy/team queries); detail/edit/delete still use policy.
 - Passkeys (0.2.0, requires auth ^0.2.0 + notifications ^0.2.0, policies: true, migrations
   9301-9304 = passkeys_signin_attempts, passkeys_option_events + indexes): route ids 500-508:
   GET /passkeys/sign-in (500), POST /passkeys/sign-in/options (501), POST
@@ -608,7 +619,9 @@ AUTH HARDENING (auth module + auth-security-eng + core)
   /posts/{id}, GET /posts/{id}/delete (confirmation page) + POST /posts/{id}/delete
   (confirm=delete). Author/manage routes use guard_verified; Gate policies (kind "post":
   VIEW_ANY/VIEW/CREATE/UPDATE/DELETE) enforce author/verified rules; public reads are
-  published-only. Safe Markdown subset (headings render as h2-h6 so the post title is the
+  published-only. Public cards use PostCard (body selected only when excerpt is empty); the
+  author manage page is paginated 10/page and uses PostSummary (no body/excerpt). Safe
+  Markdown subset (headings render as h2-h6 so the post title is the
   page's only h1; levels 5-6 clamp to h6); mobile-stacked manage table; the manage view
   hides Edit/Delete per row when Gate denies, matching the server re-check.
 
@@ -616,8 +629,11 @@ DELIVERY / TESTING FLOW
 -----------------------
 1. Copy starter to a private scratch workspace (re-copy app/ if core changes).
 2. Develop under modules/<id>/ + tests/modules/<id>/; do not edit app/modules.blood by hand.
-3. Run blood check --all-errors, blood test --engine native, blood build app.main -o
-   target/app --opt 0; run ./scripts/preflight.sh and ./scripts/report.sh.
+3. Run ./scripts/check.sh (full gate: blood check --all-errors, blood test --engine native,
+   blood build app.main -o target/app --opt 0; holds the compiler lock for the whole gate),
+   or ./scripts/blood.sh for targeted/test commands. Do not run bare blood test/build
+   concurrently (cold full test ~4 GB; warm ~2.3 GB). Run ./scripts/preflight.sh and
+   ./scripts/report.sh.
 4. Run the server on a unique port (APP_ENV=local, isolated --db, captured PID), exercise
    real forms with curl and a matching Origin header (e.g. http://127.0.0.1:18081). For mail:
    trigger flow, run ./target/app work --db ..., inspect /dev/mailbox or SQLite. Keep evidence

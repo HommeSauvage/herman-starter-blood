@@ -64,6 +64,9 @@ open http://127.0.0.1:8080/dev/mailbox   # 50 recent outbox rows incl. bodies (d
   `SELECT kind, to_email, subject, status, attempts, last_error FROM mail_outbox ORDER BY created_at_ms DESC LIMIT 20;`
 - In the template preview no worker runs automatically; queued mail waits for
   `./scripts/work.sh` (or production's every-minute schedule).
+- The worker is bounded: it selects only the due batch in SQL (`WHERE due ... ORDER BY ...
+  LIMIT N`), so a large outbox never loads every queued body into memory. Keep message bodies
+  compact and let sent/failed rows be pruned on the schedule.
 
 ## 4. Production (Resend)
 

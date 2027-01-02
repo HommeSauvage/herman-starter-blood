@@ -13,8 +13,15 @@ When a signature is unclear, ask the toolchain instead of guessing:
 blood guide language | ownership | effects | traps | testing | http
 blood map --sig 'std.text.*' | 'std.*json*'
 blood show --docs web.http.page
-blood check --all-errors
+./scripts/check.sh --quick        # check --all-errors + pure VM tests (light inner loop)
+./scripts/blood.sh check --all-errors
 ```
+
+Heavy `blood` commands in the scripts take one per-checkout compiler lock; run them through
+`scripts/blood.sh` or `scripts/check.sh`, not bare `blood` alongside another compile. Iterate
+with `./scripts/check.sh --quick` or targeted tests; run full `./scripts/check.sh` at
+milestones. See `blood-testing` for the measured memory limits (cold full test ~4 GB, warm
+~2.3 GB, server ~35 MB).
 
 ## First-try rules (read before writing)
 
@@ -172,6 +179,14 @@ let done: Result<bool, sql.Error> = try {
 - Queries: `.query_as<T>()` (Vec), `.query_opt<T>()` (Option), `.scalar<T>()`,
   `.scalar_opt<T>()`, `.exec()` (affected row count as `i64`). Column order/names must match
   the row struct; use `AS` aliases in joins.
+- **Bounded list pages:** never load every visible row and filter/paginate in Blood. Put
+  visibility, team filter, search (`instr(lower(title), ${needle}) > 0` with an already
+  ASCII-lowercased needle), `COUNT(*)`, and `LIMIT/OFFSET` into SQL; select only list columns
+  (no bodies) and resolve labels via JOINs. `modules/notes/repo.blood` + `listing.blood` are
+  the reference; `modules/posts` adds slim card/summary projections and manage pagination.
+  The `list_for_user` snippet above is a simple single-owner query example, not a page query.
+- **Workers/batches:** query only the due batch in SQL (`WHERE ... ORDER BY ... LIMIT N`), claim
+  rows before sending, and keep payloads bounded; see `modules/mail/outbox.blood`.
 - Migrations are forward-only `sql.Migration { version, name, up }` entries returned from the
   owning module's `migrations()`. Versions are globally unique; the runner sorts all
   migrations ascending before applying. Legacy modules applied 1001–4001, so new migrations

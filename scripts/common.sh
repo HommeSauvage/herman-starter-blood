@@ -21,6 +21,12 @@ case "${HERMAN_BLOOD_HOME}" in /*) ;; *) HERMAN_BLOOD_HOME="${PWD}/${HERMAN_BLOO
 log() { printf '[blood] %s\n' "$*" >&2; }
 die() { printf '[blood] error: %s\n' "$*" >&2; exit 1; }
 
+# Compiler serialization helpers: lock_compiler and with_compiler_lock. Every
+# heavy Blood compiler call in these scripts takes the per-checkout kernel lock
+# (target/.compiler.lock); see scripts/lib/compiler-lock.sh.
+# shellcheck source=lib/compiler-lock.sh
+. "${COMMON_DIR}/lib/compiler-lock.sh"
+
 blood_version_line() {
     local bin="$1" output
     output="$("$bin" --version 2>/dev/null || true)"
@@ -307,6 +313,8 @@ ensure_db_parent() {
 
 # Compile app.main into target/app. release = contract release flags
 # (--opt 3 --lto full); fast = --opt 0.
+# Compiler runs take the starter's compiler lock, so concurrent checks/builds
+# wait instead of compiling at the same time (see scripts/lib/compiler-lock.sh).
 build_app() {
     local mode="${1:-release}"
     require_blood
@@ -315,11 +323,11 @@ build_app() {
     case "$mode" in
         fast)
             log "$(blood_version_line "$BLOOD_BIN"); blood build app.main -o target/app --opt 0"
-            "$BLOOD_BIN" build app.main -o target/app --opt 0
+            with_compiler_lock "$BLOOD_BIN" build app.main -o target/app --opt 0
             ;;
         release)
             log "$(blood_version_line "$BLOOD_BIN"); blood build app.main -o target/app --opt 3 --lto full"
-            "$BLOOD_BIN" build app.main -o target/app --opt 3 --lto full
+            with_compiler_lock "$BLOOD_BIN" build app.main -o target/app --opt 3 --lto full
             ;;
         *)
             die "unknown build mode: ${mode}"

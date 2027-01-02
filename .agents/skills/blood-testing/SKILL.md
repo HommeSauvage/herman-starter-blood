@@ -11,17 +11,44 @@ Vitest/Jest, Playwright, or a JS test runner — the starter has no Node at runt
 framework.
 
 ```sh
-./scripts/check.sh                              # blood check --all-errors; blood test --engine native; fast build
+./scripts/check.sh                              # full gate under the compiler lock: check --all-errors; native tests; fast build
+./scripts/check.sh --quick                      # inner loop: check --all-errors; pure VM tests (no native suite/build)
 ./scripts/check.sh --lint                       # opt-in: also blood lint (advisory; 0 errors, ~800 style warnings, not gated)
-blood test --engine native -k "notes"           # run matching tests only
-blood test --engine native --list               # list test names
-blood test --engine native tests/modules/notes/notes_tests.blood
-blood test --engine native --failed             # rerun last failures
+./scripts/blood.sh check --all-errors           # locked targeted compiler commands
+./scripts/blood.sh test --engine vm tests/authz_tests.blood   # pure VM test: ~0.7 GB / 1 s
+./scripts/blood.sh test --engine native -k "notes"           # run matching tests only
+./scripts/blood.sh test --engine native --list               # list test names
+./scripts/blood.sh test --engine native tests/modules/notes/notes_tests.blood
+./scripts/blood.sh test --engine native --failed             # rerun last failures
 ```
 
 `blood test` exits `2` when nothing matches, `1` on failure, `0` on success. Use
-`blood test --engine native` exactly as `check.sh` does; the default VM engine skips some
-native-only features.
+`scripts/blood.sh test --engine native` exactly as `check.sh` does; host-effect tests (SQLite,
+files, crypto, HTTP) need the native engine, while pure unit tests can run faster on VM.
+
+## Compiler memory and concurrency
+
+- The compiler, not the app, is RAM-heavy. Measured on this starter: cold full native test
+  ~4.2 GB / ~14 s; warm same checkout ~2.3 GB / ~4 s; cold `blood build --opt 0` ~3.0 GB;
+  pure VM `tests/authz_tests.blood` ~0.7 GB / ~1 s. The compiled server is ~35 MB RSS and
+  stays flat under thousands of requests.
+- Scripts take one per-checkout kernel lock (`target/.compiler.lock`; `lockf` on macOS,
+  `flock` on Linux). `scripts/check.sh` holds it for the whole gate, `scripts/blood.sh` for one
+  command, and `scripts/build.sh`/`run.sh` only around the build (never while serving). Waiters
+  print `[blood] waiting for compiler lock ...`; `BLOOD_COMPILER_LOCK_TIMEOUT` seconds (default
+  900; `0` fails fast). Bare `blood` bypasses the lock: never run it concurrently with another
+  compile.
+- Keep caches warm and stable: do not clean `.blood` / `~/.cache/blood`; do not add `--frozen`
+  during iteration (it bypasses warm receipts and behaves cold); avoid flipping
+  `BLOOD_DEV_BACKEND` or similar build-env knobs between runs.
+- Do not lower `BLOOD_JOBS` "to save memory": `BLOOD_JOBS=1` was 4.15 GB and 2.5x slower,
+  and `=2` did not lower peak. Leave the default.
+- Two-tier loop: iterate with `./scripts/check.sh --quick` or `./scripts/blood.sh check
+  --all-errors` plus targeted tests; run the full native suite (`./scripts/check.sh`) at
+  milestones/integration. Don't run two full suites at once.
+- The lock is per checkout by default (`target/.compiler.lock`): copies do not share it unless
+  `BLOOD_COMPILER_LOCK_FILE` points at a common path. Set that for parallel copies (or work in
+  one checkout), and stop servers by captured PID.
 
 ## Test layout
 
@@ -224,3 +251,5 @@ curl -s -o /dev/null -w 'create %{http_code} -> %{redirect_url}\n' -b target/smo
   test when the behavior contract intentionally changes, and call that out in your report.
 - Keep `./scripts/check.sh` green before reporting done; report the exact commands and
   results, plus any unresolved gaps.
+- Do not start a second heavy compiler while another one is running; use the scripts' lock and
+  wait for it rather than launching bare `blood` in parallel.

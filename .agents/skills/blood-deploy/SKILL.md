@@ -22,8 +22,20 @@ declaration for the clique hosting plane; `Dockerfile` produces the production i
 ./scripts/preflight.sh        # environment facts; exit 1 only on fatal issues
 ./scripts/report.sh           # one-line JSON snapshot (toolchain, env, modules, routes, tests, mail, ...)
 ./scripts/modules.sh validate # module lock/registry consistency
-./scripts/check.sh            # blood check --all-errors + native tests + fast build
+./scripts/check.sh            # full gate under the compiler lock: check --all-errors + native tests + fast build
+./scripts/check.sh --quick    # inner loop: check --all-errors + pure VM tests
+./scripts/blood.sh <args...>  # locked Blood passthrough (targeted test/build/lint)
 ```
+
+Heavy compiler calls in these scripts take a per-checkout kernel lock
+(`target/.compiler.lock`; `lockf` on macOS, `flock` from util-linux on Linux) and wait with a
+visible `[blood] waiting for compiler lock ...` message (`BLOOD_COMPILER_LOCK_TIMEOUT` seconds,
+default 900; set `BLOOD_COMPILER_LOCK_FILE` to share one lock across copies). The lock is not
+held while `target/app` serves. A cold full native test peaks
+around 4 GB (warm ~2.3 GB) and a cold fast build around 3 GB; serialize rather than running
+several at once. `scripts/check.sh --quick` and targeted `scripts/blood.sh` runs are the light
+inner loop. Linux hosts/CI running the scripts need `flock`; Docker builds invoke `blood`
+directly and are unaffected by the local lock.
 
 Start a throwaway server on an unused port with a captured PID (never `pkill`):
 `APP_ENV=local APP_URL=http://127.0.0.1:18080 DATABASE_PATH=target/dev.db ./target/app --port 18080 --db target/dev.db`.

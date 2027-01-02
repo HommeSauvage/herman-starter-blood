@@ -11,8 +11,13 @@ Modules are installable source. The starter ships with `auth`, `teams`, `notes`,
    its version block, and tests under `tests/modules/<id>/`. The registry does not change.
 3. Do not hand-edit `app/modules.blood` or `modules.lock.json`. Edit module source freely;
    lock drift is a warning (not an error).
-4. `./scripts/check.sh` and `./scripts/modules.sh validate` (structural errors fail; local
-   edits show as advisory warnings).
+4. Keep list pages and workers bounded: filter/search/count/paginate in SQL, select only the
+   columns a page renders (never full bodies for tables/cards), and make workers query only
+   their due batch with `LIMIT`. See `modules/notes/`, `modules/posts/`, `modules/mail/` and
+   the "Memory and scaling" section in `blood-modules`.
+5. `./scripts/check.sh` and `./scripts/modules.sh validate` (structural errors fail; local
+   edits show as advisory warnings). Heavy compiler calls run through the starter scripts so
+   they serialize; don't launch bare `blood test` alongside another compile (`blood-testing`).
 
 ## Removing an installed module
 

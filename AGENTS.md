@@ -21,8 +21,10 @@ x86_64, Linux arm64 (no macOS x64/Windows assets). See README Requirements.
 ./scripts/dev.sh              # serve on HOST/PORT (defaults 127.0.0.1:8080)
 ./scripts/migrate.sh          # apply forward-only migrations (also runs on boot)
 ./scripts/seed.sh             # idempotent demo data (demo@example.com / password123)
-./scripts/check.sh            # blood check --all-errors + native tests + fast build
+./scripts/check.sh            # full gate, one compiler lock: check --all-errors + native tests + fast build
+./scripts/check.sh --quick    # inner loop: check --all-errors + pure VM tests (no native suite/build)
 ./scripts/check.sh --lint     # opt-in: also runs blood lint (advisory; ~800 style warnings, not gated)
+./scripts/blood.sh <args...>  # locked Blood passthrough, e.g. test --engine vm tests/authz_tests.blood
 ./scripts/preflight.sh        # one-line-per-fact env/module/mail/worker health; exit 1 on fatal
 ./scripts/report.sh           # one-line JSON snapshot (toolchain, env, modules, routes, tests, mail, ...)
 ./scripts/work.sh             # run the mail worker once: target/app work [--limit N] [--db PATH]
@@ -32,8 +34,25 @@ x86_64, Linux arm64 (no macOS x64/Windows assets). See README Requirements.
 Direct binary: `./target/app [serve|migrate|seed|work] [--port N] [--db PATH] [--limit N]`.
 `./target/app work` runs migrations then `app.modules.work(limit)` (the mail outbox worker);
 `mail:work` is an alias. There is no `mail:outbox` CLI — use `GET /dev/mailbox` locally or SQLite.
-Targeted tests: `blood test --engine native -k "notes"`; use the exact env from
-`CONTRACT.txt`/`scripts/common.sh` if `blood` is not on PATH (preflight tells you).
+Targeted tests: `./scripts/blood.sh test --engine native -k "notes"` (the wrapper resolves the
+toolchain and takes the compiler lock). Bare `blood` bypasses the lock and needs the exact env
+from `CONTRACT.txt`/`scripts/common.sh` if `blood` is not on PATH (preflight tells you).
+
+**Compiler memory and locking.** Blood's compiler, not the app, is the RAM-heavy part: a cold
+`blood test --engine native` peaks around 4 GB (warm cache ~2.3 GB / 4 s) and a cold
+`blood build --opt 0` around 3 GB; the compiled server is ~35 MB RSS under load. Heavy calls in
+`scripts/*` take one per-checkout kernel lock (`target/.compiler.lock`, `lockf` on macOS,
+`flock` on Linux) and print `[blood] waiting for compiler lock ...` while they wait
+(`BLOOD_COMPILER_LOCK_TIMEOUT` seconds, default 900; `0` fails fast). Do not run heavy `blood`
+commands concurrently from another shell or a copy of the checkout; wait for the lock or use
+the scripts. The lock is per checkout (`target/.compiler.lock`); copies can share one lock by
+setting `BLOOD_COMPILER_LOCK_FILE` to a common path. Keep caches warm (do not clean
+`.blood`/`~/.cache/blood` or add `--frozen` in
+loops) and do not lower `BLOOD_JOBS`: it does not lower peak RSS and slows tests. Inner loop:
+`./scripts/check.sh --quick` or `./scripts/blood.sh check --all-errors` plus targeted/pure
+tests (`./scripts/blood.sh test --engine vm tests/authz_tests.blood` ~0.7 GB / 1 s); run full
+`./scripts/check.sh` at milestones, not after every edit. `scripts/blood.sh` holds the lock
+while its command runs — use `scripts/dev.sh`/`scripts/run.sh` for serving.
 
 ## Architecture map
 
@@ -153,7 +172,10 @@ policy by design). `.env` is read by local scripts only; production reads platfo
 
 | Need | Copy from |
 |---|---|
-| Owned CRUD: list/detail/new/edit/delete, validation, notices, tests | `modules/notes/` |
+| Owned CRUD: bounded list/detail/new/edit/delete, validation, notices, tests | `modules/notes/` |
+| SQL-scoped list/search/pagination with slim rows (no bodies) | `modules/notes/repo.blood`, `modules/notes/listing.blood` |
+| Card/summary projections + author manage pagination | `modules/posts/model.blood`, `modules/posts/repo.blood` |
+| Bounded due-batch worker (SQL due predicate + LIMIT) | `modules/mail/outbox.blood` |
 | Teams, roles, invitations, ownership transfer, danger zones | `modules/teams/` |
 | Accounts, sessions, email verification, password reset, TOTP 2FA, security page | `modules/auth/` |
 | Public pages + custom head + safe Markdown | `modules/posts/` |
@@ -170,6 +192,13 @@ How to add:
 - **Page/form/route:** pick the next id inside the module's range, add `b.add(...)` +
   handler arm + page function, apply `guard`/`guard_verified`/`check_csrf`, validate, 303
   with notice, add tests. See `blood-development`.
+- **List pages:** push visibility, team filter, search (`instr(lower(...))`), `COUNT(*)`, and
+  `LIMIT/OFFSET` into SQL; select only list columns (never full bodies) and resolve labels via
+  JOINs. See `modules/notes/repo.blood` + `listing.blood` (SQL-scoped, 10/page) and
+  `modules/posts` (card/summary projections, manage pagination). Never load every visible row
+  and paginate in memory, and avoid per-row queries inside render loops.
+- **Workers/batches:** select only the due batch in SQL (`WHERE due ... ORDER BY ... LIMIT N`),
+  claim rows before sending, and keep per-row payloads bounded; see `modules/mail/outbox.blood`.
 - **Migration:** append the next version in the module's block — `auth` keeps 1001–1004 as
   applied history and adds 9001+ (flows) / 9051+ (hardening); `teams` 2001–2003; `notes`
   3001 + 9100 (team scope); `posts` 4001; `passkeys` 9301–9304; `notifications` 7001/7002;
@@ -187,8 +216,11 @@ How to add:
 
 ## Verification
 
-- Run `./scripts/check.sh` after every change (`blood check --all-errors`, native tests,
-  fast build). Run `./scripts/modules.sh validate` after touching module files/lock/registry
+- Iterate with `./scripts/check.sh --quick` or `./scripts/blood.sh check --all-errors` plus
+  targeted/pure tests; run the full `./scripts/check.sh` (`blood check --all-errors`, native
+  tests, fast build) before calling a change done. It holds the compiler lock for the whole
+  gate; do not run another heavy compile concurrently. Run `./scripts/modules.sh validate`
+  after touching module files/lock/registry
   (local edits are warnings, not errors). Run `./scripts/preflight.sh` when env/mail/DB
   assumptions change.
 - Exercise the real forms with a captured server PID on an unused port and a matching

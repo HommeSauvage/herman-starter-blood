@@ -16,6 +16,8 @@ Usage: scripts/build.sh [--release|--fast]
 
 Uses the local toolchain from CONTRACT.txt when present, otherwise
 HERMAN_BLOOD_HOME (blood 0.0.30), otherwise blood 0.0.30 on PATH.
+Compiler runs take the starter's per-checkout compiler lock, so a build waits
+while another check/build is compiling (BLOOD_COMPILER_LOCK_TIMEOUT, default 900s).
 EOF
 }
 

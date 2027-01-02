@@ -30,5 +30,7 @@ esac
 require_blood
 cd "$ROOT"
 log "fetching locked dependencies (package.lock)"
+# `blood pkg fetch` only populates BLOOD_PKG_CACHE (network/cache work, no
+# compiler run), so it does not take the compiler lock.
 "$BLOOD_BIN" pkg fetch
 log "setup complete: scripts/build.sh (release), scripts/dev.sh (serve), scripts/check.sh (checks)"
