@@ -164,23 +164,11 @@ priv fn guard_api_user(req: http.Request) -> Result<app.identity.User, http.Resp
     }
 }
 
-/// Trusted-proxy client IP bucket for rate limiting (`X-Forwarded-For` only when
-/// TRUST_FORWARDED_HOST=1, matching web.http.check_csrf's trust model). The token must look
-/// like an IPv4/IPv6 literal and is stored only as a SHA-256 hash, never in plaintext.
+/// Rate-limit bucket for the client IP, hashed. None without a trusted proxy.
 priv fn client_ip_key(req: http.Request) -> Option<str> needs { app.config.AppConfig } {
-    if !app.config.AppConfig.trust_forwarded_host() { return .None }
-    let raw = req.header("X-Forwarded-For") ?? ""
-    let parts = raw.split(",")
-    if parts.len() == 0u64 { return .None }
-    let token = parts[0u64].trim().clone()
-    if token.is_empty() || token.len() > 45u64 { return .None }
-    for i in 0..token.len() {
-        let b = token.byte(i)
-        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '.' || b == ':'
-        if !ok { return .None }
-    }
-    let digest = web.auth.hash_token("passkeys|ip|${lower_ascii(token)}")
-    .Some("ip:${digest}")
+    let ip = app.identity.client_ip(req)
+    if ip.is_empty() { return .None }
+    .Some("ip:${web.auth.hash_token("passkeys|ip|${ip}")}")
 }
 
 /// Mints a full human session for a verified passkey sign-in. Any session cookie presented
@@ -216,12 +204,12 @@ priv fn load_passkeys(account_id: str) -> Result<Vec<web.auth.Passkey>, http.Res
 }
 
 /// Re-renders the management page with an inline error after an invalid rename/delete.
-priv fn manage_rerender(account: app.identity.User, error_msg: str, status: u16) -> http.Response needs { sql.Db } {
+priv fn manage_rerender(account: app.identity.User, error_msg: str, status: u16) -> http.Response needs { sql.Db, std.sys.Clock } {
     let passkeys = match load_passkeys(account.id.clone()) {
         .Ok(found) => found,
         .Err(resp) => return resp,
     }
-    page_manage(account, passkeys, error_msg, "", status)
+    page_manage(account, passkeys, error_msg, "", status, app.identity.now_ms())
 }
 
 // --- GET pages ------------------------------------------------------------------------
@@ -235,7 +223,7 @@ priv fn handle_signin_page(req: http.Request) -> http.Response needs { sql.Db, w
     }
     let raw_email = query_value(req, "email").trim().clone()
     let email = if raw_email.len() <= 254u64 { raw_email } else { "".clone() }
-    page_signin(email)
+    page_signin(email, app.modules.auth.safe_next(query_value(req, "next"), ""))
 }
 
 /// GET /passkeys: signed-in, verified management page listing owned passkeys.
@@ -257,7 +245,7 @@ priv fn handle_manage_get(req: http.Request) -> http.Response needs { sql.Db, we
     } else {
         "".clone()
     }
-    page_manage(account, passkeys, "", notice, 200u16)
+    page_manage(account, passkeys, "", notice, 200u16, app.identity.now_ms())
 }
 
 // --- sign-in JSON endpoints -----------------------------------------------------------

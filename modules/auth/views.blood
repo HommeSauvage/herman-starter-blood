@@ -1,524 +1,151 @@
-/// Server-rendered views for the auth module. Pages use only the app.ui contract plus its
-/// presentation helpers, and the shared CSS class vocabulary; no inline styles (the Static
-/// CSP forbids them).
+/// Signed-out account pages: sign in, registration, and password reset.
 namespace app.modules.auth
 
-priv fn member_for_text(created_at_ms: i64, now_ms: i64) -> str {
-    let elapsed = if now_ms > created_at_ms { now_ms - created_at_ms } else { 0i64 }
-    let days = elapsed / 86_400_000i64
-    if days <= 0i64 { return "joined today" }
-    if days == 1i64 { return "member for 1 day" }
-    "member for ${days} days"
-}
-
-priv fn plural_sessions(count: i64) -> str {
-    if count == 1i64 { return "1 active session" }
-    "${count} active sessions"
-}
-
-priv fn link_button(mut v: web.View<()>, href: str, label: str, cls: str) {
-    v.el("a") { v =>
-        v.attr("href", href.clone())
-        v.attr("class", cls.clone())
-        v.text(label.clone())
-    }
-}
-
-priv fn summary_row(mut v: web.View<()>, label: str, value: str) {
-    v.el("tr") { v =>
-        v.el("th") { v => v.attr("scope", "row"); v.text(label.clone()) }
-        v.el("td") { v => v.text(value.clone()) }
-    }
-}
-
-priv fn email_row(mut v: web.View<()>, email: str, verified: bool) {
-    v.el("tr") { v =>
-        v.el("th") { v => v.attr("scope", "row"); v.text("Email") }
-        v.el("td") { v =>
-            v.text(email.clone())
-            v.text(" ")
-            if verified {
-                app.ui.badge(mut v, "Verified", "success")
-            } else {
-                app.ui.badge(mut v, "Unverified", "warning")
-            }
+/// A single-use link shown on the page in local mode, where no email leaves the machine.
+priv fn dev_link(mut v: web.View<()>, title: str, href: str) {
+    if href.is_empty() { return }
+    v.el("div") { v =>
+        v.attr("class", "card-quiet")
+        v.el("h2") { v => v.attr("class", "card-title"); v.text(title.clone()) }
+        v.el("p") { v => v.attr("class", "text-sm muted"); v.text("Shown in local mode only. Sent emails are listed at /dev/mailbox.") }
+        v.el("p") { v =>
+            v.attr("class", "break-word text-sm")
+            v.el("a") { v => v.attr("href", href.clone()); v.text(href.clone()) }
         }
     }
+}
+
+priv fn foot_link(mut v: web.View<()>, text: str, href: str, label: str) {
+    v.el("p") { v =>
+        v.attr("class", "auth-foot muted")
+        if !text.is_empty() { v.text("${text} ") }
+        v.el("a") { v => v.attr("href", href.clone()); v.text(label.clone()) }
+    }
+}
+
+priv fn with_next(path: str, next_path: str) -> str {
+    if next_path.is_empty() { path.clone() } else { "${path}?next=${web.percent_encode(next_path)}" }
 }
 
 // --- sign in ------------------------------------------------------------------------
 
 priv fn login_page(req: http.Request, email: str, error: str, status: u16, next_path: str) -> http.Response {
-    let notice_error = if error.is_empty() && query_flag(req, "challenge", "locked") {
-        "Too many verification attempts. Sign in again to receive a new challenge."
+    let problem = if error.is_empty() && query_flag(req, "challenge", "locked") {
+        "Too many verification attempts. Wait a few minutes, then sign in again."
     } else {
         error.clone()
     }
-    let notice_success = if notice_error.is_empty() {
-        if query_flag(req, "reset", "1") {
-            "Your password has been updated. Sign in with your new password."
-        } else if query_flag(req, "verified", "1") {
-            "Your email address is verified. Sign in to continue."
-        } else {
-            ""
-        }
+    let notice = if !problem.is_empty() {
+        ""
+    } else if query_flag(req, "reset", "1") {
+        "Your password has been updated. Sign in with your new password."
+    } else if query_flag(req, "verified", "1") {
+        "Your email address is verified. Sign in to continue."
+    } else if query_flag(req, "deleted", "1") {
+        "Your account was deleted."
     } else {
         ""
     }
-    let register_href = if next_path.is_empty() { "/register".clone() } else { "/register?next=${web.percent_encode(next_path)}" }
-    let have_passkeys = app.modules.installed("passkeys")
-    let resp = app.ui.page("Sign in", .None, "/login", { v =>
-        v.el("section") { v =>
-            v.attr("class", "card narrow")
-            v.el("p") { v => v.attr("class", "eyebrow"); v.text("ACCOUNTS") }
-            v.el("h1") { v => v.attr("class", "page-title"); v.text("Sign in") }
-            v.el("p") { v => v.attr("class", "page-lede"); v.text("Welcome back. Use your email and password to continue.") }
-            app.ui.alert(mut v, "error", notice_error.clone())
-            app.ui.alert(mut v, "success", notice_success.clone())
-            if have_passkeys {
-                v.el("div") { v =>
-                    v.attr("class", "row")
-                    v.el("a") { v =>
-                        v.attr("href", "/passkeys/sign-in")
-                        v.attr("class", "btn btn-secondary btn-block")
-                        v.text("Sign in with a passkey")
-                    }
-                }
-                v.el("p") { v => v.attr("class", "muted"); v.text("Or use your email and password.") }
-            }
-            v.el("form") { v =>
-                v.attr("action", "/login")
-                v.attr("method", "post")
-                if !next_path.is_empty() { app.ui.hidden(mut v, "next", next_path.clone()) }
-                app.ui.field(mut v, "Email", "email", "email", email.clone(), "", true)
-                app.ui.field(mut v, "Password", "password", "password", "", "", true)
-                v.el("div") { v =>
-                    v.attr("class", "form-actions")
-                    app.ui.submit(mut v, "Sign in")
-                }
-            }
+    app.ui.auth_page("Sign in", "Enter your email and password to continue.", status, { v =>
+        app.ui.alert(mut v, "error", problem)
+        app.ui.alert(mut v, "success", notice)
+        v.el("form") { v =>
+            v.attr("action", "/login")
+            v.attr("method", "post")
+            if !next_path.is_empty() { app.ui.hidden(mut v, "next", next_path) }
+            app.ui.input(mut v, app.ui.Input { label: "Email", name: "email", kind: "email", value: email.clone(), required: true, autofocus: email.is_empty() })
+            app.ui.input(mut v, app.ui.Input { label: "Password", name: "password", kind: "password", required: true })
             v.el("p") { v =>
-                v.attr("class", "muted")
+                v.attr("class", "text-sm")
                 v.el("a") { v => v.attr("href", "/forgot-password"); v.text("Forgot your password?") }
             }
-            v.el("p") { v =>
-                v.attr("class", "muted")
-                v.text("New here? ")
-                v.el("a") { v => v.attr("href", register_href.clone()); v.text("Create an account") }
-            }
+            app.ui.submit_as(mut v, "Sign in", "btn btn-primary btn-block")
         }
+        if app.modules.installed("passkeys") {
+            v.el("div") { v => v.attr("class", "divider"); v.text("or") }
+            app.ui.link_button(mut v, with_next("/passkeys/sign-in", next_path), "Sign in with a passkey", "btn btn-secondary btn-block")
+        }
+        foot_link(mut v, "New here?", with_next("/register", next_path), "Create an account")
     })
-    if status != 200u16 { resp.status = status }
-    resp
 }
 
 // --- registration -------------------------------------------------------------------
 
-priv fn register_page(name: str, email: str, error: str, status: u16, next_path: str) -> http.Response {
-    let login_href = if next_path.is_empty() { "/login".clone() } else { "/login?next=${web.percent_encode(next_path)}" }
-    let resp = app.ui.page("Create account", .None, "/register", { v =>
-        v.el("section") { v =>
-            v.attr("class", "card narrow")
-            v.el("p") { v => v.attr("class", "eyebrow"); v.text("ACCOUNTS") }
-            v.el("h1") { v => v.attr("class", "page-title"); v.text("Create account") }
-            v.el("p") { v => v.attr("class", "page-lede"); v.text("Set up your account with a name, email address, and a password of at least 10 characters. We will send a verification link to confirm your email.") }
-            app.ui.alert(mut v, "error", error.clone())
-            v.el("form") { v =>
-                v.attr("action", "/register")
-                v.attr("method", "post")
-                if !next_path.is_empty() { app.ui.hidden(mut v, "next", next_path.clone()) }
-                app.ui.field(mut v, "Name", "name", "text", name.clone(), "", true)
-                app.ui.field(mut v, "Email", "email", "email", email.clone(), "", true)
-                app.ui.field(mut v, "Password", "password", "password", "", "", true)
-                v.el("p") { v => v.attr("class", "muted"); v.text(app.modules.auth.password_policy_summary()) }
-                v.el("div") { v =>
-                    v.attr("class", "form-actions")
-                    app.ui.submit(mut v, "Create account")
-                }
-            }
-            v.el("p") { v =>
-                v.attr("class", "muted")
-                v.text("Already have an account? ")
-                v.el("a") { v => v.attr("href", login_href.clone()); v.text("Sign in") }
-            }
-        }
-    })
-    if status != 200u16 { resp.status = status }
-    resp
+priv struct RegisterForm {
+    name: str = ""
+    email: str = ""
+    next_path: str = ""
+    error: str = ""
+    name_error: str = ""
+    email_error: str = ""
+    password_error: str = ""
 }
 
-/// Honest production-without-mail registration page: no form and no account is created.
+priv fn register_page(form: RegisterForm, status: u16) -> http.Response {
+    app.ui.auth_page("Create an account", "We will send a link to confirm your email address.", status, { v =>
+        app.ui.alert(mut v, "error", form.error)
+        v.el("form") { v =>
+            v.attr("action", "/register")
+            v.attr("method", "post")
+            if !form.next_path.is_empty() { app.ui.hidden(mut v, "next", form.next_path) }
+            app.ui.input(mut v, app.ui.Input { label: "Name", name: "name", value: form.name.clone(), error: form.name_error.clone(), required: true, autofocus: form.name.is_empty() })
+            app.ui.input(mut v, app.ui.Input { label: "Email", name: "email", kind: "email", value: form.email.clone(), error: form.email_error.clone(), required: true })
+            app.ui.input(mut v, app.ui.Input { label: "Password", name: "password", kind: "password", error: form.password_error.clone(), hint: password_policy_summary(), autocomplete: "new-password", required: true })
+            app.ui.submit_as(mut v, "Create account", "btn btn-primary btn-block")
+        }
+        foot_link(mut v, "Already have an account?", with_next("/login", form.next_path), "Sign in")
+    })
+}
+
+/// Production without working email: say so, show no form, and create no account.
 priv fn register_disabled_page() -> http.Response {
-    let resp = app.ui.page("Create account", .None, "/register", { v =>
-        v.el("section") { v =>
-            v.attr("class", "card narrow")
-            v.el("p") { v => v.attr("class", "eyebrow"); v.text("ACCOUNTS") }
-            v.el("h1") { v => v.attr("class", "page-title"); v.text("Create account") }
-            v.el("p") { v => v.attr("class", "page-lede"); v.text("Registration is currently unavailable because email delivery is not configured.") }
-            app.ui.alert(mut v, "error", "Registration is currently unavailable because email delivery is not configured. No account was created.")
-            v.el("p") { v => v.attr("class", "muted"); v.text("If you already have an account you can still sign in.") }
-            v.el("div") { v =>
-                v.attr("class", "row")
-                link_button(mut v, "/login", "Sign in", "btn btn-primary")
-                link_button(mut v, "/", "Back home", "btn btn-ghost")
-            }
-        }
+    app.ui.auth_page("Create an account", "", 503u16, { v =>
+        app.ui.alert(mut v, "warning", "Registration is currently unavailable because email delivery is not configured. No account was created.")
+        app.ui.link_button(mut v, "/login", "Sign in instead", "btn btn-primary btn-block")
     })
-    resp.status = 503u16
-    resp
-}
-
-// --- dashboard ----------------------------------------------------------------------
-
-priv fn dashboard_page(account: app.identity.User, session_count: i64, now_ms: i64, two_factor_on: bool, show_verified: bool) -> http.Response {
-    let display_name = account.name.clone()
-    let email = account.email.clone()
-    let joined = member_for_text(account.created_at_ms, now_ms)
-    let verified = account.email_verified_at > 0i64
-    let session_text = plural_sessions(session_count)
-    app.ui.page("Dashboard", .Some(account.clone()), "/dashboard", { v =>
-        v.el("div") { v =>
-            v.attr("class", "stack")
-            app.ui.page_header(mut v, "Dashboard", "Welcome back, ${display_name}. Here is your account at a glance.") { _v => }
-            app.ui.alert(mut v, "success", if show_verified { "Your email address is verified." } else { "" })
-            v.el("section") { v =>
-                v.attr("class", "card")
-                v.el("h2") { v => v.attr("class", "card-title"); v.text("Account summary") }
-                v.el("div") { v =>
-                    v.attr("class", "table-wrap table-fit")
-                    v.el("table") { v =>
-                        v.attr("class", "table")
-                        v.el("tbody") { v =>
-                            summary_row(mut v, "Name", display_name.clone())
-                            email_row(mut v, email.clone(), verified)
-                            summary_row(mut v, "Membership", joined.clone())
-                            summary_row(mut v, "Sessions", session_text.clone())
-                            v.el("tr") { v =>
-                                v.el("th") { v => v.attr("scope", "row"); v.text("Two-factor") }
-                                v.el("td") { v =>
-                                    if two_factor_on {
-                                        app.ui.badge(mut v, "Enabled", "success")
-                                    } else {
-                                        app.ui.badge(mut v, "Disabled", "neutral")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            v.el("div") { v =>
-                v.attr("class", "grid grid-2")
-                v.el("section") { v =>
-                    v.attr("class", "card")
-                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Sessions") }
-                    v.el("p") { v => v.text("You are signed in on ${session_text}.") }
-                    v.el("p") { v => v.attr("class", "muted"); v.text("Changing your password signs out every other session and keeps this browser signed in.") }
-                    v.el("div") { v =>
-                        v.attr("class", "row")
-                        link_button(mut v, "/settings/security", "Manage security", "btn btn-secondary")
-                    }
-                }
-                v.el("section") { v =>
-                    v.attr("class", "card")
-                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Shortcuts") }
-                    v.el("div") { v =>
-                        v.attr("class", "row")
-                        link_button(mut v, "/settings/profile", "Edit profile", "btn btn-secondary")
-                        link_button(mut v, "/settings/security", "Change password", "btn btn-secondary")
-                        link_button(mut v, "/settings/two-factor", "Two-factor", "btn btn-secondary")
-                        link_button(mut v, "/", "Back home", "btn btn-ghost")
-                    }
-                }
-            }
-        }
-    })
-}
-
-// --- profile settings ---------------------------------------------------------------
-
-priv fn profile_page(req: http.Request, account: app.identity.User, name: str, email: str, error: str, status: u16) -> http.Response {
-    let saved = error.is_empty() && query_flag(req, "saved", "1")
-    let current_email = account.email.clone()
-    let verified = account.email_verified_at > 0i64
-    let resp = app.ui.page("Profile settings", .Some(account.clone()), "/settings/profile", { v =>
-        v.el("div") { v =>
-            v.attr("class", "stack")
-            app.ui.page_header(mut v, "Profile settings", "Update the name and email address on your account.") { _v => }
-            app.ui.alert(mut v, "success", if saved { "Profile updated." } else { "" })
-            app.ui.alert(mut v, "error", error.clone())
-            v.el("div") { v =>
-                v.attr("class", "split")
-                v.el("section") { v =>
-                    v.attr("class", "card")
-                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Your details") }
-                    v.el("form") { v =>
-                        v.attr("action", "/settings/profile")
-                        v.attr("method", "post")
-                        app.ui.field(mut v, "Name", "name", "text", name.clone(), "", true)
-                        app.ui.field(mut v, "Email", "email", "email", email.clone(), "", true)
-                        v.el("p") { v => v.attr("class", "muted"); v.text("Changing your email address resets its verification status, invalidates old verification links, and sends a new verification link.") }
-                        v.el("div") { v =>
-                            v.attr("class", "form-actions")
-                            app.ui.submit(mut v, "Save changes")
-                            link_button(mut v, "/dashboard", "Cancel", "btn btn-ghost")
-                        }
-                    }
-                }
-                v.el("section") { v =>
-                    v.attr("class", "card card-quiet")
-                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Account on file") }
-                    v.el("div") { v =>
-                        v.attr("class", "table-wrap table-fit")
-                        v.el("table") { v =>
-                            v.attr("class", "table")
-                            v.el("tbody") { v =>
-                                email_row(mut v, current_email.clone(), verified)
-                                v.el("tr") { v =>
-                                    v.el("th") { v => v.attr("scope", "row"); v.text("Account ID") }
-                                    v.el("td") { v => v.attr("class", "mono break-word"); v.text(account.id.clone()) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            v.el("div") { v =>
-                v.attr("class", "row")
-                link_button(mut v, "/settings/security", "Security settings", "btn btn-secondary")
-                link_button(mut v, "/dashboard", "Back to dashboard", "btn btn-ghost")
-            }
-        }
-    })
-    if status != 200u16 { resp.status = status }
-    resp
-}
-
-// --- security settings --------------------------------------------------------------
-
-priv fn security_page(req: http.Request, account: app.identity.User, session_count: i64, two_factor_on: bool, recovery_left: i64, error: str, status: u16) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
-    let changed = error.is_empty() && query_flag(req, "password_changed", "1")
-    let session_revoked = error.is_empty() && query_flag(req, "session_revoked", "1")
-    let session_text = plural_sessions(session_count)
-    let email = account.email.clone()
-    let have_passkeys = app.modules.installed("passkeys")
-    let have_notifications = app.modules.installed("notifications")
-    let two_factor_link = if two_factor_on { "Manage two-factor authentication" } else { "Set up two-factor authentication" }
-    // The Settings nav item points at /settings/profile; highlight it on both settings pages.
-    let resp = app.ui.page("Security settings", .Some(account.clone()), "/settings/profile", { v =>
-        v.el("div") { v =>
-            v.attr("class", "stack")
-            app.ui.page_header(mut v, "Security settings", "Manage your password, second factor, passkeys, and sessions for ${email}.") { _v => }
-            app.ui.alert(mut v, "success", if changed { "Password updated. Other sessions were signed out and this browser was kept signed in." } else { "" })
-            app.ui.alert(mut v, "success", if session_revoked { "Session signed out." } else { "" })
-            app.ui.alert(mut v, "error", error.clone())
-            v.el("div") { v =>
-                v.attr("class", "split")
-                v.el("section") { v =>
-                    v.attr("class", "card")
-                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Change password") }
-                    v.el("form") { v =>
-                        v.attr("action", "/settings/security")
-                        v.attr("method", "post")
-                        app.ui.field(mut v, "Current password", "current_password", "password", "", "", true)
-                        app.ui.field(mut v, "New password", "new_password", "password", "", "", true)
-                        app.ui.field(mut v, "Confirm new password", "confirm_password", "password", "", "", true)
-                        v.el("p") { v => v.attr("class", "muted"); v.text("${app.modules.auth.password_policy_summary()} Changing your password signs out all other sessions.") }
-                        v.el("div") { v =>
-                            v.attr("class", "form-actions")
-                            app.ui.submit(mut v, "Update password")
-                        }
-                    }
-                }
-                v.el("div") { v =>
-                    v.attr("class", "stack")
-                    v.el("section") { v =>
-                        v.attr("class", "card")
-                        v.el("h2") { v => v.attr("class", "card-title"); v.text("Two-factor authentication") }
-                        v.el("p") { v =>
-                            if two_factor_on {
-                                v.text("Two-factor authentication is ")
-                                app.ui.badge(mut v, "Enabled", "success")
-                                v.text(" for this account.")
-                            } else {
-                                v.text("Two-factor authentication is ")
-                                app.ui.badge(mut v, "Disabled", "neutral")
-                                v.text(" for this account.")
-                            }
-                        }
-                        if two_factor_on {
-                            v.el("p") { v => v.attr("class", "muted"); v.text("Recovery codes remaining: ${recovery_left} of 10.") }
-                        } else {
-                            v.el("p") { v => v.attr("class", "muted"); v.text("Add a 6-digit authenticator code as a second step when you sign in.") }
-                        }
-                        v.el("div") { v =>
-                            v.attr("class", "row")
-                            link_button(mut v, "/settings/two-factor", two_factor_link.clone(), "btn btn-secondary")
-                        }
-                    }
-                    if have_passkeys {
-                        v.el("section") { v =>
-                            v.attr("class", "card")
-                            v.el("h2") { v => v.attr("class", "card-title"); v.text("Passkeys") }
-                            v.el("p") { v => v.attr("class", "muted"); v.text("Sign in without a password using a passkey on this device.") }
-                            v.el("div") { v =>
-                                v.attr("class", "row")
-                                link_button(mut v, "/passkeys", "Manage passkeys", "btn btn-secondary")
-                            }
-                        }
-                    }
-                    if have_notifications {
-                        v.el("section") { v =>
-                            v.attr("class", "card card-quiet")
-                            v.el("h2") { v => v.attr("class", "card-title"); v.text("Notifications") }
-                            v.el("p") { v => v.attr("class", "muted"); v.text("Security alerts are always sent. Choose how team and product updates reach you.") }
-                            v.el("div") { v =>
-                                v.attr("class", "row")
-                                link_button(mut v, "/settings/notifications", "Notification preferences", "btn btn-secondary")
-                            }
-                        }
-                    }
-                    v.el("section") { v =>
-                        v.attr("class", "card card-quiet")
-                        v.el("h2") { v => v.attr("class", "card-title"); v.text("Sessions") }
-                        v.el("p") { v => v.text("You are signed in on ${session_text}.") }
-                        v.el("p") { v => v.attr("class", "muted"); v.text("Signing out everywhere ends this session too, and you will need to sign in again.") }
-                        v.el("form") { v =>
-                            v.attr("action", "/settings/sessions/sign-out-all")
-                            v.attr("method", "post")
-                            v.el("div") { v =>
-                                v.attr("class", "form-actions")
-                                v.el("button") { v =>
-                                    v.attr("type", "submit")
-                                    v.attr("class", "btn btn-danger")
-                                    v.text("Sign out of all sessions")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            security_sessions_panel(req, mut v, account.clone())
-            v.el("div") { v =>
-                v.attr("class", "row")
-                link_button(mut v, "/settings/profile", "Profile settings", "btn btn-secondary")
-                link_button(mut v, "/dashboard", "Back to dashboard", "btn btn-ghost")
-            }
-        }
-    })
-    if status != 200u16 { resp.status = status }
-    resp
 }
 
 // --- password reset -----------------------------------------------------------------
 
-priv fn forgot_page(email: str, error: str, info: str, dev_link: str, status: u16) -> http.Response {
-    let resp = app.ui.page("Forgot password", .None, "", { v =>
-        v.el("div") { v =>
-            v.attr("class", "narrow stack")
-            v.el("section") { v =>
-                v.attr("class", "card")
-                v.el("p") { v => v.attr("class", "eyebrow"); v.text("ACCOUNTS") }
-                v.el("h1") { v => v.attr("class", "page-title"); v.text("Forgot password") }
-                v.el("p") { v => v.attr("class", "page-lede"); v.text("Enter the email address on your account and a password reset link will be sent if the account exists.") }
-                app.ui.alert(mut v, "error", error.clone())
-                app.ui.alert(mut v, "info", info.clone())
-                v.el("form") { v =>
-                    v.attr("action", "/forgot-password")
-                    v.attr("method", "post")
-                    app.ui.field(mut v, "Email", "email", "email", email.clone(), "", true)
-                    v.el("div") { v =>
-                        v.attr("class", "form-actions")
-                        app.ui.submit(mut v, "Send reset link")
-                    }
-                }
-                v.el("p") { v =>
-                    v.attr("class", "muted")
-                    v.el("a") { v => v.attr("href", "/login"); v.text("Back to sign in") }
-                }
-            }
-            if !dev_link.is_empty() {
-                v.el("section") { v =>
-                    v.attr("class", "card card-quiet")
-                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Development reset link") }
-                    v.el("p") { v => v.attr("class", "muted"); v.text("Email delivery is in local log mode. This local build also shows the single-use link here and prints it to the server log. It expires in 30 minutes.") }
-                    v.el("p") { v =>
-                        v.attr("class", "break-word")
-                        v.el("a") { v =>
-                            v.attr("href", dev_link.clone())
-                            v.text(dev_link.clone())
-                        }
-                    }
-                }
-            }
+priv fn forgot_page(email: str, error: str, info: str, dev_href: str, status: u16) -> http.Response {
+    app.ui.auth_page("Forgot password", "Enter your email address and we will send a link to choose a new password.", status, { v =>
+        app.ui.alert(mut v, "info", info)
+        v.el("form") { v =>
+            v.attr("action", "/forgot-password")
+            v.attr("method", "post")
+            app.ui.input(mut v, app.ui.Input { label: "Email", name: "email", kind: "email", value: email.clone(), error: error.clone(), required: true, autofocus: email.is_empty() })
+            app.ui.submit_as(mut v, "Send reset link", "btn btn-primary btn-block")
         }
+        dev_link(mut v, "Development reset link", dev_href)
+        foot_link(mut v, "", "/login", "Back to sign in")
     })
-    if status != 200u16 { resp.status = status }
-    resp
 }
 
-/// Shown when no email transport is configured: say so instead of pretending a reset link
-/// was sent, and create no tokens.
+/// No email transport: create no token and do not pretend a link was sent.
 priv fn forgot_unavailable_page() -> http.Response {
-    app.ui.page("Reset password", .None, "", { v =>
-        v.el("section") { v =>
-            v.attr("class", "card narrow")
-            v.el("p") { v => v.attr("class", "eyebrow"); v.text("ACCOUNTS") }
-            v.el("h1") { v => v.attr("class", "page-title"); v.text("Password reset is not configured") }
-            v.el("p") { v => v.attr("class", "page-lede"); v.text("This deployment does not have email delivery configured, so a password reset link cannot be sent.") }
-            app.ui.alert(mut v, "info", "Ask the site administrator to reset your password.")
-            v.el("p") { v =>
-                v.attr("class", "muted")
-                v.el("a") { v => v.attr("href", "/login"); v.text("Back to sign in") }
-            }
-        }
+    app.ui.auth_page("Password reset is not configured", "", 503u16, { v =>
+        app.ui.alert(mut v, "warning", "This site cannot send email yet, so it cannot send a reset link. Ask the site administrator to reset your password.")
+        foot_link(mut v, "", "/login", "Back to sign in")
     })
 }
 
-priv fn reset_page(token: str, error: str, status: u16) -> http.Response {
-    let action = "/reset-password/${token}"
-    let resp = app.ui.page("Reset password", .None, "", { v =>
-        v.el("section") { v =>
-            v.attr("class", "card narrow")
-            v.el("p") { v => v.attr("class", "eyebrow"); v.text("ACCOUNTS") }
-            v.el("h1") { v => v.attr("class", "page-title"); v.text("Reset password") }
-            v.el("p") { v => v.attr("class", "page-lede"); v.text("Choose a new password for your account. You will be signed out everywhere.") }
-            app.ui.alert(mut v, "error", error.clone())
-            v.el("form") { v =>
-                v.attr("action", action.clone())
-                v.attr("method", "post")
-                app.ui.field(mut v, "New password", "password", "password", "", "", true)
-                app.ui.field(mut v, "Confirm password", "confirm_password", "password", "", "", true)
-                v.el("p") { v => v.attr("class", "muted"); v.text(app.modules.auth.password_policy_summary()) }
-                v.el("div") { v =>
-                    v.attr("class", "form-actions")
-                    app.ui.submit(mut v, "Update password")
-                }
-            }
-            v.el("p") { v =>
-                v.attr("class", "muted")
-                v.el("a") { v => v.attr("href", "/login"); v.text("Back to sign in") }
-            }
+priv fn reset_page(token: str, password_error: str, confirm_error: str, status: u16) -> http.Response {
+    app.ui.auth_page("Reset password", "Choose a new password. You will be signed out everywhere.", status, { v =>
+        v.el("form") { v =>
+            v.attr("action", "/reset-password/${token}")
+            v.attr("method", "post")
+            app.ui.input(mut v, app.ui.Input { label: "New password", name: "password", kind: "password", error: password_error.clone(), hint: password_policy_summary(), autocomplete: "new-password", required: true, autofocus: true })
+            app.ui.input(mut v, app.ui.Input { label: "Confirm password", name: "confirm_password", kind: "password", error: confirm_error.clone(), autocomplete: "new-password", required: true })
+            app.ui.submit_as(mut v, "Update password", "btn btn-primary btn-block")
         }
+        foot_link(mut v, "", "/login", "Back to sign in")
     })
-    if status != 200u16 { resp.status = status }
-    resp
 }
 
 priv fn reset_invalid_page() -> http.Response {
-    let resp = app.ui.page("Reset password", .None, "", { v =>
-        v.el("section") { v =>
-            v.attr("class", "card narrow")
-            v.el("p") { v => v.attr("class", "eyebrow"); v.text("ACCOUNTS") }
-            v.el("h1") { v => v.attr("class", "page-title"); v.text("Reset link unavailable") }
-            app.ui.alert(mut v, "error", "This password reset link is invalid or has expired. Request a new link to continue.")
-            v.el("div") { v =>
-                v.attr("class", "row")
-                link_button(mut v, "/forgot-password", "Request a new link", "btn btn-primary")
-                link_button(mut v, "/login", "Back to sign in", "btn btn-secondary")
-            }
-        }
+    app.ui.auth_page("Reset link unavailable", "", 400u16, { v =>
+        app.ui.alert(mut v, "error", "This password reset link is invalid or has expired.")
+        app.ui.link_button(mut v, "/forgot-password", "Request a new link", "btn btn-primary btn-block")
+        foot_link(mut v, "", "/login", "Back to sign in")
     })
-    resp.status = 400u16
-    resp
 }

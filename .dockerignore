@@ -20,6 +20,5 @@ data
 node_modules
 bun.lock
 
-# Local-only tooling and contract notes.
+# Local-only tooling.
 scripts
-CONTRACT.txt

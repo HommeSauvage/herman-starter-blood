@@ -12,14 +12,14 @@ priv fn query_pairs(req: http.Request) -> Vec<(str, str)> {
 }
 
 priv fn render_rename_error(move user: app.identity.User, team: TeamMembershipRow, value: str, message: str) -> http.Response needs { sql.Db, std.sys.Clock, app.config.AppConfig } {
-    let opts = TeamPageOptions { error: message.clone(), rename_value: value.clone(), rename_error: message.clone() }
+    let opts = TeamPageOptions { rename_value: value.clone(), rename_error: message.clone() }
     let resp = render_team_page(move user, team, opts)
     resp.status = 422u16
     resp
 }
 
 priv fn render_invite_error(move user: app.identity.User, team: TeamMembershipRow, email: str, role: str, message: str) -> http.Response needs { sql.Db, std.sys.Clock, app.config.AppConfig } {
-    let opts = TeamPageOptions { error: message.clone(), invite_email: email.clone(), invite_role: role.clone(), invite_error: message.clone() }
+    let opts = TeamPageOptions { invite_email: email.clone(), invite_role: role.clone(), invite_error: message.clone() }
     let resp = render_team_page(move user, team, opts)
     resp.status = 422u16
     resp
@@ -52,7 +52,7 @@ priv fn handle_teams_index(req: http.Request) -> http.Response needs { sql.Db, w
 }
 
 priv fn handle_teams_create(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
-    let user = match app.identity.guard(req) {
+    let user = match app.identity.guard_verified(req) {
         .Ok(u) => u,
         .Err(resp) => return resp,
     }
@@ -94,9 +94,7 @@ priv fn handle_team_show(req: http.Request) -> http.Response needs { sql.Db, web
     if !allowed_for_team(actor, app.authz.TEAM_VIEW, team, "", "") { return team_not_found() }
     let pairs = query_pairs(req)
     let notice = http.Form.get_cloned(pairs, "notice") ?? ""
-    let invited = http.Form.get_cloned(pairs, "invited") ?? ""
-    let mail_state = http.Form.get_cloned(pairs, "mail") ?? ""
-    let opts = TeamPageOptions { notice: notice, invite_token: invited, mail_state: mail_state }
+    let opts = TeamPageOptions { notice: notice }
     render_team_page(move user, team, opts)
 }
 
@@ -159,7 +157,7 @@ priv fn handle_team_delete(req: http.Request) -> http.Response needs { sql.Db, w
 }
 
 priv fn handle_team_invite(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
-    let user = match app.identity.guard(req) {
+    let user = match app.identity.guard_verified(req) {
         .Ok(u) => u,
         .Err(resp) => return resp,
     }
@@ -187,6 +185,12 @@ priv fn handle_team_invite(req: http.Request) -> http.Response needs { sql.Db, w
     if team_has_pending_invite_email(team_id, email, now) {
         return render_invite_error(move user, team, email, role, "An invitation for that email is already pending.")
     }
+    let bucket = app.modules.auth.rate_subject("invite", user.id)
+    if app.modules.auth.rate_hit("team_invite", bucket, INVITE_HOURLY_MAX, 3_600_000i64, now) {
+        let resp = render_invite_error(move user, team, email, role, "You have sent many invitations. Try again in an hour.")
+        resp.status = 429u16
+        return resp
+    }
     let .Some(token) = issue_invite_token() else {
         return server_error("We could not create the invitation. Please try again.")
     }
@@ -205,7 +209,10 @@ priv fn handle_team_invite(req: http.Request) -> http.Response needs { sql.Db, w
     match saved {
         .Ok(_) => {
             let state = queued_state(req, email, team.name.clone(), user.name.clone(), token.raw.clone())
-            web.http.see_other("/teams/${team_id}?invited=${token.raw}&mail=${state}")
+            // Rendered directly, not redirected: the raw token must never reach a URL, where it
+            // would stay in browser history and server logs.
+            let opts = TeamPageOptions { invite_token: token.raw.clone(), mail_state: state }
+            render_team_page(move user, team, opts)
         },
         .Err(_) => server_error("We could not create the invitation. Please try again."),
     }

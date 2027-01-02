@@ -37,7 +37,7 @@ Commands:
 
 Resolution order for blood:
   1. BLOOD_BIN (explicit binary path)
-  2. HERMAN_BLOOD_TOOLCHAIN_DIR (default: the CONTRACT.txt local toolchain)
+  2. HERMAN_BLOOD_TOOLCHAIN_DIR, when set
   3. $HERMAN_BLOOD_HOME/toolchains/v0.0.30/blood, then $HERMAN_BLOOD_HOME/bin/blood
   4. blood on PATH (must report 0.0.30)
 

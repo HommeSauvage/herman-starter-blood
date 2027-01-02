@@ -47,7 +47,7 @@ test "auth forgot password local+mail: generic dev link, hashed single-use token
         assert app.tests.auth_support.outbox_count() == 1i64
         // Invalid format and CSRF create nothing.
         let invalid = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("not-an-email"), "")?
-        assert invalid.status == 200u16
+        assert invalid.status == 422u16
         assert app.tests.auth_support.body_text(invalid).contains("valid email")
         let csrf = app.tests.auth_support.post_no_origin("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?
         assert csrf.status == 403u16
@@ -145,12 +145,12 @@ test "auth production reset with mail: generic response, no token leak, queued a
         assert stale.status == 303u16
         assert app.tests.auth_support.location_of(stale) == "/login"
         let old_login = app.tests.auth_support.login("demo@example.com", "password123")?
-        assert old_login.status == 200u16
+        assert old_login.status == 422u16
         assert app.tests.auth_support.body_text(old_login).contains("Invalid email or password")
         let new_login = app.tests.auth_support.login("demo@example.com", "Cobalt-Meadow-19")?
         assert new_login.status == 303u16
         assert app.tests.auth_support.location_of(new_login) == "/dashboard"
-        assert app.tests.auth_support.security_notification_count("demo@example.com", "password_changed") == 1i64
+        assert app.tests.auth_support.security_notification_count("demo@example.com", "password_reset") == 1i64
         let login_page = app.tests.auth_support.get("/login?reset=1", "")?
         assert login_page.status == 200u16
         assert app.tests.auth_support.body_text(login_page).contains("Your password has been updated")
@@ -165,13 +165,13 @@ test "auth forgot password without mail (production and local) is honestly unava
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let page = app.tests.auth_support.get("/forgot-password", "")?
-        assert page.status == 200u16
+        assert page.status == 503u16
         let html = app.tests.auth_support.body_text(page)
         assert html.contains("Password reset is not configured")
         assert !html.contains("action=\"/forgot-password\"")
         assert !html.contains("reset_")
         let resp = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?
-        assert resp.status == 200u16
+        assert resp.status == 503u16
         let resp_html = app.tests.auth_support.body_text(resp)
         assert resp_html.contains("Password reset is not configured")
         assert !resp_html.contains("reset-password")
@@ -180,7 +180,7 @@ test "auth forgot password without mail (production and local) is honestly unava
         assert rows == 0i64
         assert app.tests.auth_support.outbox_count() == 0i64
         let unknown = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("ghost@example.com"), "")?
-        assert unknown.status == 200u16
+        assert unknown.status == 503u16
         assert app.tests.auth_support.body_text(unknown).contains("Password reset is not configured")
         assert (app.tests.auth_support.post_no_origin("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?).status == 403u16
         let rows_after: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
@@ -193,10 +193,10 @@ test "auth forgot password local dev without mail shows unavailable and creates 
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let page = app.tests.auth_support.get("/forgot-password", "")?
-        assert page.status == 200u16
+        assert page.status == 503u16
         assert app.tests.auth_support.body_text(page).contains("Password reset is not configured")
         let resp = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?
-        assert resp.status == 200u16
+        assert resp.status == 503u16
         assert app.tests.auth_support.body_text(resp).contains("Password reset is not configured")
         assert !app.tests.auth_support.body_text(resp).contains("reset_")
         let rows: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
@@ -219,10 +219,10 @@ test "auth reset link changes the password once, revokes sessions, and expires" 
         assert form.status == 200u16
         assert app.tests.auth_support.body_text(form).contains(path)
         let short = app.tests.auth_support.post(path, app.tests.auth_support.form_of_reset("short", "short"), "")?
-        assert short.status == 200u16
+        assert short.status == 422u16
         assert app.tests.auth_support.body_text(short).contains("at least")
         let mismatch = app.tests.auth_support.post(path, app.tests.auth_support.form_of_reset("Cobalt-Meadow-19", "different99"), "")?
-        assert mismatch.status == 200u16
+        assert mismatch.status == 422u16
         assert app.tests.auth_support.body_text(mismatch).contains("do not match")
         let csrf = app.tests.auth_support.post_no_origin(path, app.tests.auth_support.form_of_reset("Cobalt-Meadow-19", "Cobalt-Meadow-19"), "")?
         assert csrf.status == 403u16
@@ -234,7 +234,7 @@ test "auth reset link changes the password once, revokes sessions, and expires" 
         assert stale.status == 303u16
         assert app.tests.auth_support.location_of(stale) == "/login"
         let old_login = app.tests.auth_support.login("demo@example.com", "password123")?
-        assert old_login.status == 200u16
+        assert old_login.status == 422u16
         assert app.tests.auth_support.body_text(old_login).contains("Invalid email or password")
         let new_login = app.tests.auth_support.login("demo@example.com", "Cobalt-Meadow-19")?
         assert new_login.status == 303u16
@@ -251,7 +251,7 @@ test "auth reset link changes the password once, revokes sessions, and expires" 
         assert bogus.status == 400u16
         let bogus_post = app.tests.auth_support.post("/reset-password/reset_bogus-token", app.tests.auth_support.form_of_reset("Granite-Willow-63", "Granite-Willow-63"), "")?
         assert bogus_post.status == 400u16
-        assert app.tests.auth_support.security_notification_count("demo@example.com", "password_changed") == 1i64
+        assert app.tests.auth_support.security_notification_count("demo@example.com", "password_reset") == 1i64
         let uid = app.tests.auth_support.user_id_of("demo@example.com")
         app.tests.auth_support.age_throttles("reset_request", uid, 60_001i64)
         let forgot2 = app.tests.auth_support.post("/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "")?
@@ -268,6 +268,6 @@ test "auth reset link changes the password once, revokes sessions, and expires" 
         let still_new = app.tests.auth_support.login("demo@example.com", "Cobalt-Meadow-19")?
         assert still_new.status == 303u16
         let still_old = app.tests.auth_support.login("demo@example.com", "password123")?
-        assert still_old.status == 200u16
+        assert still_old.status == 422u16
     }
 }

@@ -1,29 +1,9 @@
 # Recipe — uploads and media
 
-`uploads` (range 600–699, "safe image library" at `/media`) is **catalog-only / paused** and
-is not installed in the default starter. When it is available in the catalog and installed,
-use it as-is. If a brief needs image uploads and the module is unavailable, build the minimal
-version inside an installed module following every rule below — do not relax them.
+There is no uploads module. When a feature needs files from users, add them to that feature's module
+and follow every rule here.
 
-## If the uploads module is installed
-
-- Routes: `GET /media` (owner's library grid + multipart upload form + notices),
-  `POST /media` (upload), `GET /media/{id}` (detail/preview/visibility/delete),
-  `GET /media/{id}/file` (bytes), `POST /media/{id}` (update alt/public),
-  `POST /media/{id}/delete` (confirm + delete row/file).
-- Storage: files live under the uploads directory derived from `DATABASE_PATH`:
-  `$(dirname DATABASE_PATH)/uploads` (`data/uploads` locally, `/data/uploads` on the
-  platform volume; `data/uploads` for `:memory:`). Keep SQLite and uploads on the same
-  persistent volume; on the platform that means `DATABASE_PATH=/data/db` (or `/data/app.db`)
-  so uploads land in `/data/uploads`.
-- Run `./scripts/preflight.sh`: it reports the uploads dir, writability, whether the module
-  is installed, and warns if a production uploads dir is outside `/data`.
-- Ownership: only the owner manages files; `/media/{id}/file` is readable by the owner always
-  and by others only when `is_public` is on; missing/unauthorized → 404.
-- Removal: remove the uploads module with `./scripts/modules.sh remove uploads --yes` (no
-  dependents); rows/files remain on disk as residue — clean them up deliberately if desired.
-
-## Non-negotiable rules if you implement uploads inline
+## Rules
 
 1. **Auth + verified guard** on all routes (`guard_verified`), CSRF via the guard on every
    POST; owner-scoped SQL for read/update/delete.
@@ -50,4 +30,4 @@ version inside an installed module following every rule below — do not relax t
    headers, delete; plus a real `curl -F` multipart upload and `/media/{id}/file` byte check
    (public vs private). Keep evidence under 50 lines.
 9. **UI** — responsive `.grid`/`.card` tiles with previews, alt text, visibility badge,
-   copy URL, empty state with upload CTA, delete confirm; works at 375px in both themes.
+   copy URL, empty state with upload CTA, delete confirm; works at 390px in both themes.

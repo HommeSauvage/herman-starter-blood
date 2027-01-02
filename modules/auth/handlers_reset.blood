@@ -1,0 +1,92 @@
+/// Forgotten password: request a single-use emailed link, then choose a new password.
+namespace app.modules.auth
+
+priv fn handle_forgot_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    if app.identity.signed_in(req) { return web.http.see_other("/dashboard") }
+    if !reset_available() { return forgot_unavailable_page() }
+    forgot_page("", "", "", "", 200u16)
+}
+
+priv fn handle_forgot_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
+    if !csrf_ok(req) { return forbidden_response() }
+    if !reset_available() { return forgot_unavailable_page() }
+    let pairs = form_pairs(req)
+    let email_raw = field(pairs, "email")
+    let email = app.identity.normalize_email(email_raw)
+    if !valid_email(email) {
+        return forgot_page(email_raw, "Enter a valid email address.", "", "", 422u16)
+    }
+    let rate_now = app.identity.now_ms()
+    let ip_key = rate_ip(req)
+    let email_key = rate_email(email.clone())
+    if rate_hit("forgot_ip", ip_key, 10, 900_000i64, rate_now) || rate_hit("forgot_email", email_key, 5, 900_000i64, rate_now) {
+        audit_event(req, "".clone(), "password_reset_requested", "throttled")
+        return forgot_page(email_raw, "Too many reset requests. Wait a few minutes and try again.", "", "", 429u16)
+    }
+    let info = "If an account exists for that email, a password reset link has been prepared."
+    let now = rate_now
+    let dev_link = ""
+    match app.identity.find_user_by_email(email) {
+        .Some(account) => {
+            if !throttle_recent("reset_request", account.id, RESEND_WINDOW_MS, now) {
+                audit_event(req, account.id.clone(), "password_reset_requested", "ok")
+                let link = issue_reset_for(req, account)
+                if app.config.AppConfig.dev_mode() { dev_link = link }
+            }
+        },
+        .None => {},
+    }
+    forgot_page(email_raw, "", info, dev_link, 200u16)
+}
+
+priv fn handle_reset_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let token = req.param(0u64) ?? ""
+    if token.is_empty() { return reset_invalid_page() }
+    let token_hash = web.auth.hash_token(token)
+    let now = app.identity.now_ms()
+    match find_password_reset(token_hash, now) {
+        .Some(_reset) => reset_page(token, "", "", 200u16),
+        .None => reset_invalid_page(),
+    }
+}
+
+priv fn handle_reset_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    if !csrf_ok(req) { return forbidden_response() }
+    let token = req.param(0u64) ?? ""
+    if token.is_empty() { return reset_invalid_page() }
+    let token_hash = web.auth.hash_token(token)
+    let now = app.identity.now_ms()
+    let ip_key = rate_ip(req)
+    let token_key = rate_subject("reset_token", token_hash.clone())
+    if rate_hit("reset_ip", ip_key, 10, 900_000i64, now) || rate_hit("reset_token", token_key, 5, 900_000i64, now) {
+        return too_many_page()
+    }
+    match find_password_reset(token_hash, now) {
+        .None => reset_invalid_page(),
+        .Some(reset) => {
+            let pairs = form_pairs(req)
+            let password = first_field(pairs, ["password", "new_password"])
+            let confirm = first_field(pairs, ["confirm_password", "password_confirmation"])
+            match app.identity.find_user_by_id(reset.user_id) {
+                .None => reset_invalid_page(),
+                .Some(account) => {
+                    let problem = password_problem(password, account.name.clone(), account.email.clone())
+                    if !problem.is_empty() { return reset_page(token, problem, "", 422u16) }
+                    if confirm != password { return reset_page(token, "", "Passwords do not match.", 422u16) }
+                    if password_matches(password, account.password_hash) { return reset_page(token, "Choose a new password that is different from your current one.", "", 422u16) }
+                    let password_hash = match hash_new_password(password) { .Some(h) => h, .None => return server_error() }
+                    let consumed = consume_password_reset(reset.id, now) catch { _ => return server_error() }
+                    if consumed <= 0i64 { return reset_invalid_page() }
+                    let updated = update_user_password(account.id, password_hash) catch { _ => return server_error() }
+                    if updated <= 0i64 { return server_error() }
+                    purge_password_resets(account.id)
+                    purge_two_factor_challenges(account.id)
+                    let _ = app.identity.revoke_user_sessions(account.id.clone())
+                    clear_login_failures(account.email)
+                    let _ = security_alert(req, account.id, "password_reset")
+                    with_cleared_cookie(web.http.see_other("/login?reset=1"))
+                },
+            }
+        },
+    }
+}

@@ -140,7 +140,7 @@ LOCK_HASHES
 fi
 
 # --- effective env ----------------------------------------------------------
-app_name="$(env_value APP_NAME 'Herman Blood Starter')"
+app_name="$(sed -n 's/^pub const NAME: str = "\(.*\)"$/\1/p' "${ROOT}/app/brand.blood")"
 app_env="$(env_value APP_ENV local)"
 app_url="$(env_value APP_URL '')"
 db_path="$(env_value DATABASE_PATH data/app.db)"

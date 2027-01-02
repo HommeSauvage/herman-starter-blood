@@ -191,7 +191,7 @@ priv fn client_script() -> str {
             })
             .then(function (result) {
               setStatus(status, "success", "Signed in. Redirecting...");
-              window.location.assign(localRedirect(result.redirect, "/dashboard"));
+              window.location.assign(localRedirect(form.getAttribute("data-next") || result.redirect, "/dashboard"));
             })
             .catch(function (error) {
               busy = false;

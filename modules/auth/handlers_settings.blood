@@ -1,0 +1,200 @@
+/// Signed-in account pages: dashboard, profile, security, appearance, and account deletion.
+namespace app.modules.auth
+
+priv const PASSWORD_FAIL_MAX: i64 = 10i64
+priv const PASSWORD_FAIL_WINDOW_MS: i64 = 900_000i64
+
+/// Confirms the current password before a sensitive change. Returns the message to show, or "" when
+/// it matches. Wrong guesses share one limit per account across every form that asks.
+priv fn current_password_problem(req: http.Request, account: app.identity.User, password: str) -> str needs { sql.Db, crypto.Crypto, std.sys.Clock, app.config.AppConfig } {
+    if password.is_empty() { return "Enter your current password." }
+    let now = app.identity.now_ms()
+    let key = rate_subject("password_change", account.id)
+    if rate_blocked("password_change_fail", key, PASSWORD_FAIL_MAX, PASSWORD_FAIL_WINDOW_MS, now) { return PASSWORD_LOCKED.clone() }
+    if password_matches(password, account.password_hash) {
+        rate_clear("password_change_fail", key)
+        return ""
+    }
+    rate_record("password_change_fail", key, now)
+    audit_event(req, account.id, "password_check_failed", "fail")
+    "Your current password is incorrect."
+}
+
+priv const PASSWORD_LOCKED: str = "Too many failed password attempts. Wait a few minutes and try again."
+
+priv fn problem_status(problem: str) -> u16 { if problem == PASSWORD_LOCKED { 429u16 } else { 422u16 } }
+
+// --- dashboard ----------------------------------------------------------------------
+
+/// GET /dashboard. The page itself belongs to the product: see app/dashboard.blood.
+priv fn handle_dashboard_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Err(resp) => resp,
+        .Ok(account) => {
+            let activity: Vec<(str, i64)> = []
+            let events = list_audit_events(account.id, 5i64)
+            for i in 0..events.len() { activity.push((audit_label(events[i].event), events[i].created_at_ms)) }
+            app.dashboard.page(account, app.dashboard.Account {
+                sessions: count_active_sessions(account.id, app.identity.now_ms()),
+                two_factor: two_factor_enabled(account.id),
+                unread: app.modules.notifications.unread_count(account.id),
+                notice: if query_flag(req, "verified", "1") { "Your email address is verified." } else { "" },
+                activity,
+            })
+        },
+    }
+}
+
+// --- profile ------------------------------------------------------------------------
+
+priv fn handle_profile_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard(req) {
+        .Err(resp) => resp,
+        .Ok(account) => profile_page(req, account, ProfileForm { name: account.name.clone(), email: account.email.clone() }, 200u16),
+    }
+}
+
+priv fn handle_profile_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
+    let account = match app.identity.guard(req) { .Ok(user) => user, .Err(resp) => return resp }
+    let pairs = form_pairs(req)
+    let form = ProfileForm { name: field(pairs, "name"), email: field(pairs, "email") }
+    let name = form.name.trim().clone()
+    let email = app.identity.normalize_email(form.email)
+    let email_changed = email != account.email
+    form.name_error = name_problem(name)
+    if !valid_email(email) { form.email_error = "Enter a valid email address." }
+    if form.email_error.is_empty() && email_changed {
+        if !registration_available() {
+            form.email_error = "Changing your email address is unavailable because email delivery is not configured."
+        } else if app.identity.find_user_by_email(email) is .Some(_) {
+            form.email_error = EMAIL_IN_USE.clone()
+        }
+    }
+    if !form.name_error.is_empty() || !form.email_error.is_empty() { return profile_page(req, account, form, 422u16) }
+    if email_changed {
+        form.password_error = current_password_problem(req, account, field(pairs, "current_password"))
+        if !form.password_error.is_empty() { return profile_page(req, account, form, problem_status(form.password_error)) }
+    }
+    let verified = if email_changed { 0i64 } else { account.email_verified_at }
+    let updated = update_user_profile(account.id, name, email, verified) catch {
+        sql.Error.UniqueViolation => {
+            form.email_error = EMAIL_IN_USE.clone()
+            return profile_page(req, account, form, 422u16)
+        },
+        _ => return server_error(),
+    }
+    if updated <= 0i64 { return server_error() }
+    if !email_changed { return web.http.see_other("/settings/profile?saved=1") }
+
+    purge_email_verifications(account.id)
+    purge_password_resets(account.id)
+    purge_two_factor_challenges(account.id)
+    let token_raw = issue_verification_for(req, account.id, name, email, "")
+    let _ = security_alert(req, account.id, "email_changed")
+    alert_previous_address(account.email, email)
+    let _ = app.identity.revoke_user_sessions(account.id)
+    let dev = if app.config.AppConfig.dev_mode() && !token_raw.is_empty() { "&dev=${token_raw}" } else { "" }
+    start_session_redirect(req, account.id, "/verify-email?sent=1${dev}")
+}
+
+priv const EMAIL_IN_USE: str = "That email address is already in use."
+
+/// The old address is the one the owner still reads if somebody else made the change.
+priv fn alert_previous_address(old_email: str, new_email: str) needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    if !app.modules.mail.available() { return }
+    let app_name = app.config.AppConfig.app_name()
+    let _ = app.modules.mail.enqueue("security", old_email, "Your ${app_name} email address was changed", "The email address on your ${app_name} account was changed from this address to ${new_email}. If you did not make this change, contact support right away.")
+}
+
+// --- security -----------------------------------------------------------------------
+
+priv fn security_state_page(req: http.Request, account: app.identity.User, form: PasswordForm, status: u16) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let two_factor_on = two_factor_enabled(account.id)
+    let recovery_left = if two_factor_on { count_unused_recovery_codes(account.id) } else { 0i64 }
+    security_page(req, account, two_factor_on, recovery_left, form, status)
+}
+
+priv fn handle_security_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Err(resp) => resp,
+        .Ok(account) => security_state_page(req, account, PasswordForm {}, 200u16),
+    }
+}
+
+priv fn handle_security_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let account = match app.identity.guard_verified(req) { .Ok(user) => user, .Err(resp) => return resp }
+    let pairs = form_pairs(req)
+    let password = first_field(pairs, ["new_password", "password"])
+    let confirm = first_field(pairs, ["confirm_password", "password_confirmation"])
+    let form = PasswordForm {}
+    form.current_error = current_password_problem(req, account, first_field(pairs, ["current_password", "current"]))
+    if form.current_error == PASSWORD_LOCKED { return security_state_page(req, account, form, 429u16) }
+    form.new_error = password_problem(password, account.name, account.email)
+    if form.new_error.is_empty() && confirm != password { form.confirm_error = "New passwords do not match." }
+    if form.current_error.is_empty() && form.new_error.is_empty() && password_matches(password, account.password_hash) {
+        form.new_error = "Choose a new password that is different from your current one."
+    }
+    if !form.current_error.is_empty() || !form.new_error.is_empty() || !form.confirm_error.is_empty() {
+        return security_state_page(req, account, form, 422u16)
+    }
+    let password_hash = match hash_new_password(password) { .Some(h) => h, .None => return server_error() }
+    let updated = update_user_password(account.id, password_hash) catch { _ => return server_error() }
+    if updated <= 0i64 { return server_error() }
+    // Revoke every existing session, then issue a fresh one for this browser.
+    let _ = app.identity.revoke_user_sessions(account.id)
+    purge_two_factor_challenges(account.id)
+    purge_password_resets(account.id)
+    clear_login_failures(account.email)
+    let _ = security_alert(req, account.id, "password_changed")
+    start_session_redirect(req, account.id, "/settings/security?password_changed=1")
+}
+
+priv fn handle_sign_out_all_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Err(resp) => resp,
+        .Ok(account) => {
+            let _ = app.identity.revoke_user_sessions(account.id)
+            audit_event(req, account.id, "sign_out_all", "ok")
+            with_cleared_cookie(web.http.see_other("/login"))
+        },
+    }
+}
+
+// --- appearance ---------------------------------------------------------------------
+
+priv fn handle_appearance_get(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard(req) {
+        .Err(resp) => resp,
+        .Ok(account) => appearance_page(account, app.theme.choice(req), query_flag(req, "saved", "1")),
+    }
+}
+
+priv fn handle_appearance_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard(req) {
+        .Err(resp) => resp,
+        .Ok(_) => {
+            let chosen = field(form_pairs(req), "theme")
+            web.http.see_other("/settings/appearance?saved=1").with_header("Set-Cookie", app.theme.cookie_header(chosen))
+        },
+    }
+}
+
+// --- account deletion ---------------------------------------------------------------
+
+/// POST /settings/account/delete. Needs the password. Installed modules can refuse (a team that
+/// would lose its only owner) and then remove their own rows before the account goes.
+priv fn handle_account_delete_post(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let account = match app.identity.guard(req) { .Ok(user) => user, .Err(resp) => return resp }
+    let form = ProfileForm { name: account.name.clone(), email: account.email.clone() }
+    form.delete_error = current_password_problem(req, account, field(form_pairs(req), "current_password"))
+    if !form.delete_error.is_empty() { return profile_page(req, account, form, problem_status(form.delete_error)) }
+    form.delete_error = app.modules.account_deletion_problem(account.id)
+    if !form.delete_error.is_empty() { return profile_page(req, account, form, 422u16) }
+    app.modules.delete_account_data(account.id) catch { _ => return server_error() }
+    if !delete_account(account) { return server_error() }
+    if app.modules.mail.available() {
+        let app_name = app.config.AppConfig.app_name()
+        let _ = app.modules.mail.enqueue("security", account.email, "Your ${app_name} account was deleted", "Your ${app_name} account and its data were deleted. If you did not do this, contact support right away.")
+    }
+    with_cleared_cookie(web.http.see_other("/login?deleted=1"))
+}

@@ -1,6 +1,6 @@
 ---
 name: blood-development
-description: Write and change Blood 0.0.30 code in the Herman Blood starter. Covers first-try syntax, ownership, effects (needs/fails), HTTP routes and handlers, SQL/SQLite, forms and validation, module structure, and the traps agents hit here. Use before editing any .blood file under app/, modules/, or tests/.
+description: Write and change Blood 0.0.30 code in this app. Covers first-try syntax, ownership, effects (needs/fails), HTTP routes and handlers, SQL/SQLite, forms and validation, module structure, and the traps agents hit here. Use before editing any .blood file under app/, modules/, or tests/.
 ---
 
 # Blood development in this starter
@@ -17,11 +17,7 @@ blood show --docs web.http.page
 ./scripts/blood.sh check --all-errors
 ```
 
-Heavy `blood` commands in the scripts take one per-checkout compiler lock; run them through
-`scripts/blood.sh` or `scripts/check.sh`, not bare `blood` alongside another compile. Iterate
-with `./scripts/check.sh --quick` or targeted tests; run full `./scripts/check.sh` at
-milestones. See `blood-testing` for the measured memory limits (cold full test ~4 GB, warm
-~2.3 GB, server ~35 MB).
+Run the compiler through the scripts. They take a lock, because one compile uses 3 to 4 GB.
 
 ## First-try rules (read before writing)
 
@@ -42,7 +38,9 @@ milestones. See `blood-testing` for the measured memory limits (cold full test ~
   `match` on `str` supports `"a" | "b" =>`. Enum variants: `fail .NotFound`; catch arms
   qualify variants (`sql.Error.UniqueViolation => ...`).
 - Closures go inline into calls: `v.el("div") { v => ... }`; parenthesize closures in
-  `if`/`while`/`match`/`for` headers. Stored closures cannot capture.
+  `if`/`while`/`match`/`for` headers. Do not keep a closure in a `let` to pass it on: write it inline
+  or use a named function.
+- A `const` can be a `match` pattern only when its value is a single literal.
 - Do not add `useEffect`/`useState` analogues: pages are server-rendered functions. No
   client state, no JSON APIs unless a module truly needs them (passkeys is the exception).
 - No enums as generics tricks, no `dyn`, no associated types; use `enum`, `<T: Trait>`, or a
@@ -65,8 +63,9 @@ priv fn server_error(context: str, e: sql.Error) -> http.Response needs { std.sy
   `crypto.Crypto`, `std.sys.Random`, `std.sys.Stdio`, `std.sys.Fs`, `std.sys.Env`,
   `app.config.AppConfig`). A function may only call what its `needs` row (or its callers' ambient
   stack) provides; tests and `main` wire layers with `provide { ... } { ... }`.
-- Module contract signatures fix the services each export receives. Do not add new required
-  services to modules; the core contract is closed. Services available: `std.sys.Host`,
+- A module's exports have fixed `needs` lists (see `blood-modules`), and its own functions can use
+  only what those provide. `std.sys.Host` and `http.Client.Host` can be provided only in `main` or a
+  test. The database cannot be shared with a background task. Services available: `std.sys.Host`,
   `sql.sqlite.Open/Memory`, `web.auth.sql.Store`, `crypto.awslc.Sys`, `crypto.awslc.Live`,
   `app.config.Live(cfg)`, `app.routes.Site`, plus `http.Client.Host` inside `work()`.
 - Catch specific variants first, then a fallback; never swallow errors silently. `catch` guards
@@ -116,8 +115,7 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 }
 ```
 
-- Every module registers routes inside its reserved id range (`module.json` `routeBase` /
-  `routeLimit`); duplicates fail at compile time. `handle(req)` dispatches on
+- Every module registers routes inside its reserved id range (`ROUTE_BASE` and `ROUTE_LIMIT`); duplicates fail at compile time. `handle(req)` dispatches on
   `req.route_id()` and returns 404 for unknown ids in range.
 - Static paths beat `{id}` params regardless of registration order (`/notes/new` vs
   `/notes/{id}`). Read params with `req.param(0u64) ?? ""`, query with
@@ -132,10 +130,9 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
   `email_verified_at == 0`). Guests posting (login/register/forgot/passkey sign-in) call
   `web.http.check_csrf(req, "", app.config.AppConfig.trust_forwarded_host())` and return 403
   on failure. Redirect after success: `web.http.see_other("/path?notice=created")`.
-- Pages: `app.ui.page(title, .Some(user), "/notes", { v => ... })` or
-  `app.ui.error_page(status, title, message)`. For custom `<head>` (SEO blog pages, passkey
-  JS) use `web.Head` + `web.http.page(head, .Static, false)` (or `.Tap` when external script
-  is required). No inline scripts/styles.
+- Pages: `app.ui.page(title, .Some(user), "/notes", { v => ... })`, or `app.ui.page_with` for a
+  status, layout, or `<head>` details. Errors: `app.ui.error_page(status, title, message)`. See
+  `blood-ui`.
 - Sessions: use the core helpers `app.identity.issue_session(req, user_id)` (mint + hashed
   token + metadata, returns `SessionIssue { session_id, token_raw }`),
   `app.identity.rotate_session(req, user_id, old_session_id)`, `revoke_session`,
@@ -144,8 +141,7 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
   Do not hand-mint sessions in new code; see `modules/auth` and `modules/passkeys` for the
   pattern. Password hashing: `web.auth.hash_password(pw, salt)` /
   `web.auth.verify_password(pw, phc)`.
-- Errors: `422` for validation re-renders (set `response.status = 422u16` — see
-  `with_status`), `403` for CSRF/role/ownership refusal, `404` for missing **and** foreign
+- Errors: `422` for validation re-renders (pass the status to `page_with`), `403` for CSRF/role/ownership refusal, `404` for missing **and** foreign
   records, `410` for expired/used tokens/invitations, `429` for throttling.
 
 ## SQL and migrations
@@ -187,14 +183,9 @@ let done: Result<bool, sql.Error> = try {
   The `list_for_user` snippet above is a simple single-owner query example, not a page query.
 - **Workers/batches:** query only the due batch in SQL (`WHERE ... ORDER BY ... LIMIT N`), claim
   rows before sending, and keep payloads bounded; see `modules/mail/outbox.blood`.
-- Migrations are forward-only `sql.Migration { version, name, up }` entries returned from the
-  owning module's `migrations()`. Versions are globally unique; the runner sorts all
-  migrations ascending before applying. Legacy modules applied 1001–4001, so new migrations
-  for existing modules use high bands above 4001: core 1 + 9201/9202; auth legacy 1001–1004 +
-  9001–9009 (flows) + 9051–9054 (hardening); teams 2001–2003; notes 3001 + 9100; posts 4001;
-  passkeys 9301–9304; notifications 7001/7002; mail 8001; uploads 6001+ (paused). SQLite DDL
-  only; no `BEGIN`/`COMMIT` inside `up`; never edit an applied migration — append the next
-  version (above 4001).
+- Migrations are `sql.Migration { version, name, up }` entries from the module's `migrations()`. The
+  version is the current UTC time, `YYYYMMDDHHMMSS`. SQLite DDL, no `BEGIN`/`COMMIT`. Never edit one
+  that has run. See `blood-modules`.
 - Seed functions are idempotent, catch every failure, return the count they created, and use
   `DEMO_EMAIL` / `DEMO_PASSWORD` overrides (defaults `demo@example.com` / `password123`). Never
   overwrite existing rows when seeding.
@@ -211,89 +202,24 @@ let done: Result<bool, sql.Error> = try {
    `app.ui.alert(mut v, "error", "Check the highlighted fields and try again.")`; set 422.
 4. On success: write, then `web.http.see_other("/path?notice=code")`; map `notice` query codes
    to `app.ui.alert(mut v, "success", message)` on the target page.
-5. Destructive actions: require an explicit confirm field (`confirm`) or a confirmation page and
-   verify it server-side; use `.btn-danger` and clear copy ("Delete team permanently").
+5. Deletes: a GET page with `app.ui.confirm_form`, and a handler that checks `confirm`.
 6. Lengths: `std.text.char_count(...)` for user-facing limits; `email.len()` counts bytes for
    storage guards. See `modules/notes/forms.blood` and `modules/posts/forms.blood`.
 
-## Module structure and copy patterns
-
-Modules are copy-in source at `modules/<id>/*.blood` in namespace `app.modules.<id>`; tests live
-at `tests/modules/<id>/*.blood`. The generated `app/modules.blood` (from
-`scripts/modules.sh` / the catalog installer) wires them; **never hand-edit it**.
-
-Exports every module must provide (exact signatures in `CONTRACT.txt`):
-`nav(signed_in)`, `routes(mut b)`, `migrations()`, `seed()`, `handle(mut req)`; modules with
-`"worker": true` in `module.json` also export `work(limit) -> u64`. A typical feature splits
-into `model.blood` (rows, drafts, errors), `forms.blood` (parsing/validation), `repo.blood`
-(SQL), `policy.blood` (ownership/authorization), `pages.blood` (markup via `app.ui`),
-`handlers.blood`/`routes.blood` (guards, dispatch, redirects), `seed.blood`. Keep files well
-under 500 lines and functions small.
-
-Copy these patterns:
+## Which file to copy
 
 | Need | Read |
 |---|---|
-| Owned CRUD, list/detail/form, validation, notices, 422 | `modules/notes/` (read `routes.blood`, `pages.blood`, `forms.blood`, `repo.blood`, `policy.blood`, `seed.blood`) |
-| Team membership, roles, invitations, danger zone | `modules/teams/` |
-| Auth flows, sessions, password reset, 2FA, verification | `modules/auth/` |
-| Public pages with custom head + safe Markdown | `modules/posts/` |
-| Background outbox worker + retries | `modules/mail/` |
-| Notifications (in-app + email channel) | `modules/notifications/` |
-| WebAuthn JSON endpoints + external script | `modules/passkeys/` |
-| Authorization checks (gates/policies/team roles) | `app/authz.blood` + `modules/teams/` |
-| Mail sending from a module | `app.modules.mail.enqueue/available/absolute_link` |
-| Emails + alerts helpers | `modules/notifications/`, `modules/auth/` |
+| A record with list, form, and delete | `./scripts/modules.sh new <id>`, then edit what it wrote |
+| Records shared with a team, search, filters | `modules/notes/` |
+| Roles, invitations, several tables in one transaction | `modules/teams/` |
+| Public pages, search-engine tags, Markdown | `modules/posts/` |
+| Background work with retries | `modules/mail/outbox.blood` |
+| JSON endpoints and a script file | `modules/passkeys/` |
+| Settings pages, password confirmation | `modules/auth/handlers_settings.blood` |
 
-Module boundaries: modules may call **core** APIs (`app.identity`, `app.config`, `app.ui`,
-`app.authz`, `app.db`) and only the explicitly exported helper APIs of **required** modules
-(e.g. notes calls `app.modules.teams.choices_for_user`; auth/teams call
-`app.modules.notifications.*`; mail owns `app.modules.mail.*`). Declare the dependency in
-`module.json` `requires.modules` — the installer refuses missing/unsatisfied deps and refuses
-removing a module another installed module requires. Never reference an absent module's
-namespace directly; guard optional integrations with `app.modules.installed("name")` (e.g.
-auth links passkeys only when installed). The generated `app.modules.work(limit)` aggregates
-worker modules; `app.modules.gate()` aggregates module policies (`"policies": true` +
-`register_policies(mut gate)`).
-
-Interaction patterns added in v0.2 (see the dedicated skills):
-
-- **Mail** — the `mail` module owns the outbox + worker. Emit mail with
-  `app.modules.mail.enqueue(kind, to, subject, body)`; check
-  `app.modules.mail.available()` first and behave honestly when false; build links with
-  `app.modules.mail.absolute_link(req, "/path")`. Deliver with `./target/app work`
-  (`scripts/work.sh`); inspect local mail at `GET /dev/mailbox` (never in production).
-- **Notifications** — call `app.modules.notifications.notify/notify_security/notify_invite`
-  instead of composing mail yourself; they write the in-app inbox and route the email channel
-  by category/preference.
-- **Authorization** — use `app.authz` gates/policies and the shared team role matrix; do not
-  hand-roll role string checks in new code. Handler pattern:
-
-  ```blood
-  let gate = app.modules.gate()
-  let actor = app.authz.Actor.from_user(user)
-  let resource = app.authz.Resource { kind: "note", id: note.id.clone(), owner_id: note.user_id.clone(), team_id: note.team_id.clone(), actor_team_role: role }
-  let decision = gate.authorize(actor, app.authz.UPDATE, resource)
-  if !decision.allowed { return app.ui.denied(decision, "Only the owner can update this note.") }
-  ```
-
-  Register policies in `register_policies(mut gate: app.authz.Gate)` (module.json
-  `"policies": true`); use `gate.can(actor, ability, resource)` to hide actions in views.
-  See `blood-authz`.
-
-## Verification
-
-```sh
-./scripts/check.sh          # blood check --all-errors + native tests + fast build
-./scripts/preflight.sh      # environment facts (toolchain, DB, mail, worker, modules)
-./scripts/report.sh         # one-line JSON snapshot for agents
-./scripts/modules.sh validate   # installed module/lockfile/registry consistency
-```
-
-Exercise real forms against a server you started on an unused port with a captured PID and a
-matching `Origin` header (see `blood-testing`). Keep evidence short (status codes, locations,
-SQL counts). Do not write tests unless asked (the Testing Agent rule in the repo `AGENTS.md`
-applies to the starter too: add tests only when they are part of the requested deliverable).
+A module may call `app.*` and the `pub` functions of other modules. Run `./scripts/modules.sh lock`
+after adding such a call. Details are in `blood-modules`.
 
 ## Traps that bite in this repo
 
@@ -303,8 +229,9 @@ applies to the starter too: add tests only when they are part of the requested d
   concatenation.
 - Struct field names must match selected column aliases; joins need explicit `AS` names.
 - `let id = req.param(0u64) ?? ""` — `param` returns `Option<str>`.
-- A `response.status = 422u16` mutation on a moved response needs `let mut`-style ownership:
-  follow the existing `with_status(move response, status)` helper.
+- `let` bindings can be reassigned and changed. `let mut` is an error.
+- A function that calls `app.identity.now_ms()` needs `std.sys.Clock`. The compiler names the missing
+  service: add it to `needs`, then to each caller.
 - In closures (`{ v => ... }`), capture by borrowing; clone strings before storing them in
   markup or moving them into helpers. Loops over rows usually clone `id`/`title` first.
 - No `if let`; use `if x is .Some(v)` or `let .Some(v) = x else { ... }`.

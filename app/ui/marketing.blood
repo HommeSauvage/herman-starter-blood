@@ -1,0 +1,114 @@
+/// Sections for public pages. Compose them top to bottom; each is a full-width block.
+namespace app.ui
+
+/// Opening statement with up to two calls to action. Pass "" labels to omit a button.
+pub struct Hero {
+    pub title: str
+    pub lede: str
+    pub primary_label: str = ""
+    pub primary_href: str = ""
+    pub secondary_label: str = ""
+    pub secondary_href: str = ""
+}
+
+pub fn hero(mut v: web.View<()>, h: Hero) {
+    v.el("section") { v =>
+        v.attr("class", "hero")
+        v.el("h1") { v => v.text(h.title.clone()) }
+        v.el("p") { v => v.attr("class", "hero-lede"); v.text(h.lede.clone()) }
+        v.el("div") { v =>
+            v.attr("class", "row")
+            if !h.primary_label.is_empty() { link_button(mut v, h.primary_href, h.primary_label, "btn btn-primary btn-lg") }
+            if !h.secondary_label.is_empty() { link_button(mut v, h.secondary_href, h.secondary_label, "btn btn-secondary btn-lg") }
+        }
+    }
+}
+
+pub fn section(mut v: web.View<()>, title: str, lede: str, body: (mut web.View<()>) -> ()) {
+    v.el("section") { v =>
+        v.attr("class", "site-section")
+        v.el("div") { v =>
+            v.attr("class", "site-section-head")
+            v.el("h2") { v => v.text(title.clone()) }
+            if !lede.is_empty() { v.el("p") { v => v.attr("class", "muted"); v.text(lede.clone()) } }
+        }
+        body(mut v)
+    }
+}
+
+pub struct Feature {
+    pub icon: str
+    pub title: str
+    pub text: str
+}
+
+pub fn feature_grid(mut v: web.View<()>, items: Vec<Feature>) {
+    v.el("div") { v =>
+        v.attr("class", "feature-grid")
+        for i in 0..items.len() {
+            v.el("div") { v =>
+                v.attr("class", "feature")
+                icon(mut v, items[i].icon)
+                v.el("h3") { v => v.text(items[i].title.clone()) }
+                v.el("p") { v => v.attr("class", "muted"); v.text(items[i].text.clone()) }
+            }
+        }
+    }
+}
+
+pub struct Plan {
+    pub name: str
+    pub price: str
+    pub period: str = ""
+    pub text: str = ""
+    pub points: Vec<str> = []
+    pub action_label: str
+    pub action_href: str
+    pub featured: bool = false
+}
+
+pub fn pricing_table(mut v: web.View<()>, plans: Vec<Plan>) {
+    v.el("div") { v =>
+        v.attr("class", "pricing")
+        for i in 0..plans.len() {
+            let plan = plans[i]
+            v.el("section") { v =>
+                v.attr("class", if plan.featured { "card plan is-featured" } else { "card plan" })
+                v.el("h3") { v => v.attr("class", "card-title"); v.text(plan.name.clone()) }
+                if !plan.text.is_empty() { v.el("p") { v => v.attr("class", "muted"); v.text(plan.text.clone()) } }
+                v.el("p") { v =>
+                    v.attr("class", "plan-price")
+                    v.el("strong") { v => v.text(plan.price.clone()) }
+                    if !plan.period.is_empty() { v.el("span") { v => v.attr("class", "muted"); v.text(plan.period.clone()) } }
+                }
+                v.el("ul") { v =>
+                    v.attr("class", "check-list")
+                    for j in 0..plan.points.len() {
+                        v.el("li") { v => icon(mut v, "check"); v.el("span") { v => v.text(plan.points[j].clone()) } }
+                    }
+                }
+                link_button(mut v, plan.action_href, plan.action_label, if plan.featured { "btn btn-primary btn-block" } else { "btn btn-secondary btn-block" })
+            }
+        }
+    }
+}
+
+/// Questions and answers as native disclosure rows.
+pub fn faq(mut v: web.View<()>, items: Vec<(str, str)>) {
+    v.el("div") { v =>
+        v.attr("class", "accordion")
+        for i in 0..items.len() {
+            let (question, answer) = items[i]
+            accordion_item(mut v, question) { v => v.el("p") { v => v.text(answer.clone()) } }
+        }
+    }
+}
+
+pub fn cta(mut v: web.View<()>, title: str, text: str, action_label: str, action_href: str) {
+    v.el("section") { v =>
+        v.attr("class", "cta")
+        v.el("h2") { v => v.text(title.clone()) }
+        v.el("p") { v => v.text(text.clone()) }
+        link_button(mut v, action_href, action_label, "btn btn-lg cta-button")
+    }
+}

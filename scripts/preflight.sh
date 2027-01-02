@@ -171,7 +171,7 @@ if [ "$lock_count" = "0" ]; then
         ok "pkg-cache: no locked packages in package.lock"
     fi
 elif [ -z "$cache_dir" ]; then
-    warn "pkg-cache: BLOOD_PKG_CACHE is not set; run ./scripts/setup.sh (blood pkg fetch) before building"
+    ok "pkg-cache: using blood's default cache (run ./scripts/setup.sh once to fetch packages)"
 else
     cached=0
     if [ -d "$cache_dir" ]; then
@@ -245,7 +245,7 @@ else
 fi
 
 # --- effective config -------------------------------------------------------
-app_name="$(env_value APP_NAME 'Herman Blood Starter')"
+app_name="$(sed -n 's/^pub const NAME: str = "\(.*\)"$/\1/p' "${ROOT}/app/brand.blood")"
 app_env="$(env_value APP_ENV local)"
 app_url="$(env_value APP_URL '')"
 trust="$(env_value TRUST_FORWARDED_HOST '')"

@@ -1,0 +1,352 @@
+/// Display components. Names follow shadcn/ui; each takes plain values plus a closure for
+/// nested content, and styles itself from public/app.css.
+namespace app.ui
+
+// --- cards ---------------------------------------------------------------------------
+
+/// Card with an optional title and description. Pass "" to omit either.
+pub fn card(mut v: web.View<()>, title: str, description: str, body: (mut web.View<()>) -> ()) {
+    v.el("section") { v =>
+        v.attr("class", "card")
+        if !title.is_empty() {
+            v.el("div") { v =>
+                v.attr("class", "card-header")
+                v.el("div") { v =>
+                    v.el("h2") { v => v.attr("class", "card-title"); v.text(title.clone()) }
+                    if !description.is_empty() {
+                        v.el("p") { v => v.attr("class", "card-subtitle"); v.text(description.clone()) }
+                    }
+                }
+            }
+        }
+        body(mut v)
+    }
+}
+
+/// Dashboard figure: label, value, and one line of context. `icon_name` may be "".
+pub fn stat_card(mut v: web.View<()>, label: str, value: str, detail: str, icon_name: str) {
+    v.el("section") { v =>
+        v.attr("class", "card stat-card")
+        v.el("div") { v => v.attr("class", "stat-label"); v.text(label.clone()); icon(mut v, icon_name) }
+        v.el("p") { v => v.attr("class", "stat-value"); v.text(value.clone()) }
+        if !detail.is_empty() { v.el("p") { v => v.attr("class", "stat-detail"); v.text(detail.clone()) } }
+    }
+}
+
+// --- status --------------------------------------------------------------------------
+
+/// Status badge. `tone`: "" | neutral | primary | success | warning | danger | info.
+pub fn badge(mut v: web.View<()>, label: str, tone: str) {
+    if label.trim().is_empty() { return }
+    let t = lower_ascii(tone.trim())
+    let class_name = match t {
+        "primary" | "success" | "warning" | "danger" | "info" => "badge badge-${t}",
+        _ => "badge",
+    }
+    v.el("span") { v => v.attr("class", class_name.clone()); v.text(label.clone()) }
+}
+
+/// Inline message. `kind`: error | success | info | warning. An empty message renders nothing,
+/// so `alert(mut v, "error", problem)` is safe to call unconditionally.
+pub fn alert(mut v: web.View<()>, kind: str, message: str) {
+    if message.trim().is_empty() { return }
+    let (class_name, icon_name, role) = match lower_ascii(kind.trim()) {
+        "success" => ("alert alert-success", "circle-check", "status"),
+        "warning" | "warn" => ("alert alert-warning", "triangle-alert", "status"),
+        "error" | "danger" | "failed" => ("alert alert-error", "circle-alert", "alert"),
+        _ => ("alert alert-info", "info", "status"),
+    }
+    v.el("div") { v =>
+        v.attr("class", class_name)
+        v.attr("role", role)
+        icon(mut v, icon_name)
+        v.el("span") { v => v.text(message.clone()) }
+    }
+}
+
+/// Empty list: say what belongs here and offer the next step. Pass "" for the action to omit it.
+pub fn empty_state(mut v: web.View<()>, title: str, message: str, action_label: str, action_href: str) {
+    v.el("div") { v =>
+        v.attr("class", "empty-state")
+        v.el("span") { v => v.attr("class", "empty-mark"); icon(mut v, "inbox") }
+        if !title.is_empty() { v.el("p") { v => v.attr("class", "empty-title"); v.text(title.clone()) } }
+        if !message.is_empty() { v.el("p") { v => v.attr("class", "empty-copy"); v.text(message.clone()) } }
+        if !action_label.is_empty() && !action_href.is_empty() {
+            link_button(mut v, action_href, action_label, "btn btn-primary btn-sm")
+        }
+    }
+}
+
+/// Meter from 0 to `max`, labelled for screen readers and with a visible "value of max".
+pub fn progress(mut v: web.View<()>, label: str, value: u64, max: u64) {
+    v.el("div") { v =>
+        v.attr("class", "progress-row")
+        v.el("div") { v =>
+            v.attr("class", "row row-between")
+            v.el("span") { v => v.text(label.clone()) }
+            v.el("span") { v => v.attr("class", "muted num"); v.text("${value} of ${max}") }
+        }
+        v.el("progress") { v =>
+            v.attr("class", "progress")
+            v.attr("aria-label", label.clone())
+            v.attr("value", "${value}")
+            v.attr("max", "${max}")
+        }
+    }
+}
+
+// --- people --------------------------------------------------------------------------
+
+/// Round initials avatar. Decorative: put the name next to it.
+pub fn avatar(mut v: web.View<()>, name: str) {
+    v.el("span") { v => v.attr("class", "avatar"); v.attr("aria-hidden", "true"); v.text(initials(name)) }
+}
+
+/// Up to two uppercase initials: "Ada Lovelace" is "AL", "ada@example.com" is "A".
+pub fn initials(name: str) -> str {
+    let words = std.text.split_whitespace(name.trim())
+    if words.is_empty() { return "?".clone() }
+    let first = first_char(words[0u64])
+    if words.len() == 1u64 { return first }
+    "${first}${first_char(words[words.len() - 1u64])}"
+}
+
+priv fn first_char(word: str) -> str {
+    for end in 1u64..word.len() {
+        if std.text.floor_char_boundary(word, end) == end { return upper_ascii(word[0u64..end]) }
+    }
+    upper_ascii(word)
+}
+
+priv fn upper_ascii(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// --- lists and tables ----------------------------------------------------------------
+
+/// Label and value rows. Call `detail` inside the closure for each row.
+pub fn detail_list(mut v: web.View<()>, rows: (mut web.View<()>) -> ()) {
+    v.el("dl") { v => v.attr("class", "detail-list"); rows(mut v) }
+}
+
+pub fn detail(mut v: web.View<()>, label: str, value: (mut web.View<()>) -> ()) {
+    v.el("div") { v =>
+        v.el("dt") { v => v.text(label.clone()) }
+        v.el("dd") { v => value(mut v) }
+    }
+}
+
+/// Table with a header row. Cells come from `rows`: one `tr` each, with `cell` for every column.
+/// On phones each row becomes a card, using the cell's label.
+pub fn data_table(mut v: web.View<()>, columns: Vec<str>, rows: (mut web.View<()>) -> ()) {
+    v.el("div") { v =>
+        v.attr("class", "table-wrap table-stack")
+        v.el("table") { v =>
+            v.attr("class", "table")
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    for i in 0..columns.len() {
+                        v.el("th") { v =>
+                            v.attr("scope", "col")
+                            if columns[i] == "Actions" { v.attr("class", "actions") }
+                            v.text(columns[i].clone())
+                        }
+                    }
+                }
+            }
+            v.el("tbody") { v => rows(mut v) }
+        }
+    }
+}
+
+/// One table cell. A label of "Actions" right-aligns its buttons.
+pub fn cell(mut v: web.View<()>, label: str, body: (mut web.View<()>) -> ()) {
+    v.el("td") { v =>
+        v.attr("data-label", label.clone())
+        if label == "Actions" { v.attr("class", "actions") }
+        body(mut v)
+    }
+}
+
+/// Previous / next links. `current` and `total` are 1-based; renders nothing for one page.
+/// `base_path` may already carry a query string.
+pub fn pagination(mut v: web.View<()>, current: u64, total: u64, base_path: str) {
+    if total <= 1u64 { return }
+    let page = if current < 1u64 { 1u64 } else if current > total { total } else { current }
+    let separator = if base_path.ends_with("?") || base_path.ends_with("&") { "" } else if base_path.contains("?") { "&" } else { "?" }
+    v.el("nav") { v =>
+        v.attr("class", "pagination")
+        v.attr("aria-label", "Pagination")
+        page_link(mut v, "Previous", "prev", "${base_path}${separator}page=${if page > 1u64 { page - 1u64 } else { 1u64 }}", page > 1u64)
+        v.el("span") { v => v.attr("class", "page-status"); v.text("Page ${page} of ${total}") }
+        page_link(mut v, "Next", "next", "${base_path}${separator}page=${page + 1u64}", page < total)
+    }
+}
+
+priv fn page_link(mut v: web.View<()>, label: str, rel: str, href: str, enabled: bool) {
+    if enabled {
+        v.el("a") { v => v.attr("class", "btn btn-secondary btn-sm"); v.attr("href", href.clone()); v.attr("rel", rel.clone()); v.text(label.clone()) }
+    } else {
+        v.el("span") { v => v.attr("class", "btn btn-secondary btn-sm"); v.attr("aria-disabled", "true"); v.text(label.clone()) }
+    }
+}
+
+// --- navigation ----------------------------------------------------------------------
+
+/// Link tabs for sub-pages or filters: (path, label) pairs; `active` is the current path.
+pub fn tabs(mut v: web.View<()>, label: str, active: str, items: Vec<(str, str)>) {
+    v.el("nav") { v =>
+        v.attr("class", "tabs")
+        v.attr("aria-label", label.clone())
+        for i in 0..items.len() {
+            let (path, title) = items[i]
+            v.el("a") { v =>
+                v.attr("class", "tab")
+                v.attr("href", path.clone())
+                if path == active { v.attr("aria-current", "page") }
+                v.text(title.clone())
+            }
+        }
+    }
+}
+
+/// Breadcrumb trail: (href, label) pairs, the last one being the current page.
+pub fn breadcrumb(mut v: web.View<()>, items: Vec<(str, str)>) {
+    v.el("nav") { v =>
+        v.attr("class", "breadcrumb")
+        v.attr("aria-label", "Breadcrumb")
+        for i in 0..items.len() {
+            let (href, label) = items[i]
+            if i + 1u64 < items.len() {
+                v.el("a") { v => v.attr("href", href.clone()); v.text(label.clone()) }
+                icon(mut v, "chevron-right")
+            } else {
+                v.el("span") { v => v.attr("aria-current", "page"); v.text(label.clone()) }
+            }
+        }
+    }
+}
+
+// --- overlays (HTML popover, no JavaScript) --------------------------------------------
+
+/// Button that opens a dialog. `id` must be unique on the page. Put the confirming form and its
+/// submit button in `body`; the server still validates everything, because a dialog is only a
+/// presentation. `trigger_class` is a button class such as "btn btn-danger btn-sm".
+pub fn dialog(mut v: web.View<()>, id: str, trigger: str, trigger_class: str, title: str, description: str, body: (mut web.View<()>) -> ()) {
+    v.el("button") { v =>
+        v.attr("type", "button")
+        v.attr("class", trigger_class.clone())
+        v.attr("popovertarget", id.clone())
+        v.text(trigger.clone())
+    }
+    v.el("div") { v =>
+        v.attr("class", "dialog")
+        v.attr("id", id.clone())
+        v.attr("popover", "auto")
+        v.attr("role", "dialog")
+        v.attr("aria-labelledby", "${id}-title")
+        v.el("h2") { v => v.attr("class", "dialog-title"); v.attr("id", "${id}-title"); v.text(title.clone()) }
+        if !description.is_empty() { v.el("p") { v => v.attr("class", "muted"); v.text(description.clone()) } }
+        body(mut v)
+        v.el("button") { v =>
+            v.attr("type", "button")
+            v.attr("class", "btn btn-ghost btn-icon dialog-close")
+            v.attr("popovertarget", id.clone())
+            v.attr("popovertargetaction", "hide")
+            v.attr("aria-label", "Close")
+            icon(mut v, "x")
+        }
+    }
+}
+
+/// Collapsible row, native `<details>`.
+pub fn accordion_item(mut v: web.View<()>, title: str, body: (mut web.View<()>) -> ()) {
+    v.el("details") { v =>
+        v.attr("class", "accordion-item")
+        v.el("summary") { v => v.text(title.clone()); icon(mut v, "chevron-down") }
+        v.el("div") { v => v.attr("class", "accordion-body"); body(mut v) }
+    }
+}
+
+// --- charts --------------------------------------------------------------------------
+
+/// Single-series bar chart as server-rendered SVG. `points` are (label, value); every bar has a
+/// native tooltip, and the numbers are repeated in a table for screen readers.
+pub fn bar_chart(mut v: web.View<()>, label: str, points: Vec<(str, u64)>) {
+    if points.is_empty() { return }
+    let peak = 1u64
+    for i in 0..points.len() { if points[i].1 > peak { peak = points[i].1 } }
+    let slot = 1_000u64 / points.len()
+    let gap = slot / 5u64
+    v.el("figure") { v =>
+        v.attr("class", "chart")
+        v.el("svg") { v =>
+            v.attr("viewBox", "0 0 1000 200")
+            v.attr("preserveAspectRatio", "none")
+            v.attr("aria-hidden", "true")
+            v.attr("focusable", "false")
+            for i in 0..points.len() {
+                let (name, value) = points[i]
+                let height = value * 192u64 / peak
+                v.el("g") { v =>
+                    v.el("title") { v => v.text("${name}: ${value}") }
+                    v.el("rect") { v => v.attr("class", "chart-hit"); v.attr("x", "${i * slot}"); v.attr("y", "0"); v.attr("width", "${slot}"); v.attr("height", "200") }
+                    v.el("rect") { v => v.attr("class", "chart-bar"); v.attr("x", "${i * slot + gap / 2u64}"); v.attr("y", "${200u64 - height}"); v.attr("width", "${slot - gap}"); v.attr("height", "${height}") }
+                }
+            }
+        }
+        v.el("div") { v =>
+            v.attr("class", "chart-axis")
+            v.attr("aria-hidden", "true")
+            v.el("span") { v => v.text(points[0u64].0.clone()) }
+            v.el("span") { v => v.text("Peak ${peak}") }
+            v.el("span") { v => v.text(points[points.len() - 1u64].0.clone()) }
+        }
+        v.el("table") { v =>
+            v.attr("class", "sr-only")
+            v.el("caption") { v => v.text(label.clone()) }
+            for i in 0..points.len() {
+                v.el("tr") { v =>
+                    v.el("th") { v => v.attr("scope", "row"); v.text(points[i].0.clone()) }
+                    v.el("td") { v => v.text("${points[i].1}") }
+                }
+            }
+        }
+    }
+}
+
+// --- time ----------------------------------------------------------------------------
+
+/// `<time>` showing "just now", "5 minutes ago", "3 days ago", or the date after a month.
+pub fn time_ago(mut v: web.View<()>, at_ms: i64, now_ms: i64) {
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: at_ms * 1_000_000i64 })
+    v.el("time") { v =>
+        v.attr("datetime", stamp.clone())
+        v.attr("title", stamp.clone())
+        v.text(ago_text(at_ms, now_ms))
+    }
+}
+
+pub fn ago_text(at_ms: i64, now_ms: i64) -> str {
+    let minutes = if now_ms > at_ms { (now_ms - at_ms) / 60_000i64 } else { 0i64 }
+    if minutes < 1i64 { return "just now".clone() }
+    if minutes < 60i64 { return ago_count(minutes, "minute") }
+    if minutes < 1_440i64 { return ago_count(minutes / 60i64, "hour") }
+    if minutes < 43_200i64 { return ago_count(minutes / 1_440i64, "day") }
+    date_text(at_ms)
+}
+
+/// Calendar date in UTC, for example "2026-03-14".
+pub fn date_text(at_ms: i64) -> str {
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: at_ms * 1_000_000i64 })
+    if stamp.len() >= 10u64 { stamp[0u64..10u64].clone() } else { stamp }
+}
+
+priv fn ago_count(count: i64, unit: str) -> str {
+    if count == 1i64 { "1 ${unit} ago" } else { "${count} ${unit}s ago" }
+}

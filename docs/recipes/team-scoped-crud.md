@@ -2,8 +2,8 @@
 
 The `notes` module is the reference for an owned, team-scoped resource. Use it whenever a
 feature stores rows that belong to a user and optionally to a team (tasks, bookmarks,
-projects, documents, …). For a quick product feature, extend an installed module (or repurpose
-the Notes surface in a starter) rather than creating a catalog module — see `add-module.md`.
+projects, documents, …). Start with `./scripts/modules.sh new bookmarks` (see `add-module.md`), then
+add the team parts below.
 
 ## 1. Decide the scope rules
 
@@ -16,24 +16,24 @@ the Notes surface in a starter) rather than creating a catalog module — see `a
   personal) and clear the team; other former members lose access. Never delete another user's
   rows when a team is deleted.
 
-## 2. Schema (next free migration version in the owning module's block)
+## 2. Schema
 
 ```blood
 sql.Migration {
-    version: 9101i64,                 // next free version above legacy max 4001 (notes' team scope is 9100; see migrations())
+    version: 20270115093000i64,        // the current UTC time, YYYYMMDDHHMMSS
     name: "add_bookmarks",
     up: "CREATE TABLE bookmarks (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, team_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, url TEXT NOT NULL, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL); CREATE INDEX idx_bookmarks_team ON bookmarks (team_id, updated_at_ms); CREATE INDEX idx_bookmarks_user ON bookmarks (user_id)",
 },
 ```
 
-- Forward-only: append a new version above the legacy max 4001 (the runner sorts all
-  migrations ascending; never reuse or renumber 1001–4001 or edit an applied migration).
+- `new` already wrote the first migration. Edit it until it has run on a database you keep. After
+  that, append another one.
 - Add `team_id TEXT NOT NULL DEFAULT ''` so existing rows stay personal.
 - Index the columns you filter/sort by (`team_id`, `user_id`, `updated_at_ms`).
 
 ## 3. Routes inside the module's reserved range
 
-Keep ids inside `ROUTE_BASE..ROUTE_BASE+ROUTE_LIMIT-1` and add a handler arm per id:
+The generated module already has these. Add a detail page if the record needs one:
 
 ```blood
 b.add(.Get, "/bookmarks", LIST)?
@@ -124,14 +124,9 @@ let rows: Vec<BookmarkRow> = sql"SELECT b.id AS id, b.title AS title, b.updated_
 
 ## 6. Pages
 
-- List: `.card.card-flush` + `.table-wrap.table-stack` table with columns Title, Team (badge
-  or "Personal"), Author, Updated, Actions; `data-label` on each `<td>`; filter links/tabs
-  (All / Personal / each team) preserving search; `app.ui.pagination`; `empty_state` with CTA.
-- Form: `.card.medium` + `.stack`; `app.ui.select_field` for Visibility
-  (`[("", "Personal")]` + team choices) with the current value selected; `app.ui.field` for
-  title/url; top error alert + inline errors; 422 re-render keeps values; Cancel link.
-- Detail: header with Edit + Delete, `.badge` for team, author/updated meta, body; Delete
-  uses a confirm field/page and `.btn-danger` (see `blood-ui`).
+- Copy `modules/notes/pages.blood`: a list with filters, a detail page, a form, and a delete page.
+- The team goes in a `badge`, or "Personal". The form picks it with `app.ui.select_field`, using
+  `[("", "Personal")]` and the user's teams.
 - Empty/error/success states: `?notice=created|updated|deleted` mapped to `alert`.
 
 ## 7. Seed + tests
@@ -147,4 +142,4 @@ let rows: Vec<BookmarkRow> = sql"SELECT b.id AS id, b.title AS title, b.updated_
   - filters/search/pagination; orphan after team deletion (author still sees it; can clear);
   - delete confirmation requirement + notice; seed idempotence.
 - Run `./scripts/check.sh`; prove real forms with curl (two users, foreign id, CSRF) and check
-  list/form/detail at 1440px and 375px.
+  list/form/detail at 1440px and 390px.

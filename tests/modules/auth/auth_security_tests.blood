@@ -5,7 +5,7 @@ namespace app.tests.auth_security
 
 priv fn prod_no_app_url_config() -> app.config.Config {
     app.config.Config {
-        app_name: "Herman Blood Starter",
+        app_name: "Test App",
         env: "production",
         port: 18080u16,
         host: "127.0.0.1",
@@ -15,7 +15,7 @@ priv fn prod_no_app_url_config() -> app.config.Config {
         trust_forwarded: false,
         mail_transport: "resend",
         mail_from: "noreply@example.com",
-        mail_from_name: "Herman Blood Starter",
+        mail_from_name: "Test App",
         resend_api_key: "re-test-key",
         app_key: app.tests.auth_support.TEST_APP_KEY,
     }
@@ -113,7 +113,7 @@ test "auth security: sessions record trusted-proxy metadata, list, rotate, and r
         assert sec_html.contains("TestBrowser/1.0")
         assert sec_html.contains("203.0.113.10")
         assert sec_html.contains("Recent security activity")
-        assert sec_html.contains("Revoke")
+        assert sec_html.contains(">Sign out<")
         // Owner-scoped: Bob cannot revoke Alice's session, and Bob's own session survives.
         let bob = app.tests.auth_support.register_verified_rich("Bob", "bob@example.com", "Amber-Falcon-77", "198.51.100.8", "BobBrowser/1.0")?
         let alice_first: str = sql"SELECT id FROM auth_sessions WHERE user_id = ${uid} ORDER BY created_at_ms ASC LIMIT 1".scalar<str>()?
@@ -160,7 +160,7 @@ test "auth security: sessions record trusted-proxy metadata, list, rotate, and r
         let ip: str = sql"SELECT ip FROM auth_session_meta WHERE user_id = ${uid} ORDER BY created_at_ms DESC LIMIT 1".scalar<str>()?
         assert ip == ""
         let page = app.tests.auth_support.body_text(app.tests.auth_support.get("/settings/security", cookie)?)
-        assert page.contains("Not recorded")
+        assert !page.contains("203.0.113.")
         assert !page.contains("203.0.113.99")
     }
 }
@@ -195,10 +195,10 @@ test "auth security: IP rate limits apply only through a trusted proxy and retur
     provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(app.tests.auth_support.forwarded_config()), app.routes.Site, http.Call.Loopback } {
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
-        // Per-IP login failure cap (20/10min) across many emails blocks the valid account too.
-        for i in 0..20u64 {
+        // Per-IP login failure cap (30/10min) across many emails blocks the valid account too.
+        for i in 0..30u64 {
             let failed = app.tests.auth_support.post_rich("/login", app.tests.auth_support.form_of_login("ghost-${i}@example.com", "wrong-password-${i}"), "", "203.0.113.50", "RateUA/1.0")?
-            assert failed.status == 200u16
+            assert failed.status == 422u16
         }
         let blocked = app.tests.auth_support.post_rich("/login", app.tests.auth_support.form_of_login("demo@example.com", "password123"), "", "203.0.113.50", "RateUA/1.0")?
         assert blocked.status == 429u16
@@ -232,7 +232,7 @@ test "auth security: IP rate limits apply only through a trusted proxy and retur
         assert path.starts_with("/reset-password/reset_")
         for _ in 0..5u64 {
             let bad = app.tests.auth_support.post_rich(path.clone(), app.tests.auth_support.form_of_reset("short", "short"), "", "203.0.113.80", "RateUA/1.0")?
-            assert bad.status == 200u16
+            assert bad.status == 422u16
         }
         let reset_blocked = app.tests.auth_support.post_rich(path, app.tests.auth_support.form_of_reset("short", "short"), "", "203.0.113.81", "RateUA/1.0")?
         assert reset_blocked.status == 429u16
@@ -243,7 +243,7 @@ test "auth security: IP rate limits apply only through a trusted proxy and retur
         assert app.modules.auth.seed() == 1u64
         for i in 0..21u64 {
             let failed = app.tests.auth_support.post_rich("/login", app.tests.auth_support.form_of_login("ghost-${i}@example.com", "wrong-password-${i}"), "", "203.0.113.50", "RateUA/1.0")?
-            assert failed.status == 200u16
+            assert failed.status == 422u16
         }
         let ok = app.tests.auth_support.post_rich("/login", app.tests.auth_support.form_of_login("demo@example.com", "password123"), "", "203.0.113.50", "RateUA/1.0")?
         assert ok.status == 303u16
@@ -264,29 +264,29 @@ test "auth security: password policy rejects weak, common, personal, and reused 
         assert app.modules.auth.password_problem("ada-is-here-2027", "Ada Lovelace", "ada@example.com").contains("name or email")
         assert app.modules.auth.password_problem("Violet-Canyon-42", "Ada Lovelace", "ada@example.com").is_empty()
         let short = app.tests.auth_support.register("Ada Lovelace", "ada@example.com", "short")?
-        assert short.status == 200u16
+        assert short.status == 422u16
         assert app.tests.auth_support.body_text(short).contains("at least 10")
         let common = app.tests.auth_support.register("Ada Lovelace", "ada@example.com", "Password123!")?
-        assert common.status == 200u16
+        assert common.status == 422u16
         assert app.tests.auth_support.body_text(common).contains("less common")
         let personal = app.tests.auth_support.register("Ada Lovelace", "ada@example.com", "X-Ada-X-2027")?
-        assert personal.status == 200u16
+        assert personal.status == 422u16
         assert app.tests.auth_support.body_text(personal).contains("name or email")
         let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
         assert users == 0i64
         let cookie = app.tests.auth_support.register_verified_cookie("Ada Lovelace", "ada@example.com", "Violet-Canyon-42")?
         let same = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("Violet-Canyon-42", "Violet-Canyon-42", "Violet-Canyon-42"), cookie.clone())?
-        assert same.status == 200u16
+        assert same.status == 422u16
         assert app.tests.auth_support.body_text(same).contains("different from your current one")
         let weak = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("Violet-Canyon-42", "qwerty12345", "qwerty12345"), cookie.clone())?
-        assert weak.status == 200u16
+        assert weak.status == 422u16
         assert app.tests.auth_support.body_text(weak).contains("less common")
         let changed = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("Violet-Canyon-42", "Amber-Falcon-77", "Amber-Falcon-77"), cookie)?
         assert changed.status == 303u16
         let new_cookie = app.tests.auth_support.cookie_of(changed)
         assert new_cookie.starts_with("bw_session=sess_")
         let old_login = app.tests.auth_support.login("ada@example.com", "Violet-Canyon-42")?
-        assert old_login.status == 200u16
+        assert old_login.status == 422u16
         let new_login = app.tests.auth_support.login("ada@example.com", "Amber-Falcon-77")?
         assert new_login.status == 303u16
         // A rejected reset attempt (weak password) leaves the single-use token usable.
@@ -294,7 +294,7 @@ test "auth security: password policy rejects weak, common, personal, and reused 
         let path = app.tests.auth_support.reset_path(app.tests.auth_support.body_text(forgot))
         assert path.starts_with("/reset-password/reset_")
         let reset_weak = app.tests.auth_support.post(path.clone(), app.tests.auth_support.form_of_reset("Password123!", "Password123!"), "")?
-        assert reset_weak.status == 200u16
+        assert reset_weak.status == 422u16
         assert app.tests.auth_support.body_text(reset_weak).contains("less common")
         let reset_ok = app.tests.auth_support.post(path, app.tests.auth_support.form_of_reset("Cedar-Harbor-58", "Cedar-Harbor-58"), "")?
         assert reset_ok.status == 303u16
@@ -308,7 +308,7 @@ test "auth security: audit log hashes client metadata, never stores secrets, and
         let alice = app.tests.auth_support.register_verified_rich("Alice", "alice@example.com", "Violet-Canyon-42", "203.0.113.20", "AuditBrowser/9.9")?
         assert app.tests.auth_support.audit_count_for_user("alice@example.com", "register") == 1i64
         // Email change: rotates session, sends security alert, writes an audit row.
-        let changed = app.tests.auth_support.post_rich("/settings/profile", app.tests.auth_support.form_of_profile("Alice Cooper", "Alice-New@Example.com"), alice.clone(), "203.0.113.20", "AuditBrowser/9.9")?
+        let changed = app.tests.auth_support.post_rich("/settings/profile", app.tests.auth_support.form_of_email_change("Alice Cooper", "Alice-New@Example.com", "Violet-Canyon-42"), alice.clone(), "203.0.113.20", "AuditBrowser/9.9")?
         assert changed.status == 303u16
         let rotated = app.tests.auth_support.cookie_of(changed)
         assert rotated != alice
@@ -394,10 +394,10 @@ test "auth security: safe next redirects, APP_URL-aware CSRF, and fail-closed pr
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let forgot = app.tests.auth_support.get("/forgot-password", "")?
-        assert forgot.status == 200u16
+        assert forgot.status == 503u16
         assert app.tests.auth_support.body_text(forgot).contains("Password reset is not configured")
         let posted = app.tests.auth_support.send(.Post, "/forgot-password", app.tests.auth_support.form_of_email("demo@example.com"), "", "http://app.test")?
-        assert posted.status == 200u16
+        assert posted.status == 503u16
         assert app.tests.auth_support.outbox_count() == 0i64
         let resets: i64 = sql"SELECT COUNT(*) AS n FROM auth_password_resets".scalar<i64>()?
         assert resets == 0i64
@@ -415,7 +415,7 @@ test "auth security: production seed skips the demo account unless DEMO_PASSWORD
         let users: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
         assert users == 0i64
         let login = app.tests.auth_support.login("demo@example.com", "password123")?
-        assert login.status == 200u16
+        assert login.status == 422u16
         assert app.tests.auth_support.body_text(login).contains("Invalid email or password")
     }
     let explicit = std.sys.EnvPatch.new().set("DEMO_PASSWORD", "password123")?

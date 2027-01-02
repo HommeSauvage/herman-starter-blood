@@ -46,7 +46,7 @@ test "markdown renders supported blocks, inline formatting, and safe links" {
         assert article.contains("<a href=\"https://example.com/auto\" rel=\"nofollow noopener noreferrer\">https://example.com/auto</a>")
 
         // SEO head for the public detail page.
-        assert html.contains("<title>Markdown Features · Posts Test Starter</title>")
+        assert html.contains("<title>Markdown Features · ${app.brand.NAME}</title>")
         assert html.contains("<meta name=\"description\" content=\"A formatting tour.\">")
         assert html.contains("<link rel=\"canonical\" href=\"/posts/md-features\">")
         assert html.contains("<meta property=\"og:type\" content=\"article\">")
@@ -140,7 +140,7 @@ test "post titles and excerpts are HTML-escaped in public and manage pages" {
         assert index_html.contains("&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;")
         assert !index_html.contains("<img src=x")
         assert index_html.contains("&lt;img src=x onerror=alert(1)&gt;")
-        assert index_html.contains("<title>Posts · Posts Test Starter</title>")
+        assert index_html.contains("<title>Blog · ${app.brand.NAME}</title>")
         assert index_html.contains("<meta name=\"description\" content=\"Guides, release notes, and lessons from the Posts Test Starter team.\">")
         assert index_html.contains("<link rel=\"canonical\" href=\"/posts\">")
         assert index_html.contains("<meta property=\"og:type\" content=\"website\">")

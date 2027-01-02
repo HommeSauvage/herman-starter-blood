@@ -34,7 +34,7 @@ priv const DELETE_CONFIRM: u32 = 308u32
 /// Adds "Notes" to the shell navigation only for signed-in users.
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     if signed_in {
-        [app.ui.NavItem { title: "Notes", path: "/notes", icon: "▤" }]
+        [app.ui.NavItem { title: "Notes", path: "/notes", icon: "notebook-text" }]
     } else {
         []
     }
@@ -101,12 +101,11 @@ priv fn handle_list(req: http.Request) -> http.Response needs { sql.Db, web.auth
         return app.ui.error_page(403u16, "Forbidden", "You cannot view notes.")
     }
     let choices = app.modules.teams.choices_for_user(user.id)
-    let visible: Result<Vec<Note>, sql.Error> = try { visible_notes(actor, choices, gate)? }
-    let notes = match visible {
-        .Ok(notes) => notes,
+    let listed: Result<ListState, sql.Error> = try { build_list_state(user.id, choices, read_query(req, "q"), read_query(req, "team"), read_query(req, "page"))? }
+    let state = match listed {
+        .Ok(state) => state,
         .Err(e) => return server_error("list notes", e),
     }
-    let state = build_list_state(notes, choices, read_query(req, "q"), read_query(req, "team"), read_query(req, "page"))
     let notice = notice_message(read_query(req, "notice"))
     page_index(move user, move state, notice)
 }
@@ -200,7 +199,7 @@ priv fn handle_edit(req: http.Request) -> http.Response needs { sql.Db, web.auth
     let orphan = is_orphan(note)
     let choices = app.modules.teams.choices_for_user(user.id)
     let draft = edit_draft(note, orphan)
-    page_edit(move user, note, visibility, tone, orphan, choices, draft, empty_errors())
+    page_edit(move user, note, visibility, orphan, choices, draft, empty_errors())
 }
 
 /// POST /notes/{id}: gate update. Any current team member (or the author) may edit;
@@ -228,7 +227,7 @@ priv fn handle_update(req: http.Request) -> http.Response needs { sql.Db, web.au
             let (visibility, tone) = visibility_label(note)
             let orphan = is_orphan(note)
             let choices = app.modules.teams.choices_for_user(user.id)
-            return with_status(page_edit(move user, note, visibility, tone, orphan, choices, draft, errors), 422u16)
+            return with_status(page_edit(move user, note, visibility, orphan, choices, draft, errors), 422u16)
         },
     }
     let now_ms = app.identity.now_ms()

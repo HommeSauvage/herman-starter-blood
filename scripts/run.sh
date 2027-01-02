@@ -28,7 +28,7 @@ Options:
   -h, --help   Show this help
 
 Environment:
-  APP_ENV, APP_NAME, APP_URL, PORT, HOST, DATABASE_PATH, APP_ROOT,
+  APP_ENV, APP_URL, PORT, HOST, DATABASE_PATH, APP_ROOT,
   TRUST_FORWARDED_HOST, DEMO_EMAIL, DEMO_PASSWORD. A local .env file is read
   when present; variables already set in the environment take precedence.
 EOF

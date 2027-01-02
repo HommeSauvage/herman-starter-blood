@@ -62,7 +62,7 @@ priv fn role_label(role: str) -> str {
 
 priv fn role_tone(role: str) -> str {
     match role {
-        "owner" => "seal",
+        "owner" => "primary",
         "admin" => "info",
         _ => "neutral",
     }

@@ -7,15 +7,15 @@ priv const DEMO_PASSWORD_FALLBACK: str = "password123"
 
 priv const DEMO_TITLE_ONE: str = "Welcome to the blog"
 priv const DEMO_EXCERPT_ONE: str = "A short tour of how posts work: drafts, publishing, markdown, and author controls."
-priv const DEMO_BODY_ONE: str = "# Welcome to the blog\n\nThis is a sample published post. It shows how **posts** work in this starter: signed-in authors can write drafts, publish them, and edit or unpublish them later.\n\n## What you can do\n\n- Read published posts on the public blog.\n- Sign in to write a draft and publish it from Manage posts.\n- Edit a post to change its title, slug, excerpt, body, or status.\n\n> Drafts stay private to their author until they are published.\n\nOpen [the blog index](/posts) to see every published post."
+priv const DEMO_BODY_ONE: str = "This is a sample published post. It shows how **posts** work in this starter: signed-in authors can write drafts, publish them, and edit or unpublish them later.\n\n## What you can do\n\n- Read published posts on the public blog.\n- Sign in to write a draft and publish it from Manage posts.\n- Edit a post to change its title, slug, excerpt, body, or status.\n\n> Drafts stay private to their author until they are published.\n\nOpen [the blog index](/posts) to see every published post."
 
 priv const DEMO_TITLE_TWO: str = "Formatting with Markdown"
 priv const DEMO_EXCERPT_TWO: str = "Headings, lists, code, links, quotes, and emphasis render safely without raw HTML."
-priv const DEMO_BODY_TWO: str = "# Formatting with Markdown\n\nPost bodies use a small, safe Markdown subset. Raw HTML is escaped and unsafe links are dropped.\n\n## Inline formatting\n\nWrite **bold**, *italic*, `inline code`, and [links](https://example.com). Autolinks such as <https://example.com> work too.\n\n## Lists and code\n\n1. Headings start with a hash.\n2. Lists use a dash or a number.\n3. Code fences use triple backticks.\n\n```text\n<p>This HTML is shown as text, not rendered.</p>\n```\n\n> Quotes group lines that start with a greater-than sign.\n\n---\n\nThat is most of the syntax you need."
+priv const DEMO_BODY_TWO: str = "Post bodies use a small, safe Markdown subset. Raw HTML is escaped and unsafe links are dropped.\n\n## Inline formatting\n\nWrite **bold**, *italic*, `inline code`, and [links](https://example.com). Autolinks such as <https://example.com> work too.\n\n## Lists and code\n\n1. Headings start with a hash.\n2. Lists use a dash or a number.\n3. Code fences use triple backticks.\n\n```text\n<p>This HTML is shown as text, not rendered.</p>\n```\n\n> Quotes group lines that start with a greater-than sign.\n\n---\n\nThat is most of the syntax you need."
 
 priv const DEMO_TITLE_DRAFT: str = "Field notes: a draft"
 priv const DEMO_EXCERPT_DRAFT: str = "An unpublished draft only its author can see."
-priv const DEMO_BODY_DRAFT: str = "# Field notes\n\nThis draft is visible only on **Manage posts** for its author. Publish it when it is ready."
+priv const DEMO_BODY_DRAFT: str = "This draft is visible only on **Manage posts** for its author. Publish it when it is ready."
 
 /// Why demo seeding stopped early. `seed()` logs the reason and returns 0 instead of failing.
 @derive(Copy)

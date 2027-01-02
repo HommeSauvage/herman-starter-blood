@@ -1,0 +1,71 @@
+/// __TITLE__ pages. Components are documented in app/ui; see them all at /dev/ui.
+namespace app.modules.__ID__
+
+priv fn page_list(move user: app.identity.User, items: Vec<Item>, page: u64, pages: u64, notice: str) -> http.Response needs { std.sys.Clock } {
+    let now = app.identity.now_ms()
+    app.ui.page("__TITLE__", .Some(user), "/__ID__", { v =>
+        app.ui.page_header(mut v, "__TITLE__", "") { v =>
+            app.ui.link_button(mut v, "/__ID__/new", "New __ONE__", "btn btn-primary")
+        }
+        app.ui.alert(mut v, "success", notice)
+        if items.is_empty() {
+            app.ui.empty_state(mut v, "No __ID__ yet", "Everything you add shows up here.", "Add the first one", "/__ID__/new")
+            return
+        }
+        v.el("div") { v =>
+            v.attr("class", "card card-flush")
+            app.ui.data_table(mut v, ["Name", "Updated", "Actions"], { v =>
+                for i in 0..items.len() {
+                    let item = items[i]
+                    v.el("tr") { v =>
+                        app.ui.cell(mut v, "Name") { v => v.el("a") { v => v.attr("href", "/__ID__/${item.id}/edit"); v.text(item.name.clone()) } }
+                        app.ui.cell(mut v, "Updated") { v => app.ui.time_ago(mut v, item.updated_at_ms, now) }
+                        app.ui.cell(mut v, "Actions") { v => app.ui.link_button(mut v, "/__ID__/${item.id}/delete", "Delete", "btn btn-ghost btn-sm") }
+                    }
+                }
+            })
+        }
+        app.ui.pagination(mut v, page, pages, "/__ID__")
+    })
+}
+
+priv fn page_new(move user: app.identity.User, draft: Draft, errors: Errors, status: u16) -> http.Response {
+    let opts = app.ui.PageOptions { title: "New __ONE__", active: "/__ID__", status }
+    app.ui.page_with(opts, .Some(user), { v =>
+        app.ui.page_header(mut v, "New __ONE__", "") { _v => }
+        item_form(mut v, "/__ID__", "Create", draft, errors)
+    })
+}
+
+priv fn page_edit(move user: app.identity.User, item: Item, draft: Draft, errors: Errors, status: u16) -> http.Response {
+    let opts = app.ui.PageOptions { title: "Edit __ONE__", active: "/__ID__", status }
+    app.ui.page_with(opts, .Some(user), { v =>
+        app.ui.page_header(mut v, "Edit __ONE__", "") { _v => }
+        item_form(mut v, "/__ID__/${item.id}", "Save changes", draft, errors)
+    })
+}
+
+priv fn item_form(mut v: web.View<()>, action: str, submit_label: str, draft: Draft, errors: Errors) {
+    v.el("form") { v =>
+        v.attr("class", "card medium")
+        v.attr("method", "post")
+        v.attr("action", action.clone())
+        if !is_valid(errors) { app.ui.alert(mut v, "error", "Check the highlighted fields and try again.") }
+        app.ui.field(mut v, "Name", "name", "text", draft.name, errors.name, true)
+        app.ui.textarea(mut v, "Details", "details", draft.details, errors.details, false)
+        v.el("div") { v =>
+            v.attr("class", "form-actions")
+            app.ui.submit(mut v, submit_label)
+            app.ui.link_button(mut v, "/__ID__", "Cancel", "btn btn-secondary")
+        }
+    }
+}
+
+priv fn page_delete(move user: app.identity.User, item: Item) -> http.Response {
+    app.ui.page("Delete __ONE__", .Some(user), "/__ID__", { v =>
+        app.ui.page_header(mut v, "Delete __ONE__", "") { _v => }
+        app.ui.confirm_form(mut v, "/__ID__/${item.id}/delete", "delete", "Delete __ONE__", "/__ID__", "This cannot be undone.") { v =>
+            v.el("p") { v => v.attr("class", "item-title"); v.text(item.name.clone()) }
+        }
+    })
+}

@@ -1,0 +1,168 @@
+/// Shared by the auth handlers: form parsing, validation, password hashing, emailed links, and
+/// session cookies.
+namespace app.modules.auth
+
+priv fn form_pairs(req: http.Request) -> Vec<(str, str)> {
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    http.Form.parse(body)
+}
+
+priv fn field(pairs: [(str, str)], key: str) -> str {
+    http.Form.get_cloned(pairs, key) ?? ""
+}
+
+priv fn first_field(pairs: [(str, str)], keys: [str]) -> str {
+    for i in 0..keys.len() {
+        let value = field(pairs, keys[i])
+        if !value.is_empty() { return value }
+    }
+    ""
+}
+
+priv fn name_problem(name: str) -> str {
+    if name.is_empty() { return "Enter your name." }
+    if name.len() > 120u64 { return "Name must be 120 characters or fewer." }
+    ""
+}
+
+/// Practical email check: single @, non-empty local and dotted domain, no spaces or controls.
+priv fn valid_email(email: str) -> bool {
+    if email.len() < 3u64 || email.len() > 254u64 { return false }
+    for i in 0..email.len() {
+        let b = email.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    let at = email.find("@") ?? email.len()
+    if at == email.len() || at == 0u64 { return false }
+    let local = email[0u64..at].clone()
+    let domain = email[(at + 1u64)..email.len()].clone()
+    if domain.contains("@") || domain.is_empty() || domain.len() > 253u64 { return false }
+    if local.len() > 64u64 { return false }
+    if local.byte(0u64) == '.' || local.byte(local.len() - 1u64) == '.' || local.contains("..") { return false }
+    if domain.byte(0u64) == '.' || domain.byte(domain.len() - 1u64) == '.' || domain.contains("..") { return false }
+    if !domain.contains(".") { return false }
+    for i in 0..local.len() {
+        let b = local.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
+        if !ok { return false }
+    }
+    let labels = domain.split(".")
+    for i in 0..labels.len() {
+        let label = labels[i]
+        if label.is_empty() || label.len() > 63u64 { return false }
+        if label.byte(0u64) == '-' || label.byte(label.len() - 1u64) == '-' { return false }
+        for j in 0..label.len() {
+            let b = label.byte(j)
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+priv fn hash_new_password(password: str) -> Option<str> needs { crypto.Crypto, std.sys.Random } {
+    let salt = app.identity.random_bytes(16u64) catch { _ => return .None }
+    let hashed: Result<str, web.auth.Error> = try { web.auth.hash_password(password, salt)? }
+    match hashed {
+        .Ok(h) => .Some(h),
+        .Err(_) => .None,
+    }
+}
+
+priv fn password_matches(password: str, password_hash: str) -> bool needs { crypto.Crypto } {
+    web.auth.verify_password(password, password_hash) catch { _ => false }
+}
+
+/// Safe next target from a form's hidden `next` field, falling back to the query string.
+priv fn next_from_form(req: http.Request, pairs: [(str, str)]) -> str {
+    let raw = first_field(pairs, ["next"])
+    if raw.is_empty() { return safe_next(query_value(req, "next"), "") }
+    safe_next(raw, "")
+}
+
+/// Registration needs a delivery path in production (mail + APP_URL for a safe absolute
+/// link); local/dev may show the dev link inline.
+priv fn registration_available() -> bool needs { app.config.AppConfig } {
+    if app.config.AppConfig.dev_mode() { return true }
+    app.modules.mail.available() && !app.config.AppConfig.app_url().trim().is_empty()
+}
+
+/// Password reset needs mail delivery and, in production, an APP_URL so the emailed link
+/// cannot be derived from an attacker-controlled Host header.
+priv fn reset_available() -> bool needs { app.config.AppConfig } {
+    if !app.modules.mail.available() { return false }
+    if !app.config.AppConfig.dev_mode() && app.config.AppConfig.app_url().trim().is_empty() { return false }
+    true
+}
+
+/// Creates a fresh single-use verify token, queues the email when mail is available, and
+/// records the resend throttle. Returns the raw token (empty on failure); never logs it.
+priv fn issue_verification_for(req: http.Request, user_id: str, name: str, email: str, next_path: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let entropy = app.identity.random_bytes(32u64) catch { _ => return "" }
+    let minted = web.auth.mint_token(entropy, .{ prefix: "verify_" }) catch { _ => return "" }
+    let row_id = app.identity.new_id() catch { _ => return "" }
+    let now = app.identity.now_ms()
+    if !create_email_verification(row_id, user_id, email, minted.hash_hex, next_path, now) { return "" }
+    throttle_record("verify_resend", user_id, now)
+    let link = absolute_link(req, "/verify-email/${minted.raw}")
+    if app.modules.mail.available() && !link.is_empty() {
+        let app_name = app.config.AppConfig.app_name()
+        let subject = "Verify your email for ${app_name}"
+        let text = "Hi ${name},\n\nConfirm your email address for ${app_name} by opening this link:\n${link}\n\nThis link expires in 24 hours and can be used once. If you did not create an account, you can ignore this email.\n"
+        if !app.modules.mail.enqueue("verify_email", email, subject, text) {
+            std.sys.Stdio.eprintln("auth: verification email enqueue failed")
+        }
+    }
+    minted.raw
+}
+
+/// Creates a single-use reset token, queues the reset mail when available, records the
+/// request throttle, and returns the absolute link (shown inline only in dev mode).
+priv fn issue_reset_for(req: http.Request, account: app.identity.User) -> str needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let entropy = app.identity.random_bytes(32u64) catch { _ => return "" }
+    let minted = web.auth.mint_token(entropy, .{ prefix: "reset_" }) catch { _ => return "" }
+    let reset_id = app.identity.new_id() catch { _ => return "" }
+    let now = app.identity.now_ms()
+    if !create_password_reset(reset_id, account.id, minted.hash_hex, now) { return "" }
+    throttle_record("reset_request", account.id, now)
+    let link = absolute_link(req, "/reset-password/${minted.raw}")
+    if link.is_empty() { return "" }
+    let app_name = app.config.AppConfig.app_name()
+    let subject = "Reset your ${app_name} password"
+    let text = "Hi ${account.name},\n\nWe received a request to reset your password. Open this link to choose a new one:\n${link}\n\nThis link expires in 30 minutes and can be used once. If you did not request a password reset, you can ignore this email.\n"
+    if app.modules.mail.available() {
+        if !app.modules.mail.enqueue("password_reset", account.email, subject, text) {
+            std.sys.Stdio.eprintln("auth: password reset email enqueue failed")
+        }
+    }
+    if app.config.AppConfig.dev_mode() {
+        std.sys.Stdio.eprintln("auth: password reset link for ${account.email}: ${link}")
+    }
+    link
+}
+
+/// Mints a fresh session for `user_id`, revoking any session presented with this request
+/// (login / 2FA completion / email-change rotation), records trusted-proxy IP + user agent
+/// metadata, and returns the redirect with the HttpOnly session cookie.
+priv fn start_session_redirect(req: http.Request, user_id: str, target: str) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let old_id = match app.identity.current_principal(req) {
+        .Some(principal) => principal.session_id.clone(),
+        .None => "".clone(),
+    }
+    let issued: Result<app.identity.SessionIssue, web.auth.Error> = try { app.identity.rotate_session(req, user_id, old_id)? }
+    let issue = match issued {
+        .Ok(value) => value,
+        .Err(_) => return server_error(),
+    }
+    match web.http.session_cookie_header(issue.token_raw, app.config.AppConfig.cookie_options()) {
+        .Some(header) => web.http.see_other(target).with_header("Set-Cookie", header),
+        .None => server_error(),
+    }
+}
+
+/// Session completion after a 2FA challenge: rotates the session cookie and clears bw_2fa.
+priv fn start_session_and_clear_two_factor(req: http.Request, user_id: str, target: str) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
+    let resp = start_session_redirect(req, user_id, target)
+    if resp.status != 303u16 { return resp }
+    clear_two_factor_cookie(resp)
+}

@@ -4,6 +4,9 @@ namespace app.modules.teams
 /// Invitation links stay valid for seven days.
 priv const INVITE_TTL_MS: i64 = 604_800_000i64
 
+/// Each invitation emails a stranger, so one person may send at most this many per hour.
+priv const INVITE_HOURLY_MAX: i64 = 30i64
+
 @derive(sql.Row)
 priv struct TeamMembershipRow {
     pub id: str
@@ -306,5 +309,25 @@ priv fn seed_demo() -> u64 needs { sql.Db, std.sys.Random, std.sys.Env, std.sys.
         let _ = tx.exec(sql"INSERT INTO teams (id, name, owner_id, created_at_ms) VALUES (${team_id}, ${demo_name}, ${user.id}, ${now})")?
         let _ = tx.exec(sql"INSERT INTO team_members (team_id, user_id, role, created_at_ms) VALUES (${team_id}, ${user.id}, ${owner_role}, ${now})")?
         1u64
+    }?
+}
+
+// --- account deletion ----------------------------------------------------------------
+
+/// A shared team must keep an owner, so its owner hands it over or deletes it first.
+pub fn account_deletion_problem(user_id: str) -> str needs { sql.Db } {
+    let found: Option<TeamNameRow> = sql"SELECT t.name AS name FROM teams t WHERE t.owner_id = ${user_id} AND (SELECT COUNT(*) FROM team_members m WHERE m.team_id = t.id) > 1 ORDER BY t.name LIMIT 1".query_opt<TeamNameRow>() catch { _ => return "Your teams could not be checked. Try again." }
+    match found {
+        .Some(team) => "You own ${team.name}, which has other members. Transfer or delete that team first.",
+        .None => "",
+    }
+}
+
+/// Deletes the teams only this user belongs to, then their memberships and invitations.
+pub fn delete_account_data(user_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"DELETE FROM team_invitations WHERE invited_by = ${user_id} OR team_id IN (SELECT id FROM teams WHERE owner_id = ${user_id})")?
+        let _ = tx.exec(sql"DELETE FROM team_members WHERE user_id = ${user_id}")?
+        tx.exec(sql"DELETE FROM teams WHERE owner_id = ${user_id}")?
     }?
 }

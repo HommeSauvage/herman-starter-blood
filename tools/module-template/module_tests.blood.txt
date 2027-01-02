@@ -1,0 +1,55 @@
+/// __TITLE__ tests: real requests against an in-memory database.
+namespace tests.modules.__ID__
+
+priv fn get(path: str, cookie: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    http.Call.execute(http.ClientRequest.get("http://app.test${path}").with_header("Cookie", "bw_session=${cookie}")?)?
+}
+
+/// POSTs need an Origin that matches the host; without one they are rejected as cross-site.
+priv fn post(path: str, cookie: str, form: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.post("http://app.test${path}").with_header("Cookie", "bw_session=${cookie}")?
+    let req = req.with_header("Origin", "http://app.test")?.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    http.Call.execute(req.with_text_body(form))?
+}
+
+/// Creates a verified user with a live session and returns the session cookie value.
+priv fn signed_in_user(id: str, seed: u8) -> str needs { sql.Db, web.auth.Store } fails { sql.Error, web.auth.Error } {
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${id}, ${"${id}@example.com"}, 'x', 1, 1)".exec()?
+    let entropy: Vec<u8> = []
+    for i in 0u64..32u64 { entropy.push(seed.wrapping_add(i.to_u8())) }
+    let minted = web.auth.mint_token(entropy)?
+    web.auth.Store.put_session(web.auth.Session { id: "s_${id}", user_id: id.clone(), token_hash: minted.hash_hex.clone(), created_at_ms: 1i64, expires_at_ms: 4_000_000_000_000i64 })?
+    minted.raw
+}
+
+test "__ID__ can be created, edited, and deleted by their owner only" {
+    provide {
+        std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live,
+        app.config.Live(app.config.Config { app_name: "Test", env: "local", port: 0u16, host: "127.0.0.1", db_path: ":memory:", app_url: "", root_dir: ".", trust_forwarded: false }),
+        app.routes.Site, http.Call.Loopback,
+    } {
+        app.db.migrate()?
+        let ann = signed_in_user("ann", 1u8)?
+        let bob = signed_in_user("bob", 90u8)?
+        assert get("/__ID__", "")?.status == 303u16
+
+        assert post("/__ID__", ann, "name=")?.status == 422u16
+        assert post("/__ID__", ann, "name=First&details=Some+text")?.status == 303u16
+        let id: str = sql"SELECT id FROM __ID__ WHERE user_id = 'ann'".scalar<str>()?
+        assert get("/__ID__", ann)?.text()?.contains("First")
+
+        assert !get("/__ID__", bob)?.text()?.contains("First")
+        assert get("/__ID__/${id}/edit", bob)?.status == 404u16
+        assert post("/__ID__/${id}", bob, "name=Stolen")?.status == 404u16
+        assert post("/__ID__/${id}/delete", bob, "confirm=delete")?.status == 404u16
+
+        assert post("/__ID__/${id}", ann, "name=Second")?.status == 303u16
+        let name: str = sql"SELECT name FROM __ID__ WHERE id = ${id}".scalar<str>()?
+        assert name == "Second"
+
+        assert post("/__ID__/${id}/delete", ann, "")?.status == 200u16
+        assert post("/__ID__/${id}/delete", ann, "confirm=delete")?.status == 303u16
+        let left: i64 = sql"SELECT COUNT(*) FROM __ID__".scalar<i64>()?
+        assert left == 0i64
+    }
+}

@@ -67,8 +67,8 @@ test "invitation tokens are hashed at rest and gated by the invited email" {
         let team_path = create_team(alice, "Acme")?
         let team_id = team_id_of(team_path)
         let invite_resp = invite_email(team_path, alice, "bob@example.com", "admin")?
-        assert invite_resp.status == 303u16
-        let token = invited_token(invite_resp)
+        assert invite_resp.status == 200u16
+        let token = invited_token(invite_resp)?
         assert token.starts_with("inv_")
         assert token.len() >= 40u64
         let hash: str = sql"SELECT token_hash FROM team_invitations WHERE team_id = ${team_id}".scalar<str>()?
@@ -84,11 +84,7 @@ test "invitation tokens are hashed at rest and gated by the invited email" {
         assert role == "admin"
         let accepted: i64 = sql"SELECT accepted_at_ms FROM team_invitations WHERE team_id = ${team_id}".scalar<i64>()?
         assert accepted == 0i64
-        let invite_loc = invite_resp.header("Location") ?? ""
-        assert invite_loc.contains("mail=queued")
-        let with_link = get_as("http://app.test${invite_loc}", alice)?
-        assert with_link.status == 200u16
-        let link_html = with_link.text()?
+        let link_html = invite_resp.text()?
         assert link_html.contains("/invitations/${token}")
         assert link_html.contains("queued for delivery")
         assert link_html.contains("bob@example.com")
@@ -143,7 +139,7 @@ test "accepting an email-bound invitation joins with the invited role and cannot
         let team_path = create_team(alice, "Acme")?
         let team_id = team_id_of(team_path)
         let invite_resp = invite_email(team_path, alice, "bob@example.com", "admin")?
-        let token = invited_token(invite_resp)
+        let token = invited_token(invite_resp)?
         let accept = post_as("http://app.test/invitations/${token}/accept", bob, "http://app.test", "")?
         assert accept.status == 303u16
         assert (accept.header("Location") ?? "") == "/teams/${team_id}?notice=accepted"
@@ -194,7 +190,7 @@ test "declining an invitation deletes it without granting membership" {
         let team_path = create_team(alice, "Acme")?
         let team_id = team_id_of(team_path)
         let invite_resp = invite_email(team_path, alice, "bob@example.com", "member")?
-        let token = invited_token(invite_resp)
+        let token = invited_token(invite_resp)?
         let page = get_as("http://app.test/invitations/${token}", bob)?
         assert page.status == 200u16
         let page_html = page.text()?
@@ -241,7 +237,7 @@ test "expired invitations are rejected and can still be revoked" {
         let team_path = create_team(alice, "Acme")?
         let team_id = team_id_of(team_path)
         let invite_resp = invite_email(team_path, alice, "bob@example.com", "member")?
-        let token = invited_token(invite_resp)
+        let token = invited_token(invite_resp)?
         let _ = sql"UPDATE team_invitations SET expires_at_ms = 1 WHERE team_id = ${team_id}".exec()?
         let anon_page = get_as("http://app.test/invitations/${token}", "")?
         assert anon_page.status == 410u16
@@ -287,7 +283,7 @@ test "invitation validation and revocation keep pending state consistent" {
         let team_path = create_team(alice, "Acme")?
         let team_id = team_id_of(team_path)
         let invite_resp = invite_email(team_path, alice, "bob@example.com", "member")?
-        let token1 = invited_token(invite_resp)
+        let token1 = invited_token(invite_resp)?
         let dup = invite_email(team_path, alice, "bob@example.com", "member")?
         assert dup.status == 422u16
         assert dup.text()?.contains("already pending")
@@ -314,8 +310,8 @@ test "invitation validation and revocation keep pending state consistent" {
         let after_revoke: i64 = sql"SELECT COUNT(*) FROM team_invitations".scalar<i64>()?
         assert after_revoke == 0i64
         let reinvite = invite_email(team_path, alice, "bob@example.com", "member")?
-        assert reinvite.status == 303u16
-        let token2 = invited_token(reinvite)
+        assert reinvite.status == 200u16
+        let token2 = invited_token(reinvite)?
         assert !token2.is_empty()
         assert token2 != token1
         let old_link = get_as("http://app.test/invitations/${token1}", "")?
@@ -379,8 +375,8 @@ test "admins can rename and remove, owners can delete, and deletion cleans relat
         assert bob_list_html.contains("You left the team.")
         assert bob_list_html.contains("You are not a member of any teams yet.")
         let dave_inv = invite_email(team_path, alice, "dave@example.com", "member")?
-        assert dave_inv.status == 303u16
-        let dave_token = invited_token(dave_inv)
+        assert dave_inv.status == 200u16
+        let dave_token = invited_token(dave_inv)?
         let del = post_as("http://app.test${team_path}/delete", alice, "http://app.test", confirm_name_body("Renamed Team"))?
         assert del.status == 303u16
         assert (del.header("Location") ?? "") == "/teams?deleted=1"

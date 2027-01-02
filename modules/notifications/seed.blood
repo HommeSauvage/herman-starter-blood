@@ -16,7 +16,7 @@ pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Rando
     let now = app.identity.now_ms()
     let app_name = app.config.AppConfig.app_name()
     let title = "Welcome to ${app_name}"
-    let body = "Your account is ready. Team invitations, security alerts, and product updates land here. Choose what reaches your email under Preferences."
+    let body = "Your account is ready. Team invitations, security alerts, and product updates land here. Choose what reaches your email in Settings."
     if insert_notification(id, user.id, CAT_PRODUCT, "welcome", title, body, "/notifications", false, now) {
         1u64
     } else {

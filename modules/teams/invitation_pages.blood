@@ -1,108 +1,52 @@
-/// Public invitation landing and state pages.
+/// Invitation landing page, for people with and without an account.
 namespace app.modules.teams
 
-/// Invitation landing: details; signed-out visitors get login/register links carrying a safe next path.
+/// GET /invitations/{token}. Guests get sign-in and register links that return here.
 priv fn render_invitation_page(move user_opt: Option<app.identity.User>, inv: InvitationDetailRow, token: str, now_ms: i64) -> http.Response {
-    let signed_in = user_opt is .Some(_)
     let viewer_email = match user_opt {
         .Some(u) => u.email.clone(),
         .None => "".clone(),
     }
-    let viewer_norm = app.identity.normalize_email(viewer_email.clone())
-    let invite_norm = app.identity.normalize_email(inv.email.clone())
-    let email_matches = signed_in && viewer_norm == invite_norm
-    let heading = "Join ${inv.team_name}"
-    let summary = "${inv.inviter_name} invited ${inv.email} to join this team."
-    let role = inv.role.clone()
-    let expiry = expiry_label(inv.expires_at_ms, now_ms)
-    let anon_info = "Sign in or create an account with ${inv.email} to accept this invitation. We will bring you back to this invitation afterwards."
-    let member_info = "You are signed in as ${viewer_email}."
-    let mismatch_info = "This invitation was sent to ${inv.email}, but you are signed in as ${viewer_email}. Sign in with the invited email address to accept it."
-    let mismatch_hint = "Sign out, then sign in with ${inv.email} and reopen this invitation link."
-    let next_encoded = web.percent_encode("/invitations/${token}")
-    let login_href = "/login?next=${next_encoded}"
-    let register_href = "/register?next=${next_encoded}"
-    let accept_action = "/invitations/${token}/accept"
-    let decline_action = "/invitations/${token}/decline"
-    let resp = app.ui.page("Invitation - Teams", user_opt, "/teams", { v =>
-        app.ui.page_header(mut v, heading.clone(), summary.clone()) { v =>
-            role_badge(mut v, role.clone())
-            v.el("span") { v => v.attr("class", "muted"); v.text(expiry.clone()) }
+    let signed_in = !viewer_email.is_empty()
+    let matches = signed_in && app.identity.normalize_email(viewer_email) == app.identity.normalize_email(inv.email)
+    let path = "/invitations/${token}"
+    let next = web.percent_encode(path)
+    app.ui.auth_page("Join ${inv.team_name}", "${inv.inviter_name} invited ${inv.email} as ${role_label(inv.role)}. ${expiry_label(inv.expires_at_ms, now_ms)}.", 200u16, { v =>
+        if !signed_in {
+            v.el("p") { v => v.attr("class", "muted"); v.text("Use ${inv.email} to sign in or create an account. You come back here afterwards.") }
+            app.ui.link_button(mut v, "/login?next=${next}", "Sign in", "btn btn-primary btn-block")
+            app.ui.link_button(mut v, "/register?next=${next}", "Create account", "btn btn-secondary btn-block")
+            return
         }
-        v.el("div") { v =>
-            v.attr("class", "stack")
-            v.el("section") { v =>
-                v.attr("class", "card narrow")
-                if !signed_in {
-                    app.ui.alert(mut v, "info", anon_info.clone())
-                    v.el("div") { v =>
-                        v.attr("class", "row")
-                        v.el("a") { v => v.attr("href", login_href.clone()); v.attr("class", "btn btn-primary"); v.text("Sign in") }
-                        v.el("a") { v => v.attr("href", register_href.clone()); v.attr("class", "btn btn-secondary"); v.text("Create account") }
-                    }
-                } else if email_matches {
-                    app.ui.alert(mut v, "info", member_info.clone())
-                    v.el("form") { v =>
-                        v.attr("action", accept_action.clone())
-                        v.attr("method", "post")
-                        v.el("div") { v =>
-                            v.attr("class", "form-actions")
-                            app.ui.submit(mut v, "Accept invitation")
-                        }
-                    }
-                    v.el("form") { v =>
-                        v.attr("action", decline_action.clone())
-                        v.attr("method", "post")
-                        v.el("div") { v =>
-                            v.attr("class", "form-actions")
-                            v.el("button") { v =>
-                                v.attr("type", "submit")
-                                v.attr("class", "btn btn-secondary")
-                                v.text("Decline")
-                            }
-                        }
-                    }
-                } else {
-                    app.ui.alert(mut v, "error", mismatch_info.clone())
-                    v.el("p") { v => v.attr("class", "muted"); v.text(mismatch_hint.clone()) }
-                    v.el("div") { v =>
-                        v.attr("class", "row")
-                        v.el("form") { v =>
-                            v.attr("action", "/logout")
-                            v.attr("method", "post")
-                            v.el("button") { v =>
-                                v.attr("type", "submit")
-                                v.attr("class", "btn btn-primary")
-                                v.text("Sign out")
-                            }
-                        }
-                        v.el("a") { v => v.attr("href", "/teams"); v.attr("class", "btn btn-secondary"); v.text("Go to your teams") }
-                    }
-                }
-            }
+        if !matches {
+            app.ui.alert(mut v, "error", "This invitation was sent to ${inv.email}, but you are signed in as ${viewer_email}.")
+            v.el("p") { v => v.attr("class", "muted"); v.text("Sign out, sign in with ${inv.email}, then open this link again.") }
+            invitation_button(mut v, "/logout", "Sign out", "btn btn-primary btn-block")
+            app.ui.link_button(mut v, "/teams", "Go to your teams", "btn btn-secondary btn-block")
+            return
         }
+        v.el("p") { v => v.attr("class", "muted"); v.text("You are signed in as ${viewer_email}.") }
+        invitation_button(mut v, "${path}/accept", "Accept invitation", "btn btn-primary btn-block")
+        invitation_button(mut v, "${path}/decline", "Decline", "btn btn-ghost btn-block")
     })
-    resp
 }
 
-/// Invitation state page for invalid, expired, or already-used links.
+priv fn invitation_button(mut v: web.View<()>, action: str, label: str, class_name: str) {
+    v.el("form") { v =>
+        v.attr("action", action.clone())
+        v.attr("method", "post")
+        app.ui.submit_as(mut v, label, class_name)
+    }
+}
+
+/// Invalid, expired, or already used link.
 priv fn render_invitation_notice(move user_opt: Option<app.identity.User>, title: str, message: str, status: u16) -> http.Response {
     let signed_in = user_opt is .Some(_)
-    let resp = app.ui.page(title.clone(), user_opt, "/teams", { v =>
-        app.ui.page_header(mut v, title.clone(), message.clone()) { _v => }
-        v.el("section") { v =>
-            v.attr("class", "card narrow")
-            v.el("div") { v =>
-                v.attr("class", "row")
-                if signed_in {
-                    v.el("a") { v => v.attr("href", "/teams"); v.attr("class", "btn btn-primary"); v.text("Go to teams") }
-                } else {
-                    v.el("a") { v => v.attr("href", "/login"); v.attr("class", "btn btn-primary"); v.text("Sign in") }
-                }
-                v.el("a") { v => v.attr("href", "/"); v.attr("class", "btn btn-secondary"); v.text("Back home") }
-            }
+    app.ui.auth_page(title, message, status, { v =>
+        if signed_in {
+            app.ui.link_button(mut v, "/teams", "Go to teams", "btn btn-primary btn-block")
+        } else {
+            app.ui.link_button(mut v, "/login", "Sign in", "btn btn-primary btn-block")
         }
     })
-    resp.status = status
-    resp
 }

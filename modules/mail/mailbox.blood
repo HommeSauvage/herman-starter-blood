@@ -20,75 +20,37 @@ priv fn handle_dev_mailbox(req: http.Request) -> http.Response needs { sql.Db, w
     render_dev_mailbox(user_opt, rows)
 }
 
-priv fn render_dev_mailbox(user_opt: Option<app.identity.User>, rows: Vec<OutboxRow>) -> http.Response {
+priv fn render_dev_mailbox(user_opt: Option<app.identity.User>, rows: Vec<OutboxRow>) -> http.Response needs { std.sys.Clock } {
+    let now_ms = app.identity.now_ms()
     app.ui.page("Dev mailbox", user_opt, "", { v =>
-        app.ui.page_header(mut v, "Development mailbox", "Recent outbox messages, including full bodies, for local debugging.") { _v => }
-        v.el("div") { v =>
-            v.attr("class", "stack")
-            app.ui.alert(mut v, "warning", "Local development only. This page exposes full email bodies and sign-in links. It returns 404 in production and should never be exposed publicly.")
-            if rows.is_empty() {
-                app.ui.empty_state(mut v, "No mail yet", "Queued messages appear here as soon as a module enqueues one. Run ./scripts/work.sh (or ./target/app work) to deliver them.", "", "")
-            } else {
-                for i in 0..rows.len() {
-                    let row = rows[i].clone()
-                    render_row(mut v, row)
-                }
-            }
+        app.ui.page_header(mut v, "Development mailbox", "The ${DEV_MAILBOX_LIMIT} most recent messages, with the links they contain.") { _v => }
+        app.ui.alert(mut v, "warning", "Local development only. In production this page is a 404.")
+        if rows.is_empty() {
+            app.ui.empty_state(mut v, "No mail yet", "Messages appear here as soon as a module queues one.", "", "")
         }
+        for i in 0..rows.len() { render_row(mut v, rows[i].clone(), now_ms) }
     })
 }
 
-priv fn render_row(mut v: web.View<()>, row: OutboxRow) {
-    v.el("article") { v =>
-        v.attr("class", "card")
-        v.el("div") { v =>
-            v.attr("class", "row row-between")
-            v.el("h2") { v =>
-                v.attr("class", "card-title break-word")
-                v.text(row.subject.clone())
-            }
-            v.el("div") { v =>
-                v.attr("class", "row")
-                app.ui.badge(mut v, row.status.clone(), status_tone(row.status.clone()))
-                app.ui.badge(mut v, row.kind.clone(), "neutral")
-            }
-        }
+priv fn render_row(mut v: web.View<()>, row: OutboxRow, now_ms: i64) {
+    app.ui.card(mut v, row.subject.clone(), "To ${row.to_email}") { v =>
         v.el("div") { v =>
             v.attr("class", "row")
-            v.el("span") { v => v.attr("class", "mono text-sm"); v.text("to ${row.to_email}") }
-            v.el("span") { v => v.attr("class", "muted text-sm"); v.text("attempts ${row.attempts}") }
-            v.el("span") { v => v.attr("class", "muted text-sm"); v.text("created ${format_ms(row.created_at_ms)}") }
-            if row.sent_at_ms > 0i64 {
-                v.el("span") { v => v.attr("class", "muted text-sm"); v.text("sent ${format_ms(row.sent_at_ms)}") }
-            }
+            app.ui.badge(mut v, row.status.clone(), status_tone(row.status.clone()))
+            app.ui.badge(mut v, row.kind.clone(), "")
+            app.ui.time_ago(mut v, row.created_at_ms, now_ms)
+            if row.attempts > 1i64 { v.el("span") { v => v.attr("class", "meta"); v.text("${row.attempts} attempts") } }
         }
-        if !row.last_error.trim().is_empty() {
-            v.el("p") { v =>
-                v.attr("class", "alert alert-error break-word")
-                v.text("Last error: ${row.last_error}")
-            }
-        }
-        v.el("pre") { v =>
-            v.attr("class", "mono break-word")
-            v.text(row.body_text.clone())
-        }
-        v.el("p") { v =>
-            v.attr("class", "muted text-xs mono")
-            v.text("id ${row.id}")
-        }
+        if !row.last_error.trim().is_empty() { app.ui.alert(mut v, "error", "Last error: ${row.last_error}") }
+        v.el("pre") { v => v.text(row.body_text.clone()) }
     }
 }
 
 priv fn status_tone(status: str) -> str {
     match status {
-        "sent" => "success".clone(),
-        "failed" => "danger".clone(),
-        "queued" => "warning".clone(),
-        _ => "neutral".clone(),
-    }
-}
-
-priv fn format_ms(ms: i64) -> str {
-    if ms <= 0i64 { return "".clone() }
-    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000i64 })
+        "sent" => "success",
+        "failed" => "danger",
+        "queued" => "warning",
+        _ => "",
+    }.clone()
 }

@@ -1,92 +1,44 @@
-/// Email verification views: pending status/resend page and invalid-link page.
+/// Email verification pages: waiting for confirmation, and a link that no longer works.
 namespace app.modules.auth
 
 priv fn verify_email_page(req: http.Request, account: app.identity.User, error: str, info: str, dev_token: str, next_path: str, status: u16) -> http.Response needs { app.config.AppConfig } {
-    let mail_ok = app.modules.mail.available()
-    let dev_mode = app.config.AppConfig.dev_mode()
-    let email = account.email.clone()
-    let resend_hint = if mail_ok {
-        "We will email a fresh link to ${email}."
-    } else if dev_mode {
-        "Email delivery is not configured. In local development, requesting a new link shows the development link here."
-    } else {
-        "Email delivery is not configured, so a verification email cannot be sent. Contact the site administrator."
-    }
-    let dev_path = if dev_mode && !dev_token.is_empty() { "/verify-email/${dev_token}" } else { "" }
-    let resp = app.ui.page("Verify your email", .Some(account.clone()), "/verify-email", { v =>
+    let can_send = app.modules.mail.available() || app.config.AppConfig.dev_mode()
+    let dev_href = if app.config.AppConfig.dev_mode() && !dev_token.is_empty() { "/verify-email/${dev_token}" } else { "" }
+    app.ui.auth_page("Verify your email", "Open the link we sent to ${account.email} to finish setting up your account.", status, { v =>
+        app.ui.alert(mut v, "error", error)
+        app.ui.alert(mut v, "info", info)
+        if can_send {
+            v.el("form") { v =>
+                v.attr("action", "/verify-email/resend")
+                v.attr("method", "post")
+                if !next_path.is_empty() { app.ui.hidden(mut v, "next", next_path) }
+                app.ui.submit_as(mut v, "Resend verification email", "btn btn-primary btn-block")
+            }
+        }
+        if !app.modules.mail.available() && error.is_empty() {
+            app.ui.alert(mut v, "warning", if can_send { "Email delivery is not configured. Use the development link below." } else { "Email delivery is not configured, so a verification email cannot be sent. Contact the site administrator." })
+        }
+        dev_link(mut v, "Development verification link", dev_href)
         v.el("div") { v =>
-            v.attr("class", "stack")
-            app.ui.page_header(mut v, "Verify your email", "Confirm ${email} to unlock the dashboard, security settings, and two-factor setup.") { _v => }
-            app.ui.alert(mut v, "error", error.clone())
-            app.ui.alert(mut v, "info", info.clone())
-            v.el("div") { v =>
-                v.attr("class", "narrow stack")
-                v.el("section") { v =>
-                    v.attr("class", "card")
-                    v.el("p") { v => v.attr("class", "eyebrow"); v.text("EMAIL STATUS") }
-                    v.el("p") { v =>
-                        v.text(email.clone())
-                        v.text(" ")
-                        app.ui.badge(mut v, "Unverified", "warning")
-                    }
-                    v.el("p") { v => v.attr("class", "muted"); v.text(resend_hint.clone()) }
-                    v.el("form") { v =>
-                        v.attr("action", "/verify-email/resend")
-                        v.attr("method", "post")
-                        if !next_path.is_empty() { app.ui.hidden(mut v, "next", next_path.clone()) }
-                        v.el("div") { v =>
-                            v.attr("class", "form-actions")
-                            app.ui.submit(mut v, "Resend verification email")
-                        }
-                    }
-                    v.el("p") { v =>
-                        v.attr("class", "muted")
-                        v.el("a") { v => v.attr("href", "/settings/profile"); v.text("Go to profile settings") }
-                    }
-                }
-                if !dev_path.is_empty() {
-                    v.el("section") { v =>
-                        v.attr("class", "card card-quiet")
-                        v.el("h2") { v => v.attr("class", "card-title"); v.text("Development verification link") }
-                        v.el("p") { v => v.attr("class", "muted"); v.text("This local build shows the single-use verification link here. It expires in 24 hours.") }
-                        v.el("p") { v =>
-                            v.attr("class", "break-word")
-                            v.el("a") { v =>
-                                v.attr("href", dev_path.clone())
-                                v.text(dev_path.clone())
-                            }
-                        }
-                    }
-                }
+            v.attr("class", "row row-between")
+            app.ui.link_button(mut v, "/settings/profile", "Change email address", "btn btn-ghost btn-sm")
+            v.el("form") { v =>
+                v.attr("action", "/logout")
+                v.attr("method", "post")
+                app.ui.submit_as(mut v, "Sign out", "btn btn-ghost btn-sm")
             }
         }
     })
-    if status != 200u16 { resp.status = status }
-    resp
 }
 
 priv fn verify_invalid_page(viewer: Option<app.identity.User>, status: u16) -> http.Response {
     let signed_in = viewer is .Some(_)
-    let resp = app.ui.page("Verification link unavailable", viewer, "/verify-email", { v =>
-        v.el("div") { v =>
-            v.attr("class", "stack")
-            app.ui.page_header(mut v, "Verification link unavailable", "This verification link is invalid or has expired.") { _v => }
-            v.el("section") { v =>
-                v.attr("class", "card narrow")
-                app.ui.alert(mut v, "error", "This verification link is invalid or has expired. Request a new link to continue.")
-                v.el("div") { v =>
-                    v.attr("class", "row")
-                    if signed_in {
-                        link_button(mut v, "/verify-email", "Request a new link", "btn btn-primary")
-                        link_button(mut v, "/settings/profile", "Profile settings", "btn btn-secondary")
-                    } else {
-                        link_button(mut v, "/login", "Sign in", "btn btn-primary")
-                        link_button(mut v, "/register", "Create account", "btn btn-secondary")
-                    }
-                }
-            }
+    app.ui.auth_page("Verification link unavailable", "", status, { v =>
+        app.ui.alert(mut v, "error", "This verification link is invalid or has expired.")
+        if signed_in {
+            app.ui.link_button(mut v, "/verify-email", "Request a new link", "btn btn-primary btn-block")
+        } else {
+            app.ui.link_button(mut v, "/login", "Sign in to request a new link", "btn btn-primary btn-block")
         }
     })
-    resp.status = status
-    resp
 }

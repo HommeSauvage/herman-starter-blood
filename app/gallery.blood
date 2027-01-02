@@ -1,0 +1,95 @@
+/// GET /dev/ui: every kit component on one page. Served in local mode only.
+/// Use it to choose a component and copy its call from this file.
+namespace app.gallery
+
+pub fn page(user: Option<app.identity.User>) -> http.Response needs { app.config.AppConfig, std.sys.Clock } {
+    if !app.config.AppConfig.dev_mode() { return app.ui.error_page(404u16, "Not found", "The page does not exist.") }
+    let now = app.identity.now_ms()
+    app.ui.page_with(app.ui.PageOptions { title: "UI kit", layout: .App }, user, { v =>
+        app.ui.page_header(mut v, "UI kit", "Every shared component. Copy a call from app/gallery.blood.", { v =>
+            app.ui.link_button(mut v, "/dev/ui", "Secondary", "btn btn-secondary")
+            app.ui.link_button(mut v, "/dev/ui", "Primary", "btn btn-primary")
+        })
+        v.el("div") { v =>
+            v.attr("class", "grid grid-4")
+            app.ui.stat_card(mut v, "Revenue", "$12,480", "Up 8% on last month", "trending-up")
+            app.ui.stat_card(mut v, "Orders", "318", "42 waiting to ship", "package")
+            app.ui.stat_card(mut v, "Customers", "1,904", "27 joined this week", "users")
+        }
+        v.el("div") { v =>
+            v.attr("class", "grid grid-2")
+            app.ui.card(mut v, "Chart", "Orders in the last seven days.", { v =>
+                app.ui.bar_chart(mut v, "Orders per day", [("Mon".clone(), 24u64), ("Tue".clone(), 31u64), ("Wed".clone(), 18u64), ("Thu".clone(), 42u64), ("Fri".clone(), 50u64), ("Sat".clone(), 12u64), ("Sun".clone(), 9u64)])
+            })
+            app.ui.card(mut v, "Badges and progress", "", { v =>
+                v.el("div") { v =>
+                    v.attr("class", "row")
+                    for tone in ["", "primary", "success", "warning", "danger", "info"] {
+                        app.ui.badge(mut v, if tone.is_empty() { "default" } else { tone }, tone)
+                    }
+                }
+                app.ui.progress(mut v, "Storage used", 62u64, 100u64)
+                app.ui.time_ago(mut v, now - 5_400_000, now)
+            })
+        }
+        v.el("div") { v =>
+            v.attr("class", "stack-sm")
+            app.ui.alert(mut v, "info", "Your export is being prepared.")
+            app.ui.alert(mut v, "success", "Changes saved.")
+            app.ui.alert(mut v, "warning", "Your trial ends in three days.")
+            app.ui.alert(mut v, "error", "The card was declined. Use another card.")
+        }
+        app.ui.card(mut v, "Form fields", "Posts nowhere.", { v =>
+            v.el("form") { v =>
+                v.attr("method", "get")
+                v.attr("action", "/dev/ui")
+                v.el("div") { v =>
+                    v.attr("class", "form-grid")
+                    app.ui.input(mut v, app.ui.Input { label: "Name", name: "name", placeholder: "Ada Lovelace" })
+                    app.ui.input(mut v, app.ui.Input { label: "Email", name: "email", kind: "email", value: "ada@", error: "Enter a complete email address." })
+                    app.ui.select_field(mut v, "Role", "role", "member", [("member".clone(), "Member".clone()), ("admin".clone(), "Admin".clone())], "", false)
+                    app.ui.input(mut v, app.ui.Input { label: "Slug", name: "slug", hint: "Lowercase letters, digits, and dashes." })
+                }
+                app.ui.textarea(mut v, "Notes", "notes", "", "", false)
+                app.ui.checkbox(mut v, "Email me a copy", "copy", "1", true, "")
+                app.ui.switch_field(mut v, "Weekly summary", "weekly", true, "Sent on Monday morning.")
+                v.el("div") { v =>
+                    v.attr("class", "form-actions")
+                    app.ui.submit(mut v, "Save")
+                    app.ui.submit_as(mut v, "Delete", "btn btn-danger")
+                }
+            }
+        })
+        app.ui.tabs(mut v, "Example tabs", "/dev/ui", [("/dev/ui".clone(), "All".clone()), ("/dev/ui?tab=open".clone(), "Open".clone()), ("/dev/ui?tab=closed".clone(), "Closed".clone())])
+        app.ui.data_table(mut v, ["Customer".clone(), "Status".clone(), "Total".clone(), "".clone()], { v =>
+            for row in [("Nadia Petrov", "success", "Paid", "$240.00"), ("Kofi Mensah", "warning", "Pending", "$96.50")] {
+                v.el("tr") { v =>
+                    app.ui.cell(mut v, "Customer", { v => v.text(row.0) })
+                    app.ui.cell(mut v, "Status", { v => app.ui.badge(mut v, row.2, row.1) })
+                    app.ui.cell(mut v, "Total", { v => v.text(row.3) })
+                    v.el("td") { v =>
+                        v.attr("class", "actions")
+                        app.ui.link_button(mut v, "/dev/ui", "Open", "btn btn-sm btn-ghost")
+                    }
+                }
+            }
+        })
+        app.ui.pagination(mut v, 2u64, 5u64, "/dev/ui")
+        v.el("div") { v =>
+            v.attr("class", "grid grid-2")
+            app.ui.card(mut v, "Details", "", { v =>
+                app.ui.detail_list(mut v, { v =>
+                    app.ui.detail(mut v, "Plan", { v => v.text("Team") })
+                    app.ui.detail(mut v, "Renews", { v => v.text(app.ui.date_text(now)) })
+                })
+            })
+            app.ui.card(mut v, "Dialog and accordion", "", { v =>
+                app.ui.dialog(mut v, "demo-dialog", "Delete project", "btn btn-danger", "Delete this project?", "Its files and history are removed. This cannot be undone.", { v =>
+                    app.ui.link_button(mut v, "/dev/ui", "Delete project", "btn btn-danger")
+                })
+                app.ui.faq(mut v, [("Can I change plans later?".clone(), "Yes. The change applies from the next billing period.".clone())])
+            })
+        }
+        app.ui.empty_state(mut v, "No invoices yet", "Invoices appear here after the first payment.", "Create invoice", "/dev/ui")
+    })
+}

@@ -1,6 +1,6 @@
 ---
 name: blood-authz
-description: Authorize actions in the Herman Blood starter with the core app.authz library (Laravel-style gates + policies). Covers Actor, Resource snapshots, Decision statuses, Policy implementations and registration, before hooks, can/authorize checks, the shared team role matrix, and testing. Use whenever a feature checks ownership, team roles, or "who may do this".
+description: Authorize actions with app.authz gates and policies. Covers Actor, Resource snapshots, Decision statuses, Policy implementations and registration, before hooks, can/authorize checks, the shared team role matrix, and testing. Use whenever a feature checks ownership, team roles, or "who may do this".
 ---
 
 # Authorization with `app.authz`
@@ -10,9 +10,8 @@ before hooks, and the shared team role matrix. Blood has no runtime reflection, 
 plain structs registered per domain and checks receive a **pure `Resource` snapshot** that the
 handler loads from the database. Handlers remain the only place that reads rows/memberships.
 
-Do not hand-roll role strings or ownership comparisons in new code. Existing modules are
-migrating to `app.authz`; if you touch their authorization, use the gate rather than adding a
-second rule set.
+Do not hand-roll role strings or ownership comparisons. A module made with `modules.sh new` starts
+with an owner-only policy, already registered: edit that.
 
 ## Core types (`app/authz.blood`)
 
@@ -56,8 +55,7 @@ impl app.authz.Policy for NotePolicy {
     }
 }
 
-// Module policy registration: a module whose module.json has "policies": true exports
-// register_policies(mut gate: app.authz.Gate), which the generated registry calls.
+// `modules.sh lock` finds this export and adds it to the gate.
 pub fn register_policies(mut gate: app.authz.Gate) {
     gate.define("note", app.authz.VIEW, { a, r => NotePolicy.view(a, r) })
     gate.define("note", app.authz.UPDATE, { a, r => NotePolicy.update(a, r) })
@@ -65,19 +63,16 @@ pub fn register_policies(mut gate: app.authz.Gate) {
 }
 ```
 
-- Checks passed to `define` must be non-capturing functions/closures. Type inference usually
-  accepts `{ a, r => Policy.method(a, r) }` (as in `modules/teams/policies.blood` and
-  `modules/notes/policy.blood`); when it complains, annotate like `tests/authz_tests.blood`:
-  `{ (a: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => NotePolicy.update(a, r) }`.
+- A check cannot capture variables. Write the closure inline in `define`, as above, or pass a named
+  function. Storing it in a `let` first does not compile.
 - Abilities outside the `Policy` trait (`TEAM_*`, custom strings) can be plain methods
   associated with the policy struct (e.g. `TeamPolicy.invite(actor, resource)`,
   `TeamPolicy.remove_member(...)` in `modules/teams/policies.blood`) and registered the same
   way.
 - The generated `app/modules.blood` exposes `pub fn gate() -> app.authz.Gate`: it builds a
-  fresh gate and calls each installed policy module's `register_policies(mut gate)` (modules
-  declare `"policies": true` in `module.json` — teams, notes, posts, passkeys). Handlers
-  call `let gate = app.modules.gate()` after `guard`/`guard_verified` resolves the user. (Do
-  not hand-edit `app/modules.blood`; the installer generates `gate()`.) In unit tests, build
+  fresh gate and calls `register_policies(mut gate)` in every module that exports it. After
+  adding that function to a module, run `./scripts/modules.sh lock`. Handlers
+  call `let gate = app.modules.gate()` after `guard`/`guard_verified` resolves the user. In unit tests, build
   `app.authz.Gate.new()` and call your `register_policies` directly (see
   `tests/authz_tests.blood`).
 - Register every ability your handlers check; an unregistered ability denies (403) — safe by

@@ -1,4 +1,4 @@
-/// Teams list and team detail pages. Invitation and confirmation pages live in their own files.
+/// Team list and team detail pages. Confirmation and invitation pages have their own files.
 namespace app.modules.teams
 
 priv struct TeamsIndexOptions {
@@ -7,6 +7,8 @@ priv struct TeamsIndexOptions {
     pub name_value: str = ""
 }
 
+/// Everything a re-render of the team page can carry: one notice, and the values and errors of
+/// whichever form failed. `invite_token` is the raw token, shown once right after creation.
 priv struct TeamPageOptions {
     pub notice: str = ""
     pub error: str = ""
@@ -21,377 +23,206 @@ priv struct TeamPageOptions {
     pub delete_error: str = ""
 }
 
-/// Team list with the create form and any post-action notice.
-priv fn render_teams_index(move user: app.identity.User, opts: TeamsIndexOptions) -> http.Response needs { sql.Db } {
-    let user_id = user.id.clone()
-    let items = list_teams_for_user(user_id)
-    let notice_msg = notice_message(opts.notice)
-    let error_msg = opts.error.clone()
-    let name_value = opts.name_value.clone()
-    let resp = app.ui.page("Teams", .Some(user), "/teams", { v =>
-        app.ui.page_header(mut v, "Teams", "Create a team, invite people by email, and manage roles and membership.") { _v => }
-        v.el("div") { v =>
-            v.attr("class", "stack")
-            app.ui.alert(mut v, "success", notice_msg.clone())
-            app.ui.alert(mut v, "error", error_msg.clone())
-            v.el("section") { v =>
-                v.attr("class", "card")
-                v.el("h2") { v => v.attr("class", "card-title"); v.text("Create a team") }
-                v.el("p") { v =>
-                    v.attr("class", "muted")
-                    v.text("You become the team owner and can invite admins and members.")
-                }
-                v.el("form") { v =>
-                    v.attr("action", "/teams")
-                    v.attr("method", "post")
-                    app.ui.field(mut v, "Team name", "name", "text", name_value.clone(), error_msg.clone(), true)
-                    v.el("div") { v =>
-                        v.attr("class", "form-actions")
-                        app.ui.submit(mut v, "Create team")
-                    }
-                }
-            }
-            v.el("section") { v =>
-                v.attr("class", "card")
-                v.el("div") { v =>
-                    v.attr("class", "card-header")
-                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Your teams") }
-                }
-                if items.is_empty() {
-                    app.ui.empty_state(mut v, "No teams yet", "You are not a member of any teams yet. Create one to get started.", "", "")
-                } else {
-                    v.el("div") { v =>
-                        v.attr("class", "table-wrap table-stack")
-                        v.el("table") { v =>
-                            v.attr("class", "table")
-                            v.el("thead") { v =>
-                                v.el("tr") { v =>
-                                    v.el("th") { v => v.text("Team") }
-                                    v.el("th") { v => v.text("Your role") }
-                                    v.el("th") { v => v.text("Members") }
-                                    v.el("th") { v => v.attr("class", "actions"); v.text("Actions") }
-                                }
-                            }
-                            v.el("tbody") { v =>
-                                for i in 0..items.len() {
-                                    let it = items[i]
-                                    v.el("tr") { v =>
-                                        v.el("td") { v =>
-                                            v.attr("data-label", "Team")
-                                            v.el("a") { v =>
-                                                v.attr("href", "/teams/${it.id}")
-                                                v.text(it.name.clone())
-                                            }
-                                        }
-                                        v.el("td") { v =>
-                                            v.attr("data-label", "Your role")
-                                            role_badge(mut v, it.role.clone())
-                                        }
-                                        v.el("td") { v =>
-                                            v.attr("class", "num")
-                                            v.attr("data-label", "Members")
-                                            v.text("${it.member_count}")
-                                        }
-                                        v.el("td") { v =>
-                                            v.attr("class", "actions")
-                                            v.attr("data-label", "Actions")
-                                            v.el("a") { v =>
-                                                v.attr("href", "/teams/${it.id}")
-                                                v.attr("class", "btn btn-secondary btn-sm")
-                                                v.text("Open")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    })
-    resp
+/// Who is looking at the team page and what they may do. The handlers check again.
+priv struct TeamViewer {
+    pub user_id: str
+    pub role: str
+    pub owner: bool
+    pub manager: bool
 }
 
-/// Team detail: members, ownership transfer, invite form, pending invitations, rename, danger zone.
-priv fn render_team_page(move user: app.identity.User, team: TeamMembershipRow, opts: TeamPageOptions) -> http.Response needs { sql.Db, std.sys.Clock, app.config.AppConfig } {
-    let user_id = user.id.clone()
-    let team_id = team.id.clone()
-    let team_name = team.name.clone()
-    let owner_id = team.owner_id.clone()
-    let viewer_role = team.role.clone()
-    let viewer_is_owner = is_owner(team, user_id)
-    let can_manage_team = can_manage(team)
-    let members = list_members(team_id.clone())
-    let invitations: Vec<InvitationRow> = if can_manage_team { list_open_invitations(team_id.clone()) } else { [] }
-    let now = app.identity.now_ms()
-    let notice_msg = notice_message(opts.notice)
-    let error_msg = opts.error.clone()
-    let rename_value = if opts.rename_value.is_empty() { team_name.clone() } else { opts.rename_value.clone() }
-    let rename_error = opts.rename_error.clone()
-    let invite_email = opts.invite_email.clone()
-    let invite_role = opts.invite_role.clone()
-    let invite_error = opts.invite_error.clone()
-    let delete_confirm = opts.delete_confirm.clone()
-    let delete_error = opts.delete_error.clone()
-    let invite_link = if can_manage_team && is_invite_token_shape(opts.invite_token) { "/invitations/${opts.invite_token}" } else { "" }
-    let invite_note = if invite_link.is_empty() { "".clone() } else { "Invitation created. ${invite_mail_message(opts.mail_state)}" }
-    let other_member_count = if members.len() > 1u64 { members.len() - 1u64 } else { 0u64 }
-    let page_title = "${team_name} - Teams"
-    let members_heading = "Members (${members.len()})"
-    let invitation_count = invitations.len()
-    let resp = app.ui.page(page_title, .Some(user), "/teams", { v =>
-        app.ui.page_header(mut v, team_name.clone(), "Team details, members, and invitations.") { v =>
-            role_badge(mut v, viewer_role.clone())
+/// GET /teams.
+priv fn render_teams_index(move user: app.identity.User, opts: TeamsIndexOptions) -> http.Response needs { sql.Db } {
+    let items = list_teams_for_user(user.id)
+    app.ui.page("Teams", .Some(user), "/teams", { v =>
+        app.ui.page_header(mut v, "Teams", "Share work with other people and decide who can manage it.") { _v => }
+        app.ui.alert(mut v, "success", notice_message(opts.notice))
+        if items.is_empty() {
+            app.ui.empty_state(mut v, "No teams yet", "You are not a member of any teams yet. Create one below, or open an invitation link.", "", "")
+        } else {
+            v.el("div") { v =>
+                v.attr("class", "card card-flush")
+                app.ui.data_table(mut v, ["Team", "Your role", "Members"], { v =>
+                    for i in 0..items.len() {
+                        let team = items[i]
+                        v.el("tr") { v =>
+                            app.ui.cell(mut v, "Team") { v => v.el("a") { v => v.attr("href", "/teams/${team.id}"); v.text(team.name.clone()) } }
+                            app.ui.cell(mut v, "Your role") { v => role_badge(mut v, team.role) }
+                            app.ui.cell(mut v, "Members") { v => v.text("${team.member_count}") }
+                        }
+                    }
+                })
+            }
         }
-        v.el("div") { v =>
-            v.attr("class", "stack")
-            app.ui.alert(mut v, "success", notice_msg.clone())
-            app.ui.alert(mut v, "error", error_msg.clone())
-            if !invite_link.is_empty() {
+        app.ui.card(mut v, "Create a team", "You become the owner and can invite other people.", { v =>
+            v.el("form") { v =>
+                v.attr("class", "narrow")
+                v.attr("action", "/teams")
+                v.attr("method", "post")
+                app.ui.field(mut v, "Team name", "name", "text", opts.name_value, opts.error, true)
+                app.ui.submit(mut v, "Create team")
+            }
+        })
+    })
+}
+
+/// GET /teams/{id}: members, invitations, and settings, limited to what the viewer may do.
+priv fn render_team_page(move user: app.identity.User, team: TeamMembershipRow, opts: TeamPageOptions) -> http.Response needs { sql.Db, std.sys.Clock, app.config.AppConfig } {
+    let viewer = TeamViewer { user_id: user.id.clone(), role: team.role.clone(), owner: is_owner(team, user.id), manager: can_manage(team) }
+    let members = list_members(team.id)
+    let invitations: Vec<InvitationRow> = if viewer.manager { list_open_invitations(team.id) } else { [] }
+    let now = app.identity.now_ms()
+    app.ui.page(team.name, .Some(user), "/teams", { v =>
+        app.ui.breadcrumb(mut v, [("/teams", "Teams"), ("", team.name.clone())])
+        app.ui.page_header(mut v, team.name, "") { v => role_badge(mut v, team.role) }
+        app.ui.alert(mut v, "success", notice_message(opts.notice))
+        app.ui.alert(mut v, "error", opts.error)
+        if viewer.manager && is_invite_token_shape(opts.invite_token) { invite_link(mut v, opts) }
+        if !viewer.manager { app.ui.alert(mut v, "info", "Only the team owner and admins can invite people or change team settings.") }
+        app.ui.card(mut v, "Members (${members.len()})", "", { v =>
+            app.ui.data_table(mut v, ["Member", "Role", "Actions"], { v =>
+                for i in 0..members.len() { member_row(mut v, i, team, members[i], viewer) }
+            })
+        })
+        if viewer.manager {
+            invite_card(mut v, team, opts)
+            invitations_card(mut v, team, invitations, now)
+            app.ui.card(mut v, "Team name", "", { v =>
+                v.el("form") { v =>
+                    v.attr("class", "narrow")
+                    v.attr("action", "/teams/${team.id}/rename")
+                    v.attr("method", "post")
+                    app.ui.input(mut v, app.ui.Input { label: "Team name", name: "name", id: "rename", value: if opts.rename_value.is_empty() { team.name.clone() } else { opts.rename_value.clone() }, error: opts.rename_error.clone(), required: true })
+                    app.ui.submit(mut v, "Rename team")
+                }
+            })
+        }
+        if viewer.owner {
+            transfer_card(mut v, team, members)
+            danger_card(mut v, team, opts)
+        }
+    })
+}
+
+/// The invitation link, shown once: only its hash is stored, so it cannot be displayed again.
+priv fn invite_link(mut v: web.View<()>, opts: TeamPageOptions) {
+    let path = "/invitations/${opts.invite_token}"
+    app.ui.alert(mut v, "success", invite_mail_message(opts.mail_state))
+    app.ui.card(mut v, "Invitation link", "Copy it now. For security it is shown only once.", { v =>
+        v.el("p") { v => v.el("a") { v => v.attr("class", "mono break-word"); v.attr("href", path.clone()); v.text(path.clone()) } }
+    })
+}
+
+priv fn member_row(mut v: web.View<()>, index: u64, team: TeamMembershipRow, m: MemberRow, viewer: TeamViewer) {
+    let protected = m.role == "owner" || m.user_id == team.owner_id
+    let is_self = m.user_id == viewer.user_id
+    let can_remove = !protected && (is_self || viewer.owner || (viewer.role == "admin" && m.role == "member"))
+    v.el("tr") { v =>
+        app.ui.cell(mut v, "Member") { v =>
+            v.el("div") { v =>
+                v.attr("class", "row")
+                app.ui.avatar(mut v, m.name)
                 v.el("div") { v =>
-                    v.attr("class", "alert alert-success")
-                    v.attr("role", "status")
-                    v.el("div") { v =>
-                        v.el("p") { v => v.text(invite_note.clone()) }
-                        v.el("p") { v =>
-                            v.el("a") { v =>
-                                v.attr("href", invite_link.clone())
-                                v.el("code") { v => v.text(invite_link.clone()) }
-                            }
-                        }
-                    }
+                    v.el("p") { v => v.attr("class", "item-title"); v.text(if is_self { "${m.name} (you)" } else { m.name.clone() }) }
+                    v.el("p") { v => v.attr("class", "text-sm muted"); v.text(m.email.clone()) }
                 }
             }
-            if !can_manage_team {
-                app.ui.alert(mut v, "info", "Only the team owner and admins can invite people or change team settings.")
-            }
-            v.el("section") { v =>
-                v.attr("class", "card")
-                v.el("div") { v =>
-                    v.attr("class", "card-header")
-                    v.el("h2") { v => v.attr("class", "card-title"); v.text(members_heading.clone()) }
-                }
-                v.el("div") { v =>
-                    v.attr("class", "table-wrap table-stack")
-                    v.el("table") { v =>
-                        v.attr("class", "table")
-                        v.el("thead") { v =>
-                            v.el("tr") { v =>
-                                v.el("th") { v => v.text("Member") }
-                                v.el("th") { v => v.text("Role") }
-                                v.el("th") { v => v.attr("class", "actions"); v.text("Actions") }
-                            }
-                        }
-                        v.el("tbody") { v =>
-                            for i in 0..members.len() {
-                                let m = members[i]
-                                let target_is_owner = m.role == "owner" || m.user_id == owner_id
-                                let show_role_form = viewer_is_owner && !target_is_owner
-                                let is_self = m.user_id == user_id
-                                let show_remove = !target_is_owner && (is_self || viewer_is_owner || (viewer_role == "admin" && m.role == "member"))
-                                let remove_label = if is_self { "Leave team".clone() } else { "Remove".clone() }
-                                let remove_class = if is_self { "btn btn-secondary btn-sm" } else { "btn btn-danger btn-sm" }
-                                v.el("tr") { v =>
-                                    v.el("td") { v =>
-                                        v.attr("data-label", "Member")
-                                        v.el("strong") { v => v.text(m.name.clone()) }
-                                        v.el("div") { v => v.attr("class", "muted"); v.text(m.email.clone()) }
-                                        if m.user_id == user_id {
-                                            app.ui.badge(mut v, "You", "neutral")
-                                        }
-                                    }
-                                    v.el("td") { v =>
-                                        v.attr("data-label", "Role")
-                                        role_badge(mut v, m.role.clone())
-                                    }
-                                    v.el("td") { v =>
-                                        v.attr("class", "actions")
-                                        v.attr("data-label", "Actions")
-                                        if show_role_form || show_remove {
-                                            if show_role_form {
-                                                v.el("form") { v =>
-                                                    v.attr("class", "inline-form row")
-                                                    v.attr("action", "/teams/${team_id}/members/${m.user_id}/role")
-                                                    v.attr("method", "post")
-                                                    v.el("select") { v =>
-                                                        v.attr("name", "role")
-                                                        v.attr("aria-label", "Role for ${m.email}")
-                                                        role_select_options(mut v, m.role.clone())
-                                                    }
-                                                    v.el("button") { v =>
-                                                        v.attr("type", "submit")
-                                                        v.attr("class", "btn btn-secondary btn-sm")
-                                                        v.text("Save role")
-                                                    }
-                                                }
-                                            }
-                                            if show_remove {
-                                                v.el("a") { v =>
-                                                    v.attr("href", "/teams/${team_id}/members/${m.user_id}/remove")
-                                                    v.attr("class", remove_class.clone())
-                                                    v.text(remove_label.clone())
-                                                }
-                                            }
-                                        } else {
-                                            v.el("span") { v => v.attr("class", "muted"); v.text("—") }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if viewer_is_owner {
-                v.el("section") { v =>
-                    v.attr("class", "card")
-                    v.el("div") { v =>
-                        v.attr("class", "card-header")
-                        v.el("h2") { v => v.attr("class", "card-title"); v.text("Transfer ownership") }
-                    }
-                    v.el("p") { v =>
-                        v.attr("class", "muted")
-                        v.text("Make another member the owner. You become an admin and lose owner-only controls such as deleting the team, changing roles, and transferring ownership.")
-                    }
-                    if other_member_count == 0u64 {
-                        v.el("div") { v =>
-                            v.attr("class", "empty-state")
-                            v.text("Invite another member before transferring ownership.")
-                        }
-                    } else {
-                        v.el("div") { v =>
-                            v.attr("class", "stack stack-sm")
-                            for i in 0..members.len() {
-                                let m = members[i]
-                                let target_is_owner = m.role == "owner" || m.user_id == owner_id
-                                if !target_is_owner {
-                                    v.el("div") { v =>
-                                        v.attr("class", "row row-between")
-                                        v.el("div") { v =>
-                                            v.el("strong") { v => v.text(m.name.clone()) }
-                                            v.el("div") { v => v.attr("class", "muted"); v.text(m.email.clone()) }
-                                        }
-                                        v.el("a") { v =>
-                                            v.attr("href", "/teams/${team_id}/transfer?to=${m.user_id}")
-                                            v.attr("class", "btn btn-secondary btn-sm")
-                                            v.text("Transfer to ${m.name}")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if can_manage_team {
-                v.el("section") { v =>
-                    v.attr("class", "card")
-                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Invite someone") }
-                    v.el("p") { v =>
-                        v.attr("class", "muted")
-                        v.text("Creates an invitation link that expires in 7 days. When email delivery is configured, a plain-text email is queued to the invited address; you can always share the link manually.")
-                    }
+        }
+        app.ui.cell(mut v, "Role") { v => role_badge(mut v, m.role) }
+        app.ui.cell(mut v, "Actions") { v =>
+            if viewer.owner && !protected {
+                app.ui.dialog(mut v, "role-${index}", "Change role", "btn btn-ghost btn-sm", "Change role", "Admins can invite people, remove members, and rename the team.", { v =>
                     v.el("form") { v =>
-                        v.attr("action", "/teams/${team_id}/invite")
+                        v.attr("action", "/teams/${team.id}/members/${m.user_id}/role")
                         v.attr("method", "post")
-                        app.ui.field(mut v, "Email address", "email", "email", invite_email.clone(), invite_error.clone(), true)
-                        let role_options: Vec<(str, str)> = [("member", "Member"), ("admin", "Admin")]
-                        app.ui.select_field(mut v, "Role", "role", invite_role.clone(), role_options, "", false)
                         v.el("div") { v =>
-                            v.attr("class", "form-actions")
-                            app.ui.submit(mut v, "Create invitation")
+                            v.attr("class", "field")
+                            v.el("label") { v => v.attr("for", "role-select-${index}"); v.text("Role for ${m.name}") }
+                            v.el("select") { v => v.attr("id", "role-select-${index}"); v.attr("name", "role"); role_select_options(mut v, m.role) }
                         }
+                        app.ui.submit(mut v, "Save role")
                     }
+                })
+            }
+            if can_remove {
+                app.ui.link_button(mut v, "/teams/${team.id}/members/${m.user_id}/remove", if is_self { "Leave team" } else { "Remove" }, "btn btn-ghost btn-sm")
+            }
+        }
+    }
+}
+
+priv fn invite_card(mut v: web.View<()>, team: TeamMembershipRow, opts: TeamPageOptions) {
+    app.ui.card(mut v, "Invite someone", "They get an email with a link that works for 7 days.", { v =>
+        v.el("form") { v =>
+            v.attr("class", "narrow")
+            v.attr("action", "/teams/${team.id}/invite")
+            v.attr("method", "post")
+            app.ui.input(mut v, app.ui.Input { label: "Email address", name: "email", kind: "email", value: opts.invite_email.clone(), error: opts.invite_error.clone(), autocomplete: "off", required: true })
+            app.ui.select_field(mut v, "Role", "role", opts.invite_role, [("member", "Member"), ("admin", "Admin")], "", false)
+            app.ui.submit(mut v, "Create invitation")
+        }
+    })
+}
+
+priv fn invitations_card(mut v: web.View<()>, team: TeamMembershipRow, invitations: Vec<InvitationRow>, now_ms: i64) {
+    app.ui.card(mut v, "Pending invitations", "", { v =>
+        if invitations.is_empty() {
+            v.el("p") { v => v.attr("class", "muted"); v.text("No pending invitations.") }
+            return
+        }
+        app.ui.data_table(mut v, ["Email", "Role", "Invited by", "Status", "Actions"], { v =>
+            for i in 0..invitations.len() {
+                let inv = invitations[i]
+                v.el("tr") { v =>
+                    app.ui.cell(mut v, "Email") { v => v.text(inv.email.clone()) }
+                    app.ui.cell(mut v, "Role") { v => role_badge(mut v, inv.role) }
+                    app.ui.cell(mut v, "Invited by") { v => v.text(inv.inviter_name.clone()) }
+                    app.ui.cell(mut v, "Status") { v => app.ui.badge(mut v, expiry_label(inv.expires_at_ms, now_ms), if now_ms >= inv.expires_at_ms { "warning" } else { "" }) }
+                    app.ui.cell(mut v, "Actions") { v => app.ui.link_button(mut v, "/teams/${team.id}/invitations/${inv.id}/revoke", "Revoke", "btn btn-ghost btn-sm") }
                 }
-                v.el("section") { v =>
-                    v.attr("class", "card")
+            }
+        })
+    })
+}
+
+priv fn transfer_card(mut v: web.View<()>, team: TeamMembershipRow, members: Vec<MemberRow>) {
+    app.ui.card(mut v, "Transfer ownership", "Make another member the owner. You stay on as an admin.", { v =>
+        if members.len() <= 1u64 {
+            v.el("p") { v => v.attr("class", "muted"); v.text("Invite another member before transferring ownership.") }
+            return
+        }
+        v.el("ul") { v =>
+            v.attr("class", "item-list")
+            for i in 0..members.len() {
+                let m = members[i]
+                if m.role == "owner" || m.user_id == team.owner_id { continue }
+                v.el("li") { v =>
                     v.el("div") { v =>
-                        v.attr("class", "card-header")
-                        v.el("h2") { v => v.attr("class", "card-title"); v.text("Pending invitations") }
+                        v.attr("class", "item-main")
+                        v.el("p") { v => v.attr("class", "item-title"); v.text(m.name.clone()) }
+                        v.el("p") { v => v.attr("class", "text-sm muted"); v.text(m.email.clone()) }
                     }
-                    if invitation_count == 0u64 {
-                        app.ui.empty_state(mut v, "", "No pending invitations.", "", "")
-                    } else {
-                        v.el("div") { v =>
-                            v.attr("class", "table-wrap table-stack")
-                            v.el("table") { v =>
-                                v.attr("class", "table")
-                                v.el("thead") { v =>
-                                    v.el("tr") { v =>
-                                        v.el("th") { v => v.text("Email") }
-                                        v.el("th") { v => v.text("Role") }
-                                        v.el("th") { v => v.text("Invited by") }
-                                        v.el("th") { v => v.text("Status") }
-                                        v.el("th") { v => v.attr("class", "actions"); v.text("Actions") }
-                                    }
-                                }
-                                v.el("tbody") { v =>
-                                    for i in 0..invitations.len() {
-                                        let inv = invitations[i]
-                                        let expired = now >= inv.expires_at_ms
-                                        let expiry = expiry_label(inv.expires_at_ms, now)
-                                        let revoke_href = "/teams/${team_id}/invitations/${inv.id}/revoke"
-                                        v.el("tr") { v =>
-                                            v.el("td") { v => v.attr("data-label", "Email"); v.text(inv.email.clone()) }
-                                            v.el("td") { v => v.attr("data-label", "Role"); role_badge(mut v, inv.role.clone()) }
-                                            v.el("td") { v => v.attr("data-label", "Invited by"); v.text(inv.inviter_name.clone()) }
-                                            v.el("td") { v =>
-                                                v.attr("data-label", "Status")
-                                                v.text(expiry.clone())
-                                                if expired {
-                                                    v.text(" ")
-                                                    app.ui.badge(mut v, "Expired", "warning")
-                                                }
-                                            }
-                                            v.el("td") { v =>
-                                                v.attr("class", "actions")
-                                                v.attr("data-label", "Actions")
-                                                v.el("a") { v =>
-                                                    v.attr("href", revoke_href.clone())
-                                                    v.attr("class", "btn btn-danger btn-sm")
-                                                    v.text("Revoke")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                v.el("section") { v =>
-                    v.attr("class", "card")
-                    v.el("h2") { v => v.attr("class", "card-title"); v.text("Team settings") }
-                    v.el("form") { v =>
-                        v.attr("action", "/teams/${team_id}/rename")
-                        v.attr("method", "post")
-                        app.ui.field(mut v, "Team name", "name", "text", rename_value.clone(), rename_error.clone(), true)
-                        v.el("div") { v =>
-                            v.attr("class", "form-actions")
-                            app.ui.submit(mut v, "Rename team")
-                        }
-                    }
-                    if viewer_is_owner {
-                        v.el("h3") { v => v.text("Danger zone") }
-                        app.ui.alert(mut v, "warning", "Deleting this team permanently removes its memberships and pending invitations. Notes or other content that referenced this team are kept and appear as personal/former-team items. This cannot be undone.")
-                        v.el("form") { v =>
-                            v.attr("action", "/teams/${team_id}/delete")
-                            v.attr("method", "post")
-                            app.ui.field(mut v, "Type the team name to confirm", "confirm_name", "text", delete_confirm.clone(), delete_error.clone(), true)
-                            v.el("div") { v =>
-                                v.attr("class", "form-actions")
-                                v.el("button") { v =>
-                                    v.attr("type", "submit")
-                                    v.attr("class", "btn btn-danger")
-                                    v.text("Delete team")
-                                }
-                            }
-                        }
-                    }
+                    app.ui.link_button(mut v, "/teams/${team.id}/transfer?to=${m.user_id}", "Transfer to ${m.name}", "btn btn-secondary btn-sm")
                 }
             }
         }
     })
-    resp
+}
+
+priv fn danger_card(mut v: web.View<()>, team: TeamMembershipRow, opts: TeamPageOptions) {
+    v.el("section") { v =>
+        v.attr("class", "card card-danger")
+        v.el("h2") { v => v.attr("class", "card-title"); v.text("Danger zone") }
+        v.el("p") { v =>
+            v.attr("class", "muted")
+            v.text("Deleting this team removes its members and pending invitations. Notes that referenced this team are kept and appear as personal items of their authors. This cannot be undone.")
+        }
+        v.el("form") { v =>
+            v.attr("class", "narrow")
+            v.attr("action", "/teams/${team.id}/delete")
+            v.attr("method", "post")
+            app.ui.input(mut v, app.ui.Input { label: "Type the team name to confirm", name: "confirm_name", value: opts.delete_confirm.clone(), error: opts.delete_error.clone(), autocomplete: "off", required: true })
+            app.ui.submit_as(mut v, "Delete team", "btn btn-danger")
+        }
+    }
 }

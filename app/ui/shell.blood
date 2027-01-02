@@ -1,0 +1,224 @@
+/// Frames around page content: document head, sidebar, public header and footer, auth column.
+/// Private to the kit; features choose one through `PageOptions.layout`.
+///
+/// Menus and the mobile sidebar use the HTML `popover` attribute, so they open, close on
+/// Escape or an outside click, and manage focus without any JavaScript.
+namespace app.ui
+
+/// "Notes · Acme", or only the product name on the page that carries it as its title.
+priv fn document_title(title: str) -> str {
+    if title == app.brand.NAME { title.clone() } else { "${title} · ${app.brand.NAME}" }
+}
+
+priv fn head_tags(scripts: Vec<str>) -> Vec<web.Head.Tag> {
+    let tags: Vec<web.Head.Tag> = [
+        web.Head.Tag.meta("theme-color", "#ffffff").attr("media", "(prefers-color-scheme: light)"),
+        web.Head.Tag.meta("theme-color", "#0a0a0a").attr("media", "(prefers-color-scheme: dark)"),
+    ]
+    for i in 0..scripts.len() {
+        tags.push(web.Head.Tag.script(scripts[i], false).attr("defer", ""))
+    }
+    tags
+}
+
+priv fn skip_link(mut v: web.View<()>) {
+    v.el("a") { v => v.attr("class", "skip-link"); v.attr("href", "#main"); v.text("Skip to main content") }
+}
+
+/// The product mark. Replace the path (and public/favicon.svg) with the product's own logo.
+priv fn draw_logo(mut v: web.View<()>) {
+    v.el("span") { v =>
+        v.attr("class", "brand-mark")
+        v.attr("aria-hidden", "true")
+        v.el("svg") { v =>
+            v.attr("viewBox", "0 0 24 24")
+            v.attr("fill", "currentColor")
+            v.attr("focusable", "false")
+            v.el("path") { v => v.attr("d", "M12 3 21 19.5h-5.1L12 12.2 8.1 19.5H3z") }
+        }
+    }
+}
+
+priv fn draw_brand(mut v: web.View<()>, href: str) {
+    v.el("a") { v =>
+        v.attr("class", "brand")
+        v.attr("href", href.clone())
+        draw_logo(mut v)
+        v.el("span") { v => v.attr("class", "brand-name"); v.text(app.brand.NAME) }
+    }
+}
+
+priv fn nav_is_active(path: str, active: str) -> bool {
+    !active.is_empty() && (active == path || (path != "/" && active.starts_with("${path}/")))
+}
+
+priv fn draw_nav_link(mut v: web.View<()>, item: NavItem, active: str, class_name: str) {
+    v.el("a") { v =>
+        v.attr("class", class_name.clone())
+        v.attr("href", item.path.clone())
+        if nav_is_active(item.path, active) { v.attr("aria-current", "page") }
+        icon(mut v, item.icon)
+        v.text(item.title.clone())
+    }
+}
+
+// --- signed-in app -------------------------------------------------------------------
+
+priv fn draw_app_frame(mut v: web.View<()>, title: str, user: Option<app.identity.User>, active: str, body: (mut web.View<()>) -> ()) {
+    let nav = app.modules.nav(true)
+    let unverified = match user {
+        .Some(account) => account.email_verified_at == 0i64 && active != "/verify-email",
+        .None => false,
+    }
+    v.el("div") { v =>
+        v.attr("class", "app-shell")
+        v.el("aside") { v =>
+            v.attr("class", "sidebar")
+            v.attr("id", "sidebar")
+            v.attr("popover", "auto")
+            draw_brand(mut v, "/dashboard")
+            v.el("nav") { v =>
+                v.attr("class", "sidebar-nav")
+                v.attr("aria-label", "Primary")
+                for i in 0..nav.len() {
+                    if nav[i].group.is_empty() { draw_nav_link(mut v, nav[i], active, "sidebar-link") }
+                }
+            }
+            if user is .Some(account) { draw_user_menu(mut v, account, nav) }
+        }
+        v.el("div") { v =>
+            v.attr("class", "app-main")
+            v.el("header") { v =>
+                v.attr("class", "app-header")
+                v.el("button") { v =>
+                    v.attr("type", "button")
+                    v.attr("class", "btn btn-ghost btn-icon")
+                    v.attr("popovertarget", "sidebar")
+                    v.attr("aria-label", "Open navigation")
+                    icon(mut v, "menu")
+                }
+                v.el("span") { v => v.attr("class", "app-header-title"); v.text(title.clone()) }
+            }
+            v.el("main") { v =>
+                v.attr("id", "main")
+                v.attr("class", "app-content")
+                v.attr("tabindex", "-1")
+                if unverified { verify_banner(mut v) }
+                body(mut v)
+            }
+        }
+    }
+}
+
+priv fn verify_banner(mut v: web.View<()>) {
+    v.el("div") { v =>
+        v.attr("class", "alert alert-warning verify-banner")
+        icon(mut v, "mail")
+        v.el("span") { v => v.text("Your email address is not verified yet. Verify it to unlock all features.") }
+        link_button(mut v, "/verify-email", "Verify email", "btn btn-secondary btn-sm")
+    }
+}
+
+priv fn draw_user_menu(mut v: web.View<()>, user: app.identity.User, nav: Vec<NavItem>) {
+    let name = if user.name.trim().is_empty() { user.email.clone() } else { user.name.clone() }
+    v.el("div") { v =>
+        v.el("button") { v =>
+            v.attr("type", "button")
+            v.attr("class", "user-button")
+            v.attr("popovertarget", "user-menu")
+            user_summary(mut v, name, user.email)
+            icon(mut v, "chevrons-up-down")
+        }
+        v.el("div") { v =>
+            v.attr("class", "menu user-menu")
+            v.attr("id", "user-menu")
+            v.attr("popover", "auto")
+            v.el("div") { v => v.attr("class", "menu-label"); user_summary(mut v, name, user.email) }
+            for i in 0..nav.len() {
+                if nav[i].group == "settings" { draw_nav_link(mut v, nav[i], "", "menu-item") }
+            }
+            if app.modules.AUTH_ENABLED {
+                v.el("form") { v =>
+                    v.attr("action", "/logout")
+                    v.attr("method", "post")
+                    v.attr("class", "menu-section")
+                    v.el("button") { v =>
+                        v.attr("type", "submit")
+                        v.attr("class", "menu-item")
+                        icon(mut v, "log-out")
+                        v.text("Sign out")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn user_summary(mut v: web.View<()>, name: str, email: str) {
+    avatar(mut v, name)
+    v.el("span") { v =>
+        v.attr("class", "user-ident")
+        v.el("span") { v => v.attr("class", "user-name"); v.text(name.clone()) }
+        if name != email {
+            v.el("span") { v => v.attr("class", "user-email"); v.text(email.clone()) }
+        }
+    }
+}
+
+// --- public site ---------------------------------------------------------------------
+
+priv fn draw_public_frame(mut v: web.View<()>, signed_in: bool, active: str, body: (mut web.View<()>) -> ()) {
+    let nav = app.modules.nav(false)
+    v.el("header") { v =>
+        v.attr("class", "site-header")
+        v.el("div") { v =>
+            v.attr("class", "container header-inner")
+            draw_brand(mut v, "/")
+            v.el("nav") { v =>
+                v.attr("class", "site-nav")
+                v.attr("aria-label", "Primary")
+                for i in 0..nav.len() {
+                    if nav[i].group == "public" { draw_nav_link(mut v, nav[i], active, "nav-link") }
+                }
+            }
+            if app.modules.AUTH_ENABLED {
+                v.el("div") { v =>
+                    v.attr("class", "auth-area")
+                    if signed_in {
+                        link_button(mut v, "/dashboard", "Dashboard", "btn btn-primary btn-sm")
+                    } else {
+                        link_button(mut v, "/login", "Sign in", "btn btn-ghost btn-sm")
+                        link_button(mut v, "/register", "Get started", "btn btn-primary btn-sm")
+                    }
+                }
+            }
+        }
+    }
+    v.el("main") { v =>
+        v.attr("id", "main")
+        v.attr("class", "container site-content")
+        v.attr("tabindex", "-1")
+        body(mut v)
+    }
+    v.el("footer") { v =>
+        v.attr("class", "site-footer")
+        v.el("div") { v =>
+            v.attr("class", "container footer-inner")
+            v.el("p") { v => v.text("© ${app.brand.NAME}") }
+            v.el("p") { v => v.text(app.brand.DESCRIPTION) }
+        }
+    }
+}
+
+priv fn draw_auth_frame(mut v: web.View<()>, body: (mut web.View<()>) -> ()) {
+    v.el("main") { v =>
+        v.attr("id", "main")
+        v.attr("class", "auth-shell")
+        v.attr("tabindex", "-1")
+        v.el("div") { v =>
+            v.attr("class", "auth-column")
+            draw_brand(mut v, "/")
+            body(mut v)
+        }
+    }
+}

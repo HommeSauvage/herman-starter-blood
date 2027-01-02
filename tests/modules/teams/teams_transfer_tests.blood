@@ -108,7 +108,7 @@ test "ownership transfer needs the owner, a confirmation, and an existing non-ow
         assert bob_after_html.contains("Delete team")
         assert bob_after_html.contains("Transfer ownership")
         assert bob_after_html.contains("Danger zone")
-        assert bob_after_html.contains("badge-seal")
+        assert bob_after_html.contains("badge-primary")
         let alice_after_html = (get_as("http://app.test${team_path}", alice)?).text()?
         assert alice_after_html.contains("badge-info")
         assert !alice_after_html.contains("Delete team")

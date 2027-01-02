@@ -105,7 +105,7 @@ test "auth local without mail keeps the dev verification link and still blocks r
         assert app.tests.auth_support.location_of(verified) == "/dashboard?verified=1"
         assert app.tests.auth_support.verified_at_of("local@example.com") > 0i64
         let forgot = app.tests.auth_support.get("/forgot-password", "")?
-        assert forgot.status == 200u16
+        assert forgot.status == 503u16
         assert app.tests.auth_support.body_text(forgot).contains("Password reset is not configured")
     }
 }
@@ -224,7 +224,7 @@ test "auth email change resets verification, invalidates old tokens, queues new 
         let before: i64 = sql"SELECT COUNT(*) AS n FROM auth_email_verifications WHERE user_id = ${uid}".scalar<i64>()?
         assert before == 1i64
         assert app.tests.auth_support.outbox_count() == 1i64
-        let changed = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Alice Cooper", "Alice-New@Example.com"), cookie)?
+        let changed = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_email_change("Alice Cooper", "Alice-New@Example.com", "Violet-Canyon-42"), cookie)?
         assert changed.status == 303u16
         // Email change rotates the session: old cookie is revoked, response carries the new one.
         let rotated = app.tests.auth_support.cookie_of(changed)
@@ -256,8 +256,8 @@ test "auth production without mail blocks email changes but allows name changes"
         assert app.modules.auth.seed() == 1u64
         let cookie = app.tests.auth_support.login_cookie("demo@example.com", "password123")?
         assert cookie.starts_with("__Host-bw_session=sess_")
-        let blocked = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Demo Renamed", "demo-new@example.com"), cookie)?
-        assert blocked.status == 200u16
+        let blocked = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_email_change("Demo Renamed", "demo-new@example.com", "password123"), cookie)?
+        assert blocked.status == 422u16
         let blocked_html = app.tests.auth_support.body_text(blocked)
         assert blocked_html.contains("Changing your email address is unavailable")
         assert blocked_html.contains("not configured")

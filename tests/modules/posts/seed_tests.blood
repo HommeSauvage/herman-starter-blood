@@ -106,7 +106,7 @@ test "posts seed creates two published posts and one draft idempotently" {
         let detail = http.Call.execute(req_get_anon("/posts/formatting-with-markdown"))?
         assert detail.status == 200u16
         let detail_html = detail.text()?
-        assert detail_html.contains("<h2>Formatting with Markdown</h2>")
+        assert !detail_html.contains("<h2>Formatting with Markdown</h2>")   // the page title is not repeated
         assert detail_html.contains("<h3>Inline formatting</h3>")
         assert detail_html.contains("<strong>bold</strong>")
         assert detail_html.contains("<em>italic</em>")

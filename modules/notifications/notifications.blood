@@ -31,7 +31,10 @@ priv const KIND_MAX: u64 = 64u64
 /// Adds Notifications to the shell navigation for signed-in users.
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     if signed_in {
-        [app.ui.NavItem { title: "Notifications", path: "/notifications", icon: "◉" }]
+        [
+            app.ui.NavItem { title: "Notifications", path: "/notifications", icon: "bell" },
+            app.ui.NavItem { title: "Notifications", path: "/settings/notifications", icon: "bell", group: "settings" },
+        ]
     } else {
         []
     }

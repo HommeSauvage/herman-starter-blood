@@ -142,7 +142,7 @@ priv fn audit_hash(scope: str, value: str) -> str needs { app.config.AppConfig }
     }
 }
 
-/// Appends one audit record. Only event/outcome codes, user id, and keyed hashes of the
+/// Appends one audit record and prunes expired ones. Only event/outcome codes, user id, and keyed hashes of the
 /// client IP and user agent are stored; authorization headers/cookies/tokens never are.
 pub fn audit_event(req: http.Request, user_id: str, event: str, outcome: str) needs { sql.Db, std.sys.Clock, app.config.AppConfig } {
     let now = app.identity.now_ms()
@@ -151,13 +151,12 @@ pub fn audit_event(req: http.Request, user_id: str, event: str, outcome: str) ne
     let ip_hash = audit_hash("ip", ip)
     let ua_hash = audit_hash("ua", ua)
     let _ = sql"INSERT INTO auth_audit_log (user_id, event, outcome, ip_hash, ua_hash, created_at_ms) VALUES (${user_id}, ${event}, ${outcome}, ${ip_hash}, ${ua_hash}, ${now})".exec() catch { _ => 0i64 }
-}
-
-/// Recent audit entries for the security page (newest first), pruning rows past retention.
-pub fn list_audit_events(user_id: str, limit: i64) -> Vec<AuditEntry> needs { sql.Db, std.sys.Clock } {
-    let now = app.identity.now_ms()
     let cutoff = now - AUDIT_RETENTION_MS
     let _ = sql"DELETE FROM auth_audit_log WHERE created_at_ms < ${cutoff}".exec() catch { _ => 0i64 }
+}
+
+/// Recent audit entries for the security page, newest first.
+pub fn list_audit_events(user_id: str, limit: i64) -> Vec<AuditEntry> needs { sql.Db } {
     let cap = if limit <= 0i64 { 10i64 } else if limit > 50i64 { 50i64 } else { limit }
     sql"SELECT event, outcome, created_at_ms FROM auth_audit_log WHERE user_id = ${user_id} ORDER BY created_at_ms DESC, id DESC LIMIT ${cap}".query_as<AuditEntry>() catch { _ => [] }
 }
@@ -172,7 +171,7 @@ pub fn audit_label(event: str) -> str {
         "sign_out_all" => "Signed out everywhere",
         "session_revoked" => "Session signed out",
         "password_changed" => "Password changed",
-        "password_change_failed" => "Failed password change",
+        "password_change_failed" | "password_check_failed" => "Wrong current password",
         "password_reset_requested" => "Password reset requested",
         "password_reset_completed" => "Password reset completed",
         "password_reset" => "Password reset completed",
@@ -182,6 +181,8 @@ pub fn audit_label(event: str) -> str {
         "two_factor_enabled" => "Two-factor authentication enabled",
         "two_factor_disabled" => "Two-factor authentication disabled",
         "two_factor_failed" => "Failed second-factor attempt",
+        "two_factor_locked" => "Second factor locked after failed attempts",
+        "two_factor_challenge" => "Second factor requested",
         "two_factor_succeeded" => "Second factor verified",
         "recovery_code_used" => "Recovery code used",
         "recovery_codes_regenerated" => "Recovery codes regenerated",
@@ -220,6 +221,10 @@ priv fn alert_copy(kind: str) -> (str, str) {
             "Your email address was changed",
             "The email address on your account was changed. If you did not make this change, reset your password immediately.",
         ),
+        "two_factor_locked" => (
+            "Failed two-factor attempts on your account",
+            "Someone entered your correct password and then failed the second step repeatedly, so sign-in is paused for a few minutes. If this was not you, change your password immediately.",
+        ),
         "two_factor_enabled" => (
             "Two-factor authentication was enabled",
             "Two-factor authentication was turned on for your account. If you did not do this, disable it and change your password immediately.",
@@ -239,10 +244,6 @@ priv fn alert_copy(kind: str) -> (str, str) {
         "passkey_removed" => (
             "A passkey was removed",
             "A passkey was removed from your account. If you did not do this, change your password immediately.",
-        ),
-        "sessions_revoked" => (
-            "A session was signed out",
-            "A session was signed out from your account. If you did not do this, change your password immediately.",
         ),
         _ => ("", ""),
     }

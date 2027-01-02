@@ -26,14 +26,11 @@ priv const DELETE: u32 = 407u32
 priv const MANAGE: u32 = 408u32
 priv const DELETE_CONFIRM: u32 = 409u32
 
-/// Signed-in authors get a "Posts" nav item that lands on the manage page; guests get none
-/// because the public blog is reachable at /posts.
+/// Everyone sees "Blog" on public pages; signed-in authors also get "Posts" in the sidebar.
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
-    if signed_in {
-        [app.ui.NavItem { title: "Posts", path: "/posts/manage", icon: "✎" }]
-    } else {
-        []
-    }
+    let items: Vec<app.ui.NavItem> = [app.ui.NavItem { title: "Blog", path: "/posts", icon: "newspaper", group: "public" }]
+    if signed_in { items.push(app.ui.NavItem { title: "Posts", path: "/posts/manage", icon: "newspaper" }) }
+    items
 }
 
 /// Registers the posts route table. Static /posts/new and /posts/manage beat /posts/{slug}.
@@ -94,7 +91,7 @@ priv fn handle_list(req: http.Request) -> http.Response needs { sql.Db, web.auth
     let parsed = std.num.parse_u64(requested.trim()) ?? 1u64
     let page = if parsed == 0u64 { 1u64 } else if parsed > total_pages { total_pages } else { parsed }
     let offset = (page - 1u64) * POSTS_PER_PAGE
-    let listed: Result<Vec<Post>, sql.Error> = try { list_published(POSTS_PER_PAGE.to_i64(), offset.to_i64())? }
+    let listed: Result<Vec<PostCard>, sql.Error> = try { list_published(POSTS_PER_PAGE.to_i64(), offset.to_i64())? }
     let posts = match listed {
         .Ok(posts) => posts,
         .Err(e) => return server_error("list posts", e),
@@ -132,12 +129,22 @@ priv fn handle_manage(req: http.Request) -> http.Response needs { sql.Db, web.au
     let actor = app.authz.Actor.from_user(user.clone())
     let decision = gate.authorize(actor, app.authz.VIEW_ANY, app.authz.Resource.new("post"))
     if !decision.allowed { return app.ui.denied(decision, "You are not allowed to manage posts.") }
-    let listed: Result<Vec<Post>, sql.Error> = try { list_for_author(user.id.clone())? }
+    let counted: Result<i64, sql.Error> = try { count_for_author(user.id.clone())? }
+    let count = match counted {
+        .Ok(n) => n,
+        .Err(e) => return server_error("count author posts", e),
+    }
+    let total_count = if count < 0i64 { 0u64 } else { count.to_u64() }
+    let total_pages = if total_count == 0u64 { 1u64 } else { (total_count + POSTS_PER_MANAGE_PAGE - 1u64) / POSTS_PER_MANAGE_PAGE }
+    let parsed = std.num.parse_u64(read_query(req, "page").trim()) ?? 1u64
+    let page = if parsed == 0u64 { 1u64 } else if parsed > total_pages { total_pages } else { parsed }
+    let offset = (page - 1u64) * POSTS_PER_MANAGE_PAGE
+    let listed: Result<Vec<PostSummary>, sql.Error> = try { list_for_author(user.id.clone(), POSTS_PER_MANAGE_PAGE.to_i64(), offset.to_i64())? }
     let posts = match listed {
         .Ok(posts) => posts,
         .Err(e) => return server_error("list author posts", e),
     }
-    page_manage(move user, posts, read_query(req, "notice"))
+    page_manage(move user, posts, page, total_pages, read_query(req, "notice"))
 }
 
 /// GET /posts/new: create form (signed-in authors only).

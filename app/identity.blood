@@ -144,19 +144,20 @@ pub struct SessionInfo {
 }
 
 /// Client IP from X-Forwarded-For only when a trusted proxy is configured; otherwise empty.
-/// The first address is used and must look like an IPv4/IPv6 literal (no ports, no junk).
+/// The last address is used: the proxy appends the peer it saw, and everything before that came
+/// from the client and can be forged. It must look like an IPv4/IPv6 literal (no ports, no junk).
 pub fn client_ip(req: http.Request) -> str needs { app.config.AppConfig } {
     if !app.config.AppConfig.trust_forwarded_host() { return "" }
     let raw = req.header("X-Forwarded-For") ?? ""
     let parts = raw.split(",")
-    let first = parts[0].trim().clone()
-    if first.is_empty() || first.len() > 45u64 { return "" }
-    for i in 0..first.len() {
-        let b = first.byte(i)
+    let addr = parts[parts.len() - 1u64].trim().clone()
+    if addr.is_empty() || addr.len() > 45u64 { return "" }
+    for i in 0..addr.len() {
+        let b = addr.byte(i)
         let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '.' || b == ':' || b == '%'
         if !ok { return "" }
     }
-    first
+    addr
 }
 
 /// Sanitized, capped user agent for session metadata (printable ASCII, max 200 bytes).

@@ -36,9 +36,6 @@ test "auth seed creates the demo account idempotently and demo can sign in" {
         let html = app.tests.auth_support.body_text(dash)
         assert html.contains("Welcome back, Demo User")
         assert html.contains("demo@example.com")
-        assert html.contains("Verified")
-        assert html.contains("Account summary")
-        assert html.contains("Shortcuts")
         assert html.contains("/settings/profile")
         assert html.contains("/settings/security")
     }
@@ -51,13 +48,13 @@ test "auth registration validates input, hashes passwords, queues verification, 
         assert page.status == 200u16
         assert app.tests.auth_support.body_text(page).contains("Create account")
         let short = app.tests.auth_support.register("Ada Lovelace", "Ada@Example.com", "short")?
-        assert short.status == 200u16
+        assert short.status == 422u16
         assert app.tests.auth_support.body_text(short).contains("at least")
         let bad_email = app.tests.auth_support.register("Ada Lovelace", "not-an-email", "Violet-Canyon-42")?
-        assert bad_email.status == 200u16
+        assert bad_email.status == 422u16
         assert app.tests.auth_support.body_text(bad_email).contains("valid email")
         let no_name = app.tests.auth_support.register("   ", "ada@example.com", "Violet-Canyon-42")?
-        assert no_name.status == 200u16
+        assert no_name.status == 422u16
         assert app.tests.auth_support.body_text(no_name).contains("Enter your name")
         let users_before: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
         assert users_before == 0i64
@@ -128,7 +125,7 @@ test "auth registration validates input, hashes passwords, queues verification, 
         let reused = app.tests.auth_support.get("/verify-email/${dev_token}", cookie)?
         assert reused.status == 400u16
         let dup = app.tests.auth_support.register("Ada Again", "ADA@example.com", "Cedar-Harbor-58")?
-        assert dup.status == 200u16
+        assert dup.status == 422u16
         assert app.tests.auth_support.body_text(dup).contains("already exists")
         let users_after: i64 = sql"SELECT COUNT(*) AS n FROM users".scalar<i64>()?
         assert users_after == 1i64
@@ -146,11 +143,11 @@ test "auth login rejects bad credentials, sets an HttpOnly cookie, and logout cl
         app.db.migrate()?
         assert app.modules.auth.seed() == 1u64
         let wrong = app.tests.auth_support.login("demo@example.com", "nope-nope")?
-        assert wrong.status == 200u16
+        assert wrong.status == 422u16
         assert app.tests.auth_support.body_text(wrong).contains("Invalid email or password")
         assert app.tests.auth_support.cookie_of(wrong).is_empty()
         let unknown = app.tests.auth_support.login("ghost@example.com", "password123")?
-        assert unknown.status == 200u16
+        assert unknown.status == 422u16
         assert app.tests.auth_support.body_text(unknown).contains("Invalid email or password")
         assert app.tests.auth_support.cookie_of(unknown).is_empty()
         let attempts: i64 = sql"SELECT COUNT(*) AS n FROM auth_login_attempts".scalar<i64>()?
@@ -201,7 +198,7 @@ test "auth login rate limits after ten failures per email without blocking other
         assert other_cookie.starts_with("bw_session=sess_")
         for i in 0..10u64 {
             let failed = app.tests.auth_support.login("demo@example.com", "wrong-password-${i}")?
-            assert failed.status == 200u16
+            assert failed.status == 422u16
         }
         let blocked = app.tests.auth_support.login("demo@example.com", "password123")?
         assert blocked.status == 429u16

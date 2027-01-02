@@ -11,17 +11,17 @@ test "auth profile settings validate, normalize, enforce uniqueness, and stay ow
         let page_a = app.tests.auth_support.get("/settings/profile", cookie_a)?
         assert page_a.status == 200u16
         let html_a = app.tests.auth_support.body_text(page_a)
-        assert html_a.contains("Profile settings")
+        assert html_a.contains("Your name and email address.")
         assert html_a.contains("alice@example.com")
         assert !html_a.contains("bob@example.com")
         let bad_email = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Alice Smith", "bad-email"), cookie_a)?
-        assert bad_email.status == 200u16
+        assert bad_email.status == 422u16
         assert app.tests.auth_support.body_text(bad_email).contains("valid email")
         let no_name = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("   ", "alice@example.com"), cookie_a)?
-        assert no_name.status == 200u16
+        assert no_name.status == 422u16
         assert app.tests.auth_support.body_text(no_name).contains("Enter your name")
-        let dup = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Alice", "BOB@example.com"), cookie_a)?
-        assert dup.status == 200u16
+        let dup = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_email_change("Alice", "BOB@example.com", "Violet-Canyon-42"), cookie_a)?
+        assert dup.status == 422u16
         assert app.tests.auth_support.body_text(dup).contains("already in use")
         match app.identity.find_user_by_email("alice@example.com") {
             .Some(account) => assert account.name == "Alice",
@@ -76,7 +76,7 @@ test "auth profile settings validate, normalize, enforce uniqueness, and stay ow
             },
             .None => assert false,
         }
-        let reemail = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_profile("Demo Renamed", "Demo-New@Example.com"), cookie_demo)?
+        let reemail = app.tests.auth_support.post("/settings/profile", app.tests.auth_support.form_of_email_change("Demo Renamed", "Demo-New@Example.com", "password123"), cookie_demo)?
         assert reemail.status == 303u16
         // Email change rotates the session; the old cookie must stop working.
         let rotated = app.tests.auth_support.cookie_of(reemail)
@@ -97,7 +97,7 @@ test "auth profile settings validate, normalize, enforce uniqueness, and stay ow
         assert app.tests.auth_support.outbox_count_kind_to("verify_email", "demo-new@example.com") == 1i64
         assert app.tests.auth_support.security_notification_count("demo-new@example.com", "email_changed") == 1i64
         let old_login = app.tests.auth_support.login("demo@example.com", "password123")?
-        assert old_login.status == 200u16
+        assert old_login.status == 422u16
         let new_login = app.tests.auth_support.login("demo-new@example.com", "password123")?
         assert new_login.status == 303u16
         assert app.tests.auth_support.location_of(new_login) == "/verify-email"
@@ -119,15 +119,14 @@ test "auth security change password checks current password, revokes other sessi
         let page = app.tests.auth_support.get("/settings/security", c1)?
         assert page.status == 200u16
         let html = app.tests.auth_support.body_text(page)
-        assert html.contains("Security settings")
+        assert html.contains("Your password, sign-in methods, and active sessions.")
         assert html.contains("Change password")
         assert html.contains("Sign out of all sessions")
-        assert html.contains("3 active sessions")
+        assert count_of(html, "/revoke\"") == 2u64
         assert html.contains("Two-factor authentication")
-        assert html.contains("Set up two-factor authentication")
+        assert html.contains("href=\"/settings/two-factor\"")
         if app.modules.installed("passkeys") {
             assert html.contains("/passkeys")
-            assert html.contains("Manage passkeys")
         } else {
             assert !html.contains("/passkeys")
         }
@@ -135,13 +134,13 @@ test "auth security change password checks current password, revokes other sessi
             assert html.contains("/settings/notifications")
         }
         let wrong = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("not-alice-pass", "Cedar-Harbor-58", "Cedar-Harbor-58"), c1)?
-        assert wrong.status == 200u16
+        assert wrong.status == 422u16
         assert app.tests.auth_support.body_text(wrong).contains("current password is incorrect")
         let short = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("Violet-Canyon-42", "short", "short"), c1)?
-        assert short.status == 200u16
+        assert short.status == 422u16
         assert app.tests.auth_support.body_text(short).contains("at least")
         let mismatch = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("Violet-Canyon-42", "Cedar-Harbor-58", "different1234"), c1)?
-        assert mismatch.status == 200u16
+        assert mismatch.status == 422u16
         assert app.tests.auth_support.body_text(mismatch).contains("do not match")
         let c4 = app.tests.auth_support.login_cookie("alice@example.com", "Violet-Canyon-42")?
         assert c4.starts_with("bw_session=sess_")
@@ -160,7 +159,7 @@ test "auth security change password checks current password, revokes other sessi
         assert fresh.status == 200u16
         assert app.tests.auth_support.body_text(fresh).contains("Password updated")
         let old_login = app.tests.auth_support.login("alice@example.com", "Violet-Canyon-42")?
-        assert old_login.status == 200u16
+        assert old_login.status == 422u16
         assert app.tests.auth_support.body_text(old_login).contains("Invalid email or password")
         let new_login = app.tests.auth_support.login("alice@example.com", "Cedar-Harbor-58")?
         assert new_login.status == 303u16
@@ -242,7 +241,7 @@ test "auth session isolation: tampered cookies fail, expired sessions redirect, 
         assert html_b.contains("bob@example.com")
         assert !html_b.contains("alice@example.com")
         let cross = app.tests.auth_support.post("/settings/security", app.tests.auth_support.form_of_password("Amber-Falcon-77", "Whatever-Pass-12", "Whatever-Pass-12"), ca)?
-        assert cross.status == 200u16
+        assert cross.status == 422u16
         assert app.tests.auth_support.body_text(cross).contains("current password is incorrect")
         let b_login = app.tests.auth_support.login("bob@example.com", "Amber-Falcon-77")?
         assert b_login.status == 303u16
@@ -286,3 +285,5 @@ test "auth session isolation: tampered cookies fail, expired sessions redirect, 
         assert (app.tests.auth_support.get("/dashboard", cb)?).status == 200u16
     }
 }
+
+priv fn count_of(text: str, needle: str) -> u64 { text.split(needle).len() - 1u64 }

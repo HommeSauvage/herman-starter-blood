@@ -22,7 +22,7 @@ priv fn handle_invitation_show(req: http.Request) -> http.Response needs { sql.D
 }
 
 priv fn handle_invitation_accept(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
-    let user = match app.identity.guard(req) {
+    let user = match app.identity.guard_verified(req) {
         .Ok(u) => u,
         .Err(resp) => return resp,
     }

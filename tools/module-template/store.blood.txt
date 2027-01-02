@@ -1,0 +1,69 @@
+/// __TITLE__ data: row type, validation, and SQL. Every statement filters by `user_id`.
+namespace app.modules.__ID__
+
+@derive(sql.Row)
+priv struct Item {
+    pub id: str
+    pub user_id: str
+    pub name: str
+    pub details: str
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// What the form sent, kept as typed so an invalid form can be shown again.
+priv struct Draft {
+    pub name: str = ""
+    pub details: str = ""
+}
+
+/// One message per field; "" means the field is fine.
+priv struct Errors {
+    pub name: str = ""
+    pub details: str = ""
+}
+
+priv fn validate(draft: Draft) -> Errors {
+    let errors = Errors {}
+    if draft.name.is_empty() { errors.name = "Enter a name." }
+    if draft.name.len() > 120u64 { errors.name = "Use 120 characters or fewer." }
+    if draft.details.len() > 5_000u64 { errors.details = "Use 5,000 characters or fewer." }
+    errors
+}
+
+priv fn is_valid(errors: Errors) -> bool { errors.name.is_empty() && errors.details.is_empty() }
+
+priv fn list_items(user_id: str, limit: i64, offset: i64) -> Vec<Item> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, user_id, name, details, created_at_ms, updated_at_ms FROM __ID__ WHERE user_id = ${user_id} ORDER BY updated_at_ms DESC, id LIMIT ${limit} OFFSET ${offset}".query_as<Item>()?
+}
+
+priv fn count_items(user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM __ID__ WHERE user_id = ${user_id}".scalar<i64>()?
+}
+
+/// Not filtered by owner: callers decide access through the policy (see `load` in handlers.blood).
+priv fn find_item(id: str) -> Option<Item> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, user_id, name, details, created_at_ms, updated_at_ms FROM __ID__ WHERE id = ${id}".query_opt<Item>()?
+}
+
+priv fn insert_item(id: str, user_id: str, draft: Draft, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO __ID__ (id, user_id, name, details, created_at_ms, updated_at_ms) VALUES (${id}, ${user_id}, ${draft.name}, ${draft.details}, ${now_ms}, ${now_ms})".exec()?
+}
+
+priv fn update_item(id: str, user_id: str, draft: Draft, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE __ID__ SET name = ${draft.name}, details = ${draft.details}, updated_at_ms = ${now_ms} WHERE id = ${id} AND user_id = ${user_id}".exec()?
+}
+
+priv fn delete_item(id: str, user_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM __ID__ WHERE id = ${id} AND user_id = ${user_id}".exec()?
+}
+
+// --- account deletion ----------------------------------------------------------------
+
+/// A reason the account cannot be deleted yet, or "" when nothing here blocks it.
+pub fn account_deletion_problem(_user_id: str) -> str needs { sql.Db } { "" }
+
+/// Runs when a user deletes their account.
+pub fn delete_account_data(user_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM __ID__ WHERE user_id = ${user_id}".exec()?
+}

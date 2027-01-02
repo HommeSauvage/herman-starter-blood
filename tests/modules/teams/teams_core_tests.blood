@@ -13,7 +13,7 @@ priv fn test_config() -> app.config.Config {
         trust_forwarded: false,
         mail_transport: "log",
         mail_from: "noreply@example.com",
-        mail_from_name: "Herman Blood Starter",
+        mail_from_name: "Test App",
         resend_api_key: "",
     }
 }
@@ -29,7 +29,7 @@ priv fn confirm_name_body(team_name: str) -> str {
 }
 
 priv fn make_user(id: str, name: str, email: str) needs { sql.Db } {
-    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, 'x', 0, 1)".exec() catch { _ => 0i64 }
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${name}, ${email}, 'x', 1, 1)".exec() catch { _ => 0i64 }
 }
 
 priv fn sign_in(user_id: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -80,15 +80,11 @@ priv fn create_team(cookie: str, name_form: str) -> str needs { http.Call } fail
     strip_query(resp.header("Location") ?? "")
 }
 
-priv fn invited_token(resp: http.ClientResponse) -> str {
-    let loc = resp.header("Location") ?? ""
-    let at = loc.find("invited=") ?? loc.len()
-    if at >= loc.len() { return "".clone() }
-    let start = at + 8u64
-    let tail: view str = loc[start..loc.len()]
-    let end = tail.find("&") ?? tail.len()
-    if end == 0u64 { return "".clone() }
-    tail[0u64..end].clone()
+/// The raw token of a new invitation. The response page shows it exactly once, and it must
+/// never appear in a redirect URL.
+priv fn invited_token(resp: http.ClientResponse) -> str fails { http.ClientError } {
+    assert (resp.header("Location") ?? "").is_empty()
+    extract_between(resp.text()?, "href=\"/invitations/", "\"")
 }
 
 priv fn invite_email(team_path: str, cookie: str, email: str, role: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
@@ -96,9 +92,7 @@ priv fn invite_email(team_path: str, cookie: str, email: str, role: str) -> http
 }
 
 priv fn add_member(team_path: str, owner_cookie: str, invitee_cookie: str, email: str, role: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
-    let resp = invite_email(team_path, owner_cookie, email, role)?
-    assert resp.status == 303u16
-    let token = invited_token(resp)
+    let token = invited_token(invite_email(team_path, owner_cookie, email, role)?)?
     let accepted = post_as("http://app.test/invitations/${token}/accept", invitee_cookie, "http://app.test", "")?
     assert accepted.status == 303u16
 }
@@ -251,8 +245,8 @@ test "guest access redirects to login and the invitation page links to login and
         let alice = sign_in("u_alice")?
         let team_path = create_team(alice, "Acme")?
         let invite_resp = invite_email(team_path, alice, "guest@example.com", "member")?
-        assert invite_resp.status == 303u16
-        let token = invited_token(invite_resp)
+        assert invite_resp.status == 200u16
+        let token = invited_token(invite_resp)?
         assert token.starts_with("inv_")
         let guest_teams = get_as("http://app.test/teams", "")?
         assert guest_teams.status == 303u16
@@ -277,7 +271,7 @@ test "guest access redirects to login and the invitation page links to login and
         let anon_home = get_as("http://app.test/", "")?
         let anon_html = anon_home.text()?
         assert !anon_html.contains("href=\"/teams\"")
-        let alice_home = get_as("http://app.test/", alice)?
+        let alice_home = get_as("http://app.test/teams", alice)?
         let alice_html = alice_home.text()?
         assert alice_html.contains("href=\"/teams\"")
     }

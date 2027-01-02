@@ -10,7 +10,7 @@ pub const TEST_APP_KEY: str = "7a1c9e4b2d8f3056a4c7e9b1d3f5082c6e8a0b2d4f6172839
 
 pub fn test_config() -> app.config.Config {
     app.config.Config {
-        app_name: "Herman Blood Starter",
+        app_name: "Test App",
         env: "local",
         port: 18080u16,
         host: "127.0.0.1",
@@ -20,7 +20,7 @@ pub fn test_config() -> app.config.Config {
         trust_forwarded: false,
         mail_transport: "log",
         mail_from: "noreply@example.com",
-        mail_from_name: "Herman Blood Starter",
+        mail_from_name: "Test App",
         resend_api_key: "",
         app_key: TEST_APP_KEY,
     }
@@ -29,7 +29,7 @@ pub fn test_config() -> app.config.Config {
 /// Local development config with no mail transport (dev link only; forgot unavailable).
 pub fn no_mail_config() -> app.config.Config {
     app.config.Config {
-        app_name: "Herman Blood Starter",
+        app_name: "Test App",
         env: "local",
         port: 18080u16,
         host: "127.0.0.1",
@@ -39,7 +39,7 @@ pub fn no_mail_config() -> app.config.Config {
         trust_forwarded: false,
         mail_transport: "none",
         mail_from: "noreply@example.com",
-        mail_from_name: "Herman Blood Starter",
+        mail_from_name: "Test App",
         resend_api_key: "",
         app_key: TEST_APP_KEY,
     }
@@ -48,7 +48,7 @@ pub fn no_mail_config() -> app.config.Config {
 /// Production config with resend mail available (no network needed for queue assertions).
 pub fn prod_config() -> app.config.Config {
     app.config.Config {
-        app_name: "Herman Blood Starter",
+        app_name: "Test App",
         env: "production",
         port: 18080u16,
         host: "127.0.0.1",
@@ -58,7 +58,7 @@ pub fn prod_config() -> app.config.Config {
         trust_forwarded: false,
         mail_transport: "resend",
         mail_from: "noreply@example.com",
-        mail_from_name: "Herman Blood Starter",
+        mail_from_name: "Test App",
         resend_api_key: "re-test-key",
         app_key: TEST_APP_KEY,
     }
@@ -67,7 +67,7 @@ pub fn prod_config() -> app.config.Config {
 /// Production config with no mail transport: registration and reset are unavailable.
 pub fn prod_no_mail_config() -> app.config.Config {
     app.config.Config {
-        app_name: "Herman Blood Starter",
+        app_name: "Test App",
         env: "production",
         port: 18080u16,
         host: "127.0.0.1",
@@ -77,7 +77,7 @@ pub fn prod_no_mail_config() -> app.config.Config {
         trust_forwarded: false,
         mail_transport: "none",
         mail_from: "noreply@example.com",
-        mail_from_name: "Herman Blood Starter",
+        mail_from_name: "Test App",
         resend_api_key: "",
         app_key: TEST_APP_KEY,
     }
@@ -86,7 +86,7 @@ pub fn prod_no_mail_config() -> app.config.Config {
 /// Local config that trusts a front proxy (for X-Forwarded-* hardening tests).
 pub fn forwarded_config() -> app.config.Config {
     app.config.Config {
-        app_name: "Herman Blood Starter",
+        app_name: "Test App",
         env: "local",
         port: 18080u16,
         host: "127.0.0.1",
@@ -96,7 +96,7 @@ pub fn forwarded_config() -> app.config.Config {
         trust_forwarded: true,
         mail_transport: "log",
         mail_from: "noreply@example.com",
-        mail_from_name: "Herman Blood Starter",
+        mail_from_name: "Test App",
         resend_api_key: "",
         app_key: TEST_APP_KEY,
     }
@@ -147,6 +147,11 @@ pub fn form_of_register_next(name: str, email: str, password: str, next_path: st
 
 pub fn form_of_profile(name: str, email: str) -> str {
     join_pairs([pair("name", name.clone()), pair("email", email.clone())])
+}
+
+/// Profile form with the current password, which changing the email requires.
+pub fn form_of_email_change(name: str, email: str, password: str) -> str {
+    join_pairs([pair("name", name.clone()), pair("email", email.clone()), pair("current_password", password.clone())])
 }
 
 pub fn form_of_password(current: str, new_password: str, confirm: str) -> str {
@@ -493,7 +498,7 @@ pub struct TotpFixture {
 }
 
 /// Runs begin + enable on the 2FA settings page and returns the secret plus recovery codes.
-pub fn enable_two_factor_for(cookie: str, password: str) -> TotpFixture needs { http.Call, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+pub fn enable_two_factor_for(cookie: str, password: str) -> TotpFixture needs { http.Call, sql.Db, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
     let began = post("/settings/two-factor/begin", form_of_password_only(password), cookie)?
     if began.status != 303u16 { return TotpFixture { secret: "".clone(), codes: [] } }
     let setup = get("/settings/two-factor?setup=1", cookie)?
@@ -502,6 +507,8 @@ pub fn enable_two_factor_for(cookie: str, password: str) -> TotpFixture needs { 
     let code = totp_code_now(secret)
     let enabled = post("/settings/two-factor/enable", form_of_code(code), cookie)?
     let codes = if enabled.status == 200u16 { code_values(body_text(enabled)) } else { [] }
+    // The setup code is spent. Forget that, as if 30 seconds had passed, so tests can sign in.
+    let _ = sql"UPDATE auth_two_factor SET last_used_step = 0".exec() catch { _ => 0i64 }
     TotpFixture { secret, codes }
 }
 

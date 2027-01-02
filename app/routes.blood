@@ -4,12 +4,16 @@ namespace app.routes
 priv const HOME: u32 = 1u32
 priv const HEALTH: u32 = 2u32
 priv const ASSETS: u32 = 3u32
+priv const THEME: u32 = 4u32
+priv const GALLERY: u32 = 5u32
 
 pub layer Site: http.App needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", HOME)?
         b.add(.Get, "/health", HEALTH)?
         b.add(.Get, "/assets/{name}", ASSETS)?
+        b.add(.Get, "/theme.css", THEME)?
+        b.add(.Get, "/dev/ui", GALLERY)?
         app.modules.routes(mut b)?
     }
 
@@ -26,7 +30,7 @@ pub layer Site: http.App needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.
             return r
         }
         let rid = req.route_id()
-        if rid != HEALTH && rid != ASSETS {
+        if rid != HEALTH && rid != ASSETS && rid != THEME {
             // Sliding idle TTL and last_seen metadata for any valid session cookie.
             let _ = app.identity.touch_session_from_request(req)
         }
@@ -36,7 +40,9 @@ pub layer Site: http.App needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.
         match rid {
             HEALTH => http.Response.ok("ok").with_header("Cache-Control", "no-store"),
             ASSETS => serve_asset(req),
-            HOME => home(req),
+            THEME => app.theme.stylesheet(req),
+            HOME => app.home.page(app.identity.current_user(req)),
+            GALLERY => app.gallery.page(app.identity.current_user(req)),
             _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
         }
     }
@@ -54,28 +60,4 @@ priv fn serve_asset(req: http.Request) -> http.Response needs { std.sys.Fs, app.
         },
         _ => http.Response.status(404u16),
     }
-}
-
-priv fn home(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
-    let user = app.identity.current_user(req)
-    let signed_in = user is .Some(_)
-    app.ui.page("Herman Blood Starter", user, "/", { v =>
-        v.el("section") { v =>
-            v.attr("class", "hero")
-            v.el("p") { v => v.attr("class", "eyebrow"); v.text("HERMAN BLOOD STARTER") }
-            v.el("h1") { v => v.attr("class", "page-title"); v.text("A fast, typed, server-rendered starting point.") }
-            v.el("p") { v => v.attr("class", "page-lede"); v.text("Accounts, teams, notes, and the module catalog are installed as source you own.") }
-            v.el("div") { v =>
-                v.attr("class", "row")
-                if signed_in {
-                    if app.modules.AUTH_ENABLED {
-                        v.el("a") { v => v.attr("href", "/dashboard"); v.attr("class", "btn btn-primary"); v.text("Open dashboard") }
-                    }
-                } else if app.modules.AUTH_ENABLED {
-                    v.el("a") { v => v.attr("href", "/register"); v.attr("class", "btn btn-primary"); v.text("Create an account") }
-                    v.el("a") { v => v.attr("href", "/login"); v.attr("class", "btn btn-secondary"); v.text("Sign in") }
-                }
-            }
-        }
-    })
 }

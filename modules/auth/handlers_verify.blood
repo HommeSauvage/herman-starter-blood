@@ -51,11 +51,11 @@ priv fn handle_verify_resend_post(req: http.Request) -> http.Response needs { sq
                 return verify_email_page(req, account, "Please wait a minute before requesting another verification link.", "", "", next_path, 429u16)
             }
             if !app.modules.mail.available() && !app.config.AppConfig.dev_mode() {
-                return verify_email_page(req, account, "Email delivery is not configured, so we cannot send a verification email right now. Contact the site administrator.", "", "", next_path, 200u16)
+                return verify_email_page(req, account, "Email delivery is not configured, so we cannot send a verification email right now. Contact the site administrator.", "", "", next_path, 503u16)
             }
             let token_raw = issue_verification_for(req, account.id, account.name.clone(), account.email.clone(), next_path.clone())
             if token_raw.is_empty() {
-                return verify_email_page(req, account, "We could not prepare a new verification link. Please try again.", "", "", next_path, 200u16)
+                return verify_email_page(req, account, "We could not prepare a new verification link. Please try again.", "", "", next_path, 503u16)
             }
             rate_record("verify_ip", ip_key.clone(), now)
             rate_record("verify_email", email_key.clone(), now)

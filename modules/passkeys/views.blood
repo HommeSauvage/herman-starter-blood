@@ -1,242 +1,112 @@
-/// Passkey pages: guest sign-in and signed-in management. Presentation only; handlers pass
-/// in the user, passkeys, flash messages, and any inline error.
+/// Passkey pages: guest sign-in and signed-in management. Both load /passkeys/client.js, which
+/// finds its forms through the data-passkey-* attributes.
 namespace app.modules.passkeys
 
-/// Full UTC RFC 3339 timestamp for `<time datetime>` and visible metadata.
-priv fn stamp(ms: i64) -> str {
-    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000i64 })
+priv fn page_scripts() -> Vec<str> { ["/passkeys/client.js".clone()] }
+
+/// Status line the client script writes into.
+priv fn live_status(mut v: web.View<()>, attribute: str) {
+    v.el("div") { v =>
+        v.attr(attribute, "")
+        v.attr("role", "status")
+        v.attr("aria-live", "polite")
+    }
 }
 
-/// Date-only text (YYYY-MM-DD) for compact metadata; falls back to the full stamp.
-priv fn day(ms: i64) -> str {
-    let full = stamp(ms)
-    if full.len() >= 10u64 { return full[0u64..10u64].clone() }
-    full
-}
-
-/// Builds an RFC 3339 timestamp safely for a `datetime` attribute.
-priv fn time_value(ms: i64) -> str {
-    stamp(ms)
-}
-
-/// GET /passkeys/sign-in: guest page with optional email for non-discoverable sign-in.
-priv fn page_signin(email_value: str) -> http.Response {
-    render_passkeys_page(
-        "Sign in with a passkey",
-        "Use a passkey saved on this device or a security key to sign in without a password.",
-        .None,
-        "",
-        200u16,
-        { v =>
-            v.el("section") { v =>
-                v.attr("class", "card narrow")
-                v.el("p") { v => v.attr("class", "eyebrow"); v.text("PASSKEYS") }
-                v.el("h1") { v => v.attr("class", "page-title"); v.text("Sign in with a passkey") }
-                v.el("p") { v => v.attr("class", "page-lede"); v.text("Use your device's screen lock, fingerprint, or a security key instead of your password.") }
-                v.el("form") { v =>
-                    v.attr("action", "/passkeys/sign-in")
-                    v.attr("method", "get")
-                    v.attr("data-passkey-signin-form", "")
-                    app.ui.field(mut v, "Email (optional)", "email", "email", email_value.clone(), "", false)
-                    v.el("p") { v => v.attr("class", "field-hint"); v.text("Leave this blank to pick a saved passkey on this device. Enter your email to use a security key or a passkey bound to that account.") }
-                    v.el("div") { v =>
-                        v.attr("class", "form-actions")
-                        v.el("button") { v =>
-                            v.attr("type", "submit")
-                            v.attr("class", "btn btn-primary")
-                            v.attr("data-passkey-signin-submit", "")
-                            v.text("Sign in with passkey")
-                        }
-                    }
-                }
-                v.el("div") { v =>
-                    v.attr("data-passkey-signin-status", "")
-                    v.attr("role", "status")
-                    v.attr("aria-live", "polite")
-                }
-                v.el("noscript") { v => v.text("Passkey sign-in needs JavaScript in this browser. Sign in with your password instead.") }
-                v.el("p") { v =>
-                    v.attr("class", "muted")
-                    v.el("a") { v => v.attr("href", "/login"); v.text("Sign in with your password instead") }
-                }
-                v.el("p") { v =>
-                    v.attr("class", "muted")
-                    v.text("New here? ")
-                    v.el("a") { v => v.attr("href", "/register"); v.text("Create an account") }
-                }
-            }
-        },
-    )
-}
-
-/// Rename form for one passkey card. Owner-only enforcement lives in the SQL update.
-priv fn rename_form(mut v: web.View<()>, index: u64, id: str, label: str) {
-    v.el("form") { v =>
-        v.attr("method", "post")
-        v.attr("action", "/passkeys/${id}/rename")
-        v.el("div") { v =>
-            v.attr("class", "field")
-            v.el("label") { v =>
-                v.attr("for", "passkey-label-${index}")
-                v.attr("class", "field-label")
-                v.text("Rename passkey")
-            }
-            v.el("input") { v =>
-                v.attr("id", "passkey-label-${index}")
-                v.attr("name", "label")
-                v.attr("type", "text")
-                v.attr("value", label.clone())
-                v.attr("maxlength", "64")
-                v.attr("autocomplete", "off")
-                v.attr("required", "required")
-                v.attr("aria-required", "true")
-            }
-        }
-        v.el("div") { v =>
-            v.attr("class", "form-actions")
+/// GET /passkeys/sign-in. `next_path` is a checked local path, or "".
+priv fn page_signin(email_value: str, next_path: str) -> http.Response {
+    let opts = app.ui.PageOptions { title: "Sign in with a passkey", layout: .Auth, scripts: page_scripts() }
+    app.ui.auth_page_with(opts, "Use your fingerprint, face, screen lock, or a security key.", { v =>
+        v.el("form") { v =>
+            v.attr("action", "/passkeys/sign-in")
+            v.attr("method", "get")
+            v.attr("data-passkey-signin-form", "")
+            if !next_path.is_empty() { v.attr("data-next", next_path.clone()) }
+            app.ui.input(mut v, app.ui.Input { label: "Email (optional)", name: "email", kind: "email", value: email_value.clone(), hint: "Leave blank to choose a saved passkey. Enter it to use a security key." })
             v.el("button") { v =>
                 v.attr("type", "submit")
-                v.attr("class", "btn btn-secondary btn-sm")
-                v.text("Rename")
+                v.attr("class", "btn btn-primary btn-block")
+                v.attr("data-passkey-signin-submit", "")
+                v.text("Sign in with passkey")
             }
         }
-    }
+        live_status(mut v, "data-passkey-signin-status")
+        v.el("noscript") { v => v.text("Passkey sign-in needs JavaScript in this browser. Sign in with your password instead.") }
+        v.el("p") { v =>
+            v.attr("class", "auth-foot")
+            v.el("a") { v =>
+                v.attr("href", if next_path.is_empty() { "/login".clone() } else { "/login?next=${web.percent_encode(next_path)}" })
+                v.text("Use your password instead")
+            }
+        }
+    })
 }
 
-/// Delete form for one passkey card: requires the `confirm=delete` checkbox field and the
-/// server re-checks the confirmation value before deleting.
-priv fn delete_form(mut v: web.View<()>, id: str) {
-    v.el("form") { v =>
-        v.attr("method", "post")
-        v.attr("action", "/passkeys/${id}/delete")
-        v.el("label") { v =>
-            v.attr("class", "check")
-            v.el("input") { v =>
-                v.attr("type", "checkbox")
-                v.attr("name", "confirm")
-                v.attr("value", "delete")
-                v.attr("required", "required")
+/// GET /passkeys: the Passkeys tab in Settings.
+priv fn page_manage(user: app.identity.User, passkeys: Vec<web.auth.Passkey>, error_msg: str, notice: str, status: u16, now_ms: i64) -> http.Response {
+    let opts = app.ui.PageOptions { title: "Passkeys", active: "/passkeys", status, scripts: page_scripts() }
+    app.ui.settings_page_with(opts, "Sign in with your fingerprint, face, screen lock, or a security key.", user, { v =>
+        app.ui.alert(mut v, "success", notice)
+        app.ui.alert(mut v, "error", error_msg)
+        app.ui.card(mut v, "Your passkeys", "", { v =>
+            if passkeys.is_empty() { v.el("p") { v => v.attr("class", "muted"); v.text("No passkeys yet. Add one below.") } }
+            v.el("ul") { v =>
+                v.attr("class", "item-list")
+                for i in 0..passkeys.len() { passkey_row(mut v, i, passkeys[i], now_ms) }
             }
-            v.text("I understand this passkey will be deleted")
-        }
-        v.el("div") { v =>
-            v.attr("class", "form-actions")
-            v.el("button") { v =>
-                v.attr("type", "submit")
-                v.attr("class", "btn btn-danger btn-sm")
-                v.text("Delete passkey")
-            }
-        }
-    }
-}
-
-/// One passkey card: label, creation/last-used metadata, rename, and confirmed delete.
-priv fn passkey_card(mut v: web.View<()>, index: u64, pk: web.auth.Passkey) {
-    let id = pk.id.clone()
-    let label = pk.label.clone()
-    let created = stamp(pk.created_at_ms)
-    let created_day = day(pk.created_at_ms)
-    let last_text = match pk.last_used_at_ms {
-        .Some(ms) => "Last used ${day(ms)}".clone(),
-        .None => "Not used yet".clone(),
-    }
-    let backup = pk.backup_eligible
-    v.el("section") { v =>
-        v.attr("class", "card card-quiet")
-        v.el("div") { v =>
-            v.attr("class", "row row-between")
-            v.el("div") { v =>
-                v.el("h2") { v => v.attr("class", "card-title"); v.text(label.clone()) }
-                v.el("p") { v =>
-                    v.attr("class", "card-subtitle")
-                    v.text("Added ")
-                    v.el("time") { v => v.attr("datetime", created.clone()); v.text(created_day.clone()) }
-                    v.text(" · ${last_text}")
-                }
-            }
-            if backup {
-                app.ui.badge(mut v, "Backup eligible", "neutral")
-            } else {
-                app.ui.badge(mut v, "Device-bound", "neutral")
-            }
-        }
-        v.el("div") { v =>
-            v.attr("class", "form-grid")
-            rename_form(mut v, index, id.clone(), label.clone())
-            delete_form(mut v, id.clone())
-        }
-    }
-}
-
-/// GET /passkeys: signed-in, verified management page.
-priv fn page_manage(user: app.identity.User, passkeys: Vec<web.auth.Passkey>, error_msg: str, notice: str, status: u16) -> http.Response {
-    let count = passkeys.len()
-    render_passkeys_page(
-        "Passkeys",
-        "Manage the passkeys that can sign in to your account.",
-        .Some(user.clone()),
-        "/passkeys",
-        status,
-        { v =>
-            app.ui.page_header(mut v, "Passkeys", "Sign in without a password using a passkey on your device or a security key.") { v =>
-                v.el("a") { v =>
-                    v.attr("href", "/settings/security")
-                    v.attr("class", "btn btn-secondary")
-                    v.text("Security settings")
-                }
-                v.el("a") { v =>
-                    v.attr("href", "/dashboard")
-                    v.attr("class", "btn btn-ghost")
-                    v.text("Dashboard")
-                }
-            }
-            app.ui.alert(mut v, "success", notice.clone())
-            app.ui.alert(mut v, "error", error_msg.clone())
-            v.el("section") { v =>
-                v.attr("class", "card")
-                v.attr("id", "passkey-add")
-                v.el("h2") { v => v.attr("class", "card-title"); v.text("Add a passkey") }
-                v.el("p") { v => v.attr("class", "card-subtitle"); v.text("Confirm your current password, then follow your browser's prompt to create a passkey.") }
-                v.el("form") { v =>
-                    v.attr("method", "post")
-                    v.attr("action", "/passkeys")
-                    v.attr("data-passkey-add-form", "")
-                    app.ui.field(mut v, "Passkey name", "label", "text", "", "", true)
-                    v.el("p") { v => v.attr("class", "field-hint"); v.text("For example: Work laptop, or YubiKey.") }
-                    app.ui.field(mut v, "Current password", "password", "password", "", "", true)
-                    v.el("p") { v => v.attr("class", "field-hint"); v.text("You will be asked to confirm with your device's screen lock, fingerprint, or security key.") }
-                    v.el("div") { v =>
-                        v.attr("class", "form-actions")
-                        v.el("button") { v =>
-                            v.attr("type", "button")
-                            v.attr("class", "btn btn-primary")
-                            v.attr("data-passkey-add-submit", "")
-                            v.text("Add passkey")
-                        }
-                    }
-                }
+        })
+        app.ui.card(mut v, "Add a passkey", "Confirm your password, then follow your browser's prompt.", { v =>
+            v.el("form") { v =>
+                v.attr("method", "post")
+                v.attr("action", "/passkeys")
+                v.attr("data-passkey-add-form", "")
+                app.ui.input(mut v, app.ui.Input { label: "Passkey name", name: "label", placeholder: "Work laptop", required: true })
+                app.ui.input(mut v, app.ui.Input { label: "Current password", name: "password", kind: "password", autocomplete: "current-password", required: true })
                 v.el("div") { v =>
-                    v.attr("data-passkey-add-status", "")
-                    v.attr("role", "status")
-                    v.attr("aria-live", "polite")
-                }
-                v.el("noscript") { v => v.text("Adding a passkey needs JavaScript in this browser.") }
-            }
-            v.el("section") { v =>
-                v.attr("class", "stack")
-                if count == 0u64 {
-                    app.ui.empty_state(mut v, "No passkeys yet", "Add a passkey to sign in without your password on this device or with a security key.", "Add a passkey", "#passkey-add")
-                } else {
-                    v.el("div") { v =>
-                        v.attr("class", "row row-between")
-                        v.el("h2") { v => v.attr("class", "section-title"); v.text("Your passkeys") }
-                        app.ui.badge(mut v, "${count} registered", "neutral")
-                    }
-                    for i in 0..passkeys.len() {
-                        passkey_card(mut v, i, passkeys[i].clone())
+                    v.attr("class", "form-actions")
+                    v.el("button") { v =>
+                        v.attr("type", "button")
+                        v.attr("class", "btn btn-primary")
+                        v.attr("data-passkey-add-submit", "")
+                        v.text("Add passkey")
                     }
                 }
             }
-        },
-    )
+            live_status(mut v, "data-passkey-add-status")
+            v.el("noscript") { v => v.text("Adding a passkey needs JavaScript in this browser.") }
+        })
+    })
+}
+
+/// One passkey with rename and delete dialogs. The server checks ownership and `confirm=delete`.
+priv fn passkey_row(mut v: web.View<()>, index: u64, pk: web.auth.Passkey, now_ms: i64) {
+    let used = match pk.last_used_at_ms {
+        .Some(ms) => "last used ${app.ui.ago_text(ms, now_ms)}",
+        .None => "not used yet".clone(),
+    }
+    v.el("li") { v =>
+        app.ui.icon(mut v, "key-round")
+        v.el("div") { v =>
+            v.attr("class", "item-main")
+            v.el("p") { v => v.attr("class", "item-title"); v.text(pk.label.clone()) }
+            v.el("p") { v => v.attr("class", "text-sm muted"); v.text("Added ${app.ui.date_text(pk.created_at_ms)}, ${used}") }
+        }
+        app.ui.badge(mut v, if pk.backup_eligible { "Synced" } else { "This device only" }, "")
+        app.ui.dialog(mut v, "rename-passkey-${index}", "Rename", "btn btn-secondary btn-sm", "Rename passkey", "", { v =>
+            v.el("form") { v =>
+                v.attr("method", "post")
+                v.attr("action", "/passkeys/${pk.id}/rename")
+                app.ui.input(mut v, app.ui.Input { label: "Passkey name", name: "label", value: pk.label.clone(), id: "passkey-label-${index}", autocomplete: "off", required: true })
+                app.ui.submit(mut v, "Save name")
+            }
+        })
+        app.ui.dialog(mut v, "delete-passkey-${index}", "Delete", "btn btn-ghost btn-sm", "Delete this passkey?", "You will no longer be able to sign in with ${pk.label}.", { v =>
+            v.el("form") { v =>
+                v.attr("method", "post")
+                v.attr("action", "/passkeys/${pk.id}/delete")
+                app.ui.hidden(mut v, "confirm", "delete")
+                app.ui.submit_as(mut v, "Delete passkey", "btn btn-danger")
+            }
+        })
+    }
 }

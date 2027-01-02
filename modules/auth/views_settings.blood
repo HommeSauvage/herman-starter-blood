@@ -1,0 +1,146 @@
+/// Settings pages owned by auth: profile, security, and appearance.
+namespace app.modules.auth
+
+priv struct ProfileForm {
+    name: str = ""
+    email: str = ""
+    name_error: str = ""
+    email_error: str = ""
+    password_error: str = ""
+    delete_error: str = ""
+}
+
+priv struct PasswordForm {
+    current_error: str = ""
+    new_error: str = ""
+    confirm_error: str = ""
+}
+
+priv fn form_has_errors(form: ProfileForm) -> bool {
+    !form.name_error.is_empty() || !form.email_error.is_empty() || !form.password_error.is_empty()
+}
+
+priv fn password_input(mut v: web.View<()>, label: str, name: str, error: str, hint: str) {
+    app.ui.input(mut v, app.ui.Input { label: label.clone(), name: name.clone(), kind: "password", error: error.clone(), hint: hint.clone(), required: true })
+}
+
+// --- profile ------------------------------------------------------------------------
+
+priv fn profile_page(req: http.Request, account: app.identity.User, form: ProfileForm, status: u16) -> http.Response {
+    let saved = status == 200u16 && query_flag(req, "saved", "1")
+    app.ui.settings_page("Profile", "Your name and email address.", account, "/settings/profile", status, { v =>
+        app.ui.alert(mut v, "success", if saved { "Profile updated." } else { "" })
+        app.ui.alert(mut v, "error", form.delete_error)
+        app.ui.alert(mut v, "error", if form_has_errors(form) { "Check the highlighted fields and try again." } else { "" })
+        app.ui.card(mut v, "Personal details", "", { v =>
+            v.el("form") { v =>
+                v.attr("action", "/settings/profile")
+                v.attr("method", "post")
+                app.ui.input(mut v, app.ui.Input { label: "Name", name: "name", value: form.name.clone(), error: form.name_error.clone(), required: true })
+                app.ui.input(mut v, app.ui.Input { label: "Email", name: "email", kind: "email", value: form.email.clone(), error: form.email_error.clone(), hint: "A new address must be verified again, and every other session is signed out.", required: true })
+                app.ui.input(mut v, app.ui.Input { label: "Current password", name: "current_password", kind: "password", error: form.password_error.clone(), hint: "Needed only to change your email address." })
+                v.el("div") { v => v.attr("class", "form-actions"); app.ui.submit(mut v, "Save changes") }
+            }
+        })
+        v.el("section") { v =>
+            v.attr("class", "card card-danger")
+            v.el("div") { v =>
+                v.el("h2") { v => v.attr("class", "card-title"); v.text("Delete account") }
+                v.el("p") { v => v.attr("class", "card-subtitle"); v.text("Removes your account and everything that belongs only to you.") }
+            }
+            v.el("div") { v =>
+                app.ui.dialog(mut v, "delete-account", "Delete account", "btn btn-danger", "Delete your account?", "This cannot be undone. Enter your password to confirm.", { v =>
+                    v.el("form") { v =>
+                        v.attr("action", "/settings/account/delete")
+                        v.attr("method", "post")
+                        app.ui.input(mut v, app.ui.Input { label: "Current password", name: "current_password", kind: "password", id: "delete-password", required: true })
+                        app.ui.submit_as(mut v, "Delete account", "btn btn-danger")
+                    }
+                })
+            }
+        }
+    })
+}
+
+// --- security -----------------------------------------------------------------------
+
+priv fn security_page(req: http.Request, account: app.identity.User, two_factor_on: bool, recovery_left: i64, form: PasswordForm, status: u16) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    let notice = if status != 200u16 {
+        ""
+    } else if query_flag(req, "password_changed", "1") {
+        "Password updated. Other sessions were signed out and this browser was kept signed in."
+    } else if query_flag(req, "session_revoked", "1") {
+        "Session signed out."
+    } else {
+        ""
+    }
+    app.ui.settings_page("Security", "Your password, sign-in methods, and active sessions.", account, "/settings/security", status, { v =>
+        app.ui.alert(mut v, "success", notice)
+        app.ui.card(mut v, "Change password", "Changing it signs out every other session.", { v =>
+            v.el("form") { v =>
+                v.attr("action", "/settings/security")
+                v.attr("method", "post")
+                password_input(mut v, "Current password", "current_password", form.current_error, "")
+                password_input(mut v, "New password", "new_password", form.new_error, password_policy_summary())
+                password_input(mut v, "Confirm new password", "confirm_password", form.confirm_error, "")
+                v.el("div") { v => v.attr("class", "form-actions"); app.ui.submit(mut v, "Update password") }
+            }
+        })
+        app.ui.card(mut v, "Sign-in methods", "", { v =>
+            v.el("ul") { v =>
+                v.attr("class", "item-list")
+                method_row(mut v, "key-round", "Two-factor authentication", if two_factor_on { "Recovery codes remaining: ${recovery_left} of 10." } else { "Ask for a code from your phone as a second step." }, if two_factor_on { "Enabled" } else { "" }, "/settings/two-factor", if two_factor_on { "Manage" } else { "Set up" })
+                if app.modules.installed("passkeys") {
+                    method_row(mut v, "lock", "Passkeys", "Sign in with your fingerprint, face, screen lock, or a security key.", "", "/passkeys", "Manage")
+                }
+            }
+        })
+        sessions_card(req, mut v, account)
+        activity_card(mut v, account)
+    })
+}
+
+priv fn method_row(mut v: web.View<()>, icon: str, title: str, detail: str, state: str, href: str, action: str) {
+    v.el("li") { v =>
+        app.ui.icon(mut v, icon)
+        v.el("div") { v =>
+            v.attr("class", "item-main")
+            v.el("p") { v => v.attr("class", "item-title"); v.text(title.clone()) }
+            v.el("p") { v => v.attr("class", "text-sm muted"); v.text(detail.clone()) }
+        }
+        app.ui.badge(mut v, state, "success")
+        app.ui.link_button(mut v, href, action, "btn btn-secondary btn-sm")
+    }
+}
+
+// --- appearance ---------------------------------------------------------------------
+
+priv fn appearance_page(account: app.identity.User, chosen: str, saved: bool) -> http.Response {
+    app.ui.settings_page("Appearance", "Applies to this browser only.", account, "/settings/appearance", 200u16, { v =>
+        app.ui.alert(mut v, "success", if saved { "Appearance updated." } else { "" })
+        app.ui.card(mut v, "", "", { v =>
+            v.el("form") { v =>
+                v.attr("action", "/settings/appearance")
+                v.attr("method", "post")
+                v.el("fieldset") { v =>
+                    v.attr("class", "choice-grid")
+                    v.el("legend") { v => v.attr("class", "sr-only"); v.text("Theme") }
+                    for item in [("light", "Light", "sun"), ("dark", "Dark", "moon"), ("system", "System", "monitor")] {
+                        v.el("label") { v =>
+                            v.attr("class", "choice")
+                            app.ui.icon(mut v, item.2)
+                            v.text(item.1)
+                            v.el("input") { v =>
+                                v.attr("type", "radio")
+                                v.attr("name", "theme")
+                                v.attr("value", item.0)
+                                if item.0 == chosen { v.attr("checked", "checked") }
+                            }
+                        }
+                    }
+                }
+                v.el("div") { v => v.attr("class", "form-actions"); app.ui.submit(mut v, "Save") }
+            }
+        })
+    })
+}

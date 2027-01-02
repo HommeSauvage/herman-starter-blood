@@ -1,256 +1,139 @@
-/// Page handlers for the notes module. Presentation only: routes pass in the signed-in user,
-/// rows, submitted drafts, field errors, visibility labels, and success messages. Markup uses
-/// app.ui components and classes from public/app.css; no inline styles or scripts (Tier Static
-/// CSP). Note rows use `table-wrap table-stack` + data-label so mobile tables stack into cards.
+/// Notes pages. This file is the reference for a list, detail, form, and delete page: copy its
+/// shape. Presentation only: routes.blood passes in rows, drafts, field errors, and notices.
 namespace app.modules.notes
 
-/// Formats a millisecond timestamp as UTC RFC 3339 for list/detail metadata.
-priv fn format_time(ms: i64) -> str {
-    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000i64 })
-}
-
-/// GET /notes: visible notes newest first, with team filter, search, counts, pagination,
-/// team/author labels, and filtered or first-run empty states.
-priv fn page_index(move user: app.identity.User, move state: ListState, notice: str) -> http.Response {
+/// GET /notes: search, team filter, table, pagination, and both kinds of empty state.
+priv fn page_index(move user: app.identity.User, move state: ListState, notice: str) -> http.Response needs { std.sys.Clock } {
     let ListState { rows, choices, q, filter_value, page, total_pages, total, count_label, filtered, fallback, pager_path } = move state
     let options = filter_options(choices)
-    let show_filters = total > 0u64 || filtered
+    let now = app.identity.now_ms()
     app.ui.page("Notes", .Some(user), "/notes", { v =>
-        app.ui.page_header(mut v, "Notes", "Personal notes and notes shared with your teams, newest first.") { v =>
-            v.el("a") { v =>
-                v.attr("href", "/notes/new")
-                v.attr("class", "btn btn-primary")
-                v.text("New note")
-            }
+        app.ui.page_header(mut v, "Notes", "Personal notes and notes shared with your teams.") { v =>
+            app.ui.link_button(mut v, "/notes/new", "New note", "btn btn-primary")
         }
         app.ui.alert(mut v, "success", notice)
-        if fallback {
-            app.ui.alert(mut v, "info", "That team is no longer available. Showing all notes.")
-        }
-        if show_filters {
-            v.el("form") { v =>
-                v.attr("method", "get")
-                v.attr("action", "/notes")
-                v.attr("class", "row")
-                app.ui.field(mut v, "Search", "q", "search", q.clone(), "", false)
-                app.ui.select_field(mut v, "Visibility", "team", filter_value.clone(), options.clone(), "", false)
-                v.el("div") { v =>
-                    v.attr("class", "row")
-                    v.el("button") { v =>
-                        v.attr("type", "submit")
-                        v.attr("class", "btn btn-secondary")
-                        v.text("Apply filters")
-                    }
-                    if filtered {
-                        v.el("a") { v =>
-                            v.attr("href", "/notes")
-                            v.attr("class", "btn btn-ghost")
-                            v.text("Clear")
-                        }
-                    }
-                }
-            }
-        }
-        if !count_label.is_empty() {
-            v.el("p") { v =>
-                v.attr("class", "muted")
-                v.text(count_label.clone())
-            }
-        }
+        if fallback { app.ui.alert(mut v, "info", "That team is no longer available. Showing all notes.") }
+        if total > 0u64 || filtered { filter_form(mut v, q, filter_value, options, filtered) }
         if rows.is_empty() {
             if filtered {
                 app.ui.empty_state(mut v, "No notes match", "Try a different search or filter.", "Clear filters", "/notes")
             } else {
-                app.ui.empty_state(mut v, "No notes yet", "Personal notes stay private to you; team notes are shared with your team.", "Create your first note", "/notes/new")
+                app.ui.empty_state(mut v, "No notes yet", "Personal notes stay private to you. Team notes are shared with your team.", "Create your first note", "/notes/new")
             }
-        } else {
-            v.el("div") { v =>
-                v.attr("class", "card card-flush")
-                v.el("div") { v =>
-                    v.attr("class", "table-wrap table-stack")
-                    v.el("table") { v =>
-                        v.attr("class", "table")
-                        v.el("thead") { v =>
-                            v.el("tr") { v =>
-                                v.el("th") { v => v.text("Note") }
-                                v.el("th") { v => v.text("Visibility") }
-                                v.el("th") { v => v.text("Author") }
-                                v.el("th") { v => v.text("Updated") }
-                                v.el("th") { v =>
-                                    v.attr("class", "actions")
-                                    v.text("Actions")
-                                }
-                            }
-                        }
-                        v.el("tbody") { v =>
-                            for i in 0..rows.len() {
-                                let id = rows[i].note.id.clone()
-                                let title = rows[i].note.title.clone()
-                                let visibility = rows[i].visibility.clone()
-                                let tone = rows[i].tone.clone()
-                                let author = rows[i].note.author_name.clone()
-                                let updated = format_time(rows[i].note.updated_at_ms)
-                                v.el("tr") { v =>
-                                    v.el("td") { v =>
-                                        v.attr("data-label", "Note")
-                                        v.el("a") { v =>
-                                            v.attr("href", "/notes/${id}")
-                                            v.text(title.clone())
-                                        }
-                                    }
-                                    v.el("td") { v =>
-                                        v.attr("data-label", "Visibility")
-                                        app.ui.badge(mut v, visibility.clone(), tone.clone())
-                                    }
-                                    v.el("td") { v =>
-                                        v.attr("data-label", "Author")
-                                        v.text(author.clone())
-                                    }
-                                    v.el("td") { v =>
-                                        v.attr("data-label", "Updated")
-                                        v.el("time") { v =>
-                                            v.attr("datetime", updated.clone())
-                                            v.text(updated.clone())
-                                        }
-                                    }
-                                    v.el("td") { v =>
-                                        v.attr("data-label", "Actions")
-                                        v.attr("class", "actions")
-                                        v.el("a") { v =>
-                                            v.attr("href", "/notes/${id}")
-                                            v.attr("class", "btn btn-ghost btn-sm")
-                                            v.text("View")
-                                        }
-                                        v.el("a") { v =>
-                                            v.attr("href", "/notes/${id}/edit")
-                                            v.attr("class", "btn btn-secondary btn-sm")
-                                            v.text("Edit")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            app.ui.pagination(mut v, page, total_pages, pager_path.clone())
+            return
         }
+        v.el("div") { v =>
+            v.attr("class", "card card-flush")
+            app.ui.data_table(mut v, ["Note", "Visibility", "Author", "Updated", "Actions"], { v =>
+                for i in 0..rows.len() { note_row(mut v, rows[i], now) }
+            })
+        }
+        v.el("p") { v => v.attr("class", "text-sm muted"); v.text(count_label.clone()) }
+        app.ui.pagination(mut v, page, total_pages, pager_path)
     })
 }
 
-/// Shared title/body inputs for the new/edit forms.
-priv fn note_inputs(mut v: web.View<()>, title_value: str, body_value: str, title_error: str, body_error: str) {
-    app.ui.field(mut v, "Title", "title", "text", title_value, title_error, true)
-    app.ui.textarea(mut v, "Body", "body", body_value, body_error, true)
+priv fn filter_form(mut v: web.View<()>, q: str, filter_value: str, options: Vec<(str, str)>, filtered: bool) {
+    v.el("form") { v =>
+        v.attr("class", "filters")
+        v.attr("method", "get")
+        v.attr("action", "/notes")
+        app.ui.input(mut v, app.ui.Input { label: "Search", name: "q", kind: "search", value: q.clone(), placeholder: "Title or text" })
+        app.ui.select_field(mut v, "Visibility", "team", filter_value, options.clone(), "", false)
+        app.ui.submit_as(mut v, "Apply filters", "btn btn-secondary")
+        if filtered { app.ui.link_button(mut v, "/notes", "Clear", "btn btn-ghost") }
+    }
 }
 
-/// GET /notes/new and the re-render of an invalid create POST. Visibility defaults to Personal
-/// and lists only the teams the user currently belongs to; membership is re-checked server-side.
+priv fn note_row(mut v: web.View<()>, row: NoteRow, now_ms: i64) {
+    let href = "/notes/${row.id}"
+    v.el("tr") { v =>
+        app.ui.cell(mut v, "Note") { v => v.el("a") { v => v.attr("href", href.clone()); v.text(row.title.clone()) } }
+        app.ui.cell(mut v, "Visibility") { v => app.ui.badge(mut v, row.visibility, row.tone) }
+        app.ui.cell(mut v, "Author") { v => v.text(row.author_name.clone()) }
+        app.ui.cell(mut v, "Updated") { v => app.ui.time_ago(mut v, row.updated_at_ms, now_ms) }
+        app.ui.cell(mut v, "Actions") { v => app.ui.link_button(mut v, "${href}/edit", "Edit", "btn btn-ghost btn-sm") }
+    }
+}
+
+/// GET /notes/new and the re-render of an invalid create POST. Only the user's own teams are
+/// offered; the handler checks membership again.
 priv fn page_new(move user: app.identity.User, choices: Vec<app.modules.teams.TeamChoice>, draft: NoteDraft, errors: NoteErrors) -> http.Response {
     let options = visibility_options(choices)
-    let title_value = draft.title.clone()
-    let body_value = draft.body.clone()
-    let team_value = draft.team_id.clone()
-    let title_problem = errors.title.clone()
-    let body_problem = errors.body.clone()
-    let team_problem = errors.team.clone()
-    let has_errors = !errors_valid(errors)
     app.ui.page("New note", .Some(user), "/notes", { v =>
-        app.ui.page_header(mut v, "New note", "Personal notes stay private to you; team notes are shared with every current member of the team.") { _v => }
-        if has_errors {
-            app.ui.alert(mut v, "error", "Check the highlighted fields and try again.")
-        }
-        v.el("div") { v =>
-            v.attr("class", "card medium")
-            v.el("form") { v =>
-                v.attr("method", "post")
-                v.attr("action", "/notes")
-                v.el("div") { v =>
-                    v.attr("class", "stack")
-                    note_inputs(mut v, title_value.clone(), body_value.clone(), title_problem.clone(), body_problem.clone())
-                    app.ui.select_field(mut v, "Visibility", "team_id", team_value.clone(), options.clone(), team_problem.clone(), false)
-                    v.el("div") { v =>
-                        v.attr("class", "form-actions")
-                        app.ui.submit(mut v, "Create note")
-                        v.el("a") { v =>
-                            v.attr("href", "/notes")
-                            v.attr("class", "btn btn-secondary")
-                            v.text("Cancel")
-                        }
-                    }
-                }
-            }
-        }
+        app.ui.page_header(mut v, "New note", "Keep it personal, or share it with everyone in one of your teams.") { _v => }
+        note_form(mut v, "/notes", "Create note", "/notes", draft, errors, options)
     })
 }
 
-/// GET /notes/{id}/edit and the re-render of an invalid update POST. Personal and live team
-/// visibility is fixed after creation; only orphaned team notes show a Visibility select so
-/// saving can clear them to Personal (or move them to another current team).
-priv fn page_edit(move user: app.identity.User, note: Note, visibility: str, tone: str, orphan: bool, choices: Vec<app.modules.teams.TeamChoice>, draft: NoteDraft, errors: NoteErrors) -> http.Response {
+/// GET /notes/{id}/edit and the re-render of an invalid update POST. Visibility is fixed after
+/// creation, except for a note whose team was deleted: `orphan` offers a new home for it.
+priv fn page_edit(move user: app.identity.User, note: Note, visibility: str, orphan: bool, choices: Vec<app.modules.teams.TeamChoice>, draft: NoteDraft, errors: NoteErrors) -> http.Response {
     let options: Vec<(str, str)> = if orphan { visibility_options(choices) } else { [] }
-    let note_id = note.id.clone()
-    let author = note.author_name.clone()
-    let created = format_time(note.created_at_ms)
-    let updated = format_time(note.updated_at_ms)
-    let title_value = draft.title.clone()
-    let body_value = draft.body.clone()
-    let team_value = draft.team_id.clone()
-    let title_problem = errors.title.clone()
-    let body_problem = errors.body.clone()
-    let team_problem = errors.team.clone()
-    let has_errors = !errors_valid(errors)
-    let meta = "by ${author} - created ${created} - updated ${updated}"
-    let fixed_note = "Visibility is fixed after creation (${visibility})."
+    let lede = if orphan { "By ${note.author_name}. ${visibility}." } else { "By ${note.author_name}. Visibility is fixed after creation (${visibility})." }
     app.ui.page("Edit note", .Some(user), "/notes", { v =>
-        app.ui.page_header(mut v, "Edit note", "Update the title and body.") { _v => }
+        app.ui.page_header(mut v, "Edit note", lede) { _v => }
+        if orphan { app.ui.alert(mut v, "info", "This team no longer exists. Move the note to Personal or to another team when you save.") }
+        note_form(mut v, "/notes/${note.id}", "Save changes", "/notes/${note.id}", draft, errors, options)
+    })
+}
+
+/// The one form behind both pages. Empty `options` hides the visibility select.
+priv fn note_form(mut v: web.View<()>, action: str, submit_label: str, cancel_href: str, draft: NoteDraft, errors: NoteErrors, options: Vec<(str, str)>) {
+    v.el("form") { v =>
+        v.attr("class", "card medium")
+        v.attr("method", "post")
+        v.attr("action", action.clone())
+        if !errors_valid(errors) { app.ui.alert(mut v, "error", "Check the highlighted fields and try again.") }
+        app.ui.field(mut v, "Title", "title", "text", draft.title, errors.title, true)
+        app.ui.textarea(mut v, "Body", "body", draft.body, errors.body, true)
+        if !options.is_empty() { app.ui.select_field(mut v, "Visibility", "team_id", draft.team_id, options.clone(), errors.team, false) }
         v.el("div") { v =>
-            v.attr("class", "row")
-            app.ui.badge(mut v, visibility.clone(), tone.clone())
-            v.el("span") { v =>
-                v.attr("class", "muted")
-                v.text(meta.clone())
-            }
+            v.attr("class", "form-actions")
+            app.ui.submit(mut v, submit_label)
+            app.ui.link_button(mut v, cancel_href, "Cancel", "btn btn-secondary")
         }
-        if orphan {
-            app.ui.alert(mut v, "info", "This team no longer exists. Saving can move the note to Personal or another team you belong to.")
-        } else {
+    }
+}
+
+/// GET /notes/{id}.
+priv fn page_detail(move user: app.identity.User, note: Note, visibility: str, tone: str, notice: str) -> http.Response needs { std.sys.Clock } {
+    let now = app.identity.now_ms()
+    let meta = "By ${note.author_name}, updated ${app.ui.ago_text(note.updated_at_ms, now)}"
+    app.ui.page(note.title, .Some(user), "/notes", { v =>
+        app.ui.breadcrumb(mut v, [("/notes", "Notes"), ("", note.title.clone())])
+        app.ui.page_header(mut v, note.title, meta) { v =>
+            app.ui.link_button(mut v, "/notes/${note.id}/edit", "Edit", "btn btn-secondary")
+            app.ui.link_button(mut v, "/notes/${note.id}/delete", "Delete", "btn btn-danger")
+        }
+        app.ui.alert(mut v, "success", notice)
+        v.el("article") { v =>
+            v.attr("class", "card medium prose")
+            v.el("div") { v => app.ui.badge(mut v, visibility, tone) }
+            render_note_body(mut v, note.body)
+        }
+    })
+}
+
+/// GET /notes/{id}/delete and the re-render of an unconfirmed delete POST.
+priv fn page_delete_confirm(move user: app.identity.User, note: Note, visibility: str, tone: str, problem: str) -> http.Response {
+    let warning = "This permanently deletes the note for everyone who can see it. This cannot be undone."
+    app.ui.page("Delete note", .Some(user), "/notes", { v =>
+        app.ui.page_header(mut v, "Delete note", "") { _v => }
+        app.ui.alert(mut v, "error", problem)
+        app.ui.confirm_form(mut v, "/notes/${note.id}/delete", "delete", "Delete note", "/notes/${note.id}", warning) { v =>
+            v.el("p") { v => v.attr("class", "item-title"); v.text(note.title.clone()) }
             v.el("p") { v =>
-                v.attr("class", "muted")
-                v.text(fixed_note.clone())
-            }
-        }
-        if has_errors {
-            app.ui.alert(mut v, "error", "Check the highlighted fields and try again.")
-        }
-        v.el("div") { v =>
-            v.attr("class", "card medium")
-            v.el("form") { v =>
-                v.attr("method", "post")
-                v.attr("action", "/notes/${note_id}")
-                v.el("div") { v =>
-                    v.attr("class", "stack")
-                    note_inputs(mut v, title_value.clone(), body_value.clone(), title_problem.clone(), body_problem.clone())
-                    if orphan {
-                        app.ui.select_field(mut v, "Visibility", "team_id", team_value.clone(), options.clone(), team_problem.clone(), false)
-                    }
-                    v.el("div") { v =>
-                        v.attr("class", "form-actions")
-                        app.ui.submit(mut v, "Save changes")
-                        v.el("a") { v =>
-                            v.attr("href", "/notes/${note_id}")
-                            v.attr("class", "btn btn-secondary")
-                            v.text("Cancel")
-                        }
-                    }
-                }
+                v.attr("class", "text-sm muted")
+                v.text("By ${note.author_name} ")
+                app.ui.badge(mut v, visibility, tone)
             }
         }
     })
 }
 
-/// Renders note text safely: every character goes through `v.text` (HTML-escaped), never raw
-/// HTML. Blank lines separate paragraphs and single line breaks become `<br>`.
+/// User text: blank lines separate paragraphs, single line breaks become `<br>`. Everything goes
+/// through `v.text`, which escapes HTML.
 priv fn render_note_body(mut v: web.View<()>, body: str) {
     let paragraphs = body.split("\n\n")
     for i in 0..paragraphs.len() {
@@ -264,115 +147,4 @@ priv fn render_note_body(mut v: web.View<()>, body: str) {
             }
         }
     }
-}
-
-/// GET /notes/{id}: show one note with author, visibility, edit action, and a delete link to
-/// the confirmation page (destructive actions never post straight from the detail page).
-priv fn page_detail(move user: app.identity.User, note: Note, visibility: str, tone: str, notice: str) -> http.Response {
-    let id = note.id.clone()
-    let title = note.title.clone()
-    let body = note.body.clone()
-    let author = note.author_name.clone()
-    let created = format_time(note.created_at_ms)
-    let updated = format_time(note.updated_at_ms)
-    let meta = "by ${author} - created ${created} - updated ${updated}"
-    app.ui.page(title.clone(), .Some(user), "/notes", { v =>
-        v.el("div") { v =>
-            v.attr("class", "row")
-            v.el("a") { v =>
-                v.attr("href", "/notes")
-                v.attr("class", "btn btn-ghost btn-sm")
-                v.text("Back to notes")
-            }
-        }
-        app.ui.page_header(mut v, title.clone(), meta.clone()) { v =>
-            v.el("a") { v =>
-                v.attr("href", "/notes/${id}/edit")
-                v.attr("class", "btn btn-secondary")
-                v.text("Edit")
-            }
-            v.el("a") { v =>
-                v.attr("href", "/notes/${id}/delete")
-                v.attr("class", "btn btn-danger")
-                v.text("Delete")
-            }
-        }
-        v.el("div") { v =>
-            v.attr("class", "row")
-            app.ui.badge(mut v, visibility.clone(), tone.clone())
-        }
-        app.ui.alert(mut v, "success", notice)
-        v.el("div") { v =>
-            v.attr("class", "card")
-            render_note_body(mut v, body.clone())
-        }
-    })
-}
-
-/// GET /notes/{id}/delete and the re-render of an unconfirmed delete POST. Shows the note,
-/// its visibility/author, and a warning; deleting requires the `confirm=delete` button value.
-priv fn page_delete_confirm(move user: app.identity.User, note: Note, visibility: str, tone: str, problem: str) -> http.Response {
-    let id = note.id.clone()
-    let title = note.title.clone()
-    let body = note.body.clone()
-    let author = note.author_name.clone()
-    let created = format_time(note.created_at_ms)
-    let updated = format_time(note.updated_at_ms)
-    let meta = "by ${author} - created ${created} - updated ${updated}"
-    app.ui.page("Delete note", .Some(user), "/notes", { v =>
-        v.el("div") { v =>
-            v.attr("class", "row")
-            v.el("a") { v =>
-                v.attr("href", "/notes/${id}")
-                v.attr("class", "btn btn-ghost btn-sm")
-                v.text("Back to note")
-            }
-        }
-        app.ui.page_header(mut v, "Delete note", "Confirm before removing this note.") { _v => }
-        if !problem.is_empty() {
-            app.ui.alert(mut v, "error", problem.clone())
-        }
-        app.ui.alert(mut v, "warning", "This permanently deletes the note for everyone who can see it. This cannot be undone.")
-        v.el("div") { v =>
-            v.attr("class", "card medium")
-            v.el("div") { v =>
-                v.attr("class", "stack")
-                v.el("div") { v =>
-                    v.attr("class", "row")
-                    app.ui.badge(mut v, visibility.clone(), tone.clone())
-                    v.el("span") { v =>
-                        v.attr("class", "muted")
-                        v.text(meta.clone())
-                    }
-                }
-                v.el("h2") { v =>
-                    v.attr("class", "section-title")
-                    v.text(title.clone())
-                }
-                v.el("div") { v =>
-                    v.attr("class", "card-quiet")
-                    render_note_body(mut v, body.clone())
-                }
-                v.el("form") { v =>
-                    v.attr("method", "post")
-                    v.attr("action", "/notes/${id}/delete")
-                    v.el("div") { v =>
-                        v.attr("class", "form-actions")
-                        v.el("button") { v =>
-                            v.attr("type", "submit")
-                            v.attr("name", "confirm")
-                            v.attr("value", "delete")
-                            v.attr("class", "btn btn-danger")
-                            v.text("Delete note")
-                        }
-                        v.el("a") { v =>
-                            v.attr("href", "/notes/${id}")
-                            v.attr("class", "btn btn-secondary")
-                            v.text("Cancel")
-                        }
-                    }
-                }
-            }
-        }
-    })
 }

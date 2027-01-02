@@ -1,0 +1,119 @@
+/// One test per account attack this module must keep refusing. Shares the helpers in support.blood.
+namespace app.tests.auth_support
+
+const ALICE: str = "alice@example.com"
+const ALICE_PASSWORD: str = "Violet-Canyon-42"
+
+test "auth regression: a fresh challenge does not reset the 2FA guess limit" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = register_verified_cookie("Alice", ALICE, ALICE_PASSWORD)?
+        let fixture = enable_two_factor_for(cookie, ALICE_PASSWORD)?
+        let wrong = wrong_totp_code(fixture.secret)
+        for _round in 0..4 {
+            let challenge = cookie_of(login(ALICE, ALICE_PASSWORD)?)
+            for _guess in 0..4 { let _ = post("/two-factor-challenge", form_of_code(wrong), challenge)? }
+        }
+        assert audit_count_for_user(ALICE, "two_factor_failed") == 10i64
+        assert security_notification_count(ALICE, "two_factor_locked") == 1i64
+        // Locked means locked: even the right code is refused until the window passes.
+        let challenge = cookie_of(login(ALICE, ALICE_PASSWORD)?)
+        let right = post("/two-factor-challenge", form_of_code(totp_code_now(fixture.secret)), challenge)?
+        assert location_of(right) == "/login?challenge=locked"
+    }
+}
+
+test "auth regression: an unreadable TOTP secret still demands the second factor" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = register_verified_cookie("Alice", ALICE, ALICE_PASSWORD)?
+        let fixture = enable_two_factor_for(cookie, ALICE_PASSWORD)?
+        // What a lost or changed APP_KEY looks like.
+        let _ = sql"UPDATE auth_two_factor SET secret = 'v1:unreadable'".exec()?
+        let signed = login(ALICE, ALICE_PASSWORD)?
+        assert location_of(signed) == "/two-factor-challenge"
+        assert !cookie_of(signed).contains("bw_session")
+        let recovered = post("/two-factor-challenge", form_of_code(fixture.codes[0u64]), cookie_of(signed))?
+        assert location_of(recovered) == "/dashboard"
+        assert cookie_of(recovered).starts_with("bw_session=")
+    }
+}
+
+test "auth regression: a stolen session cannot move the account to another address" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = register_verified_cookie("Alice", ALICE, ALICE_PASSWORD)?
+        assert post("/settings/profile", form_of_profile("Alice", "thief@example.com"), cookie)?.status == 422u16
+        assert post("/settings/profile", form_of_email_change("Alice", "thief@example.com", "Wrong-Pass-99"), cookie)?.status == 422u16
+        assert app.identity.find_user_by_email("thief@example.com") is .None
+        // With the password it works, and the address being replaced is told.
+        assert post("/settings/profile", form_of_email_change("Alice", "new@example.com", ALICE_PASSWORD), cookie)?.status == 303u16
+        assert outbox_body_for("security", ALICE).contains("new@example.com")
+    }
+}
+
+test "auth regression: a visitor cannot choose their own IP or lock someone else out" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(forwarded_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let _ = register_verified_rich("Alice", ALICE, ALICE_PASSWORD, "198.51.100.7", "test")?
+        // The proxy appends the real address; everything before it came from the visitor.
+        for i in 0..10 { let _ = login_rich(ALICE, "Wrong-Pass-99", "10.0.0.${i}, 203.0.113.9", "test")? }
+        assert login_rich(ALICE, ALICE_PASSWORD, "10.0.0.99, 203.0.113.9", "test")?.status == 429u16
+        // Alice, from her own address, is unaffected by the attacker's failures.
+        assert login_rich(ALICE, ALICE_PASSWORD, "198.51.100.7", "test")?.status == 303u16
+    }
+}
+
+test "auth account deletion needs the password, refuses team owners, and removes the person's data" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = register_verified_cookie("Alice", ALICE, ALICE_PASSWORD)?
+        let bob = register_verified_cookie("Bob", "bob@example.com", "Amber-Falcon-77")?
+        let id = user_id_of(ALICE)
+        assert post("/settings/account/delete", form_of_password_only("Wrong-Pass-99"), cookie)?.status == 422u16
+        assert post_no_origin("/settings/account/delete", form_of_password_only(ALICE_PASSWORD), cookie)?.status == 403u16
+        let _ = sql"INSERT INTO teams (id, name, owner_id, created_at_ms) VALUES ('t1', 'Acme', ${id}, 1)".exec()?
+        let _ = sql"INSERT INTO team_members (team_id, user_id, role, created_at_ms) VALUES ('t1', ${id}, 'owner', 1)".exec()?
+        let _ = sql"INSERT INTO team_members (team_id, user_id, role, created_at_ms) VALUES ('t1', ${user_id_of("bob@example.com")}, 'member', 1)".exec()?
+        let refused = post("/settings/account/delete", form_of_password_only(ALICE_PASSWORD), cookie)?
+        assert refused.status == 422u16
+        assert body_text(refused).contains("Acme")
+        assert sql"SELECT COUNT(*) FROM users WHERE id = ${id}".scalar<i64>()? == 1i64
+        let _ = sql"DELETE FROM teams".exec()?
+        let _ = sql"DELETE FROM team_members".exec()?
+        let deleted = post("/settings/account/delete", form_of_password_only(ALICE_PASSWORD), cookie)?
+        assert location_of(deleted) == "/login?deleted=1"
+        assert sql"SELECT COUNT(*) FROM users WHERE id = ${id}".scalar<i64>()? == 0i64
+        assert sql"SELECT COUNT(*) FROM notifications WHERE user_id = ${id}".scalar<i64>()? == 0i64
+        assert get("/dashboard", cookie)?.status == 303u16
+        assert get("/dashboard", bob)?.status == 200u16
+    }
+}
+
+test "auth appearance choice is stored in a cookie and served as one stylesheet rule" {
+    provide { std.sys.Host, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let cookie = register_verified_cookie("Alice", ALICE, ALICE_PASSWORD)?
+        let saved = post("/settings/appearance", "theme=dark", cookie)?
+        assert header_of(saved, "set-cookie").starts_with("theme=dark;")
+        assert body_text(get("/theme.css", "theme=dark")?) == ":root{color-scheme:dark}\n"
+        // Anything else, including an injection attempt, falls back to following the system.
+        assert body_text(get("/theme.css", "theme=red}body{display:none")?) == ":root{color-scheme:light dark}\n"
+    }
+}
+
+test "qr codes have the three finder patterns and refuse text that does not fit" {
+    let .Some(qr) = app.ui.qr_encode("otpauth://totp/App:alice@example.com?secret=JBSWY3DPEHPK3PXP") else { assert false; return }
+    assert (qr.size - 17u64) % 4u64 == 0u64
+    let last = qr.size - 1u64
+    for corner in [(0u64, 0u64), (last - 6u64, 0u64), (0u64, last - 6u64)] {
+        for i in 0..7 {
+            assert qr.dark[(corner.1) * qr.size + corner.0 + i]
+            assert qr.dark[(corner.1 + i) * qr.size + corner.0]
+        }
+        assert !qr.dark[(corner.1 + 1u64) * qr.size + corner.0 + 1u64]   // the white ring
+    }
+    let long = "x".clone()
+    for _i in 0..12 { let half = long.clone(); long.push(half) }
+    assert app.ui.qr_encode(long) is .None
+}

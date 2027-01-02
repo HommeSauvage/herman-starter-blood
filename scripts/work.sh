@@ -22,7 +22,7 @@ Options:
   --build      Rebuild target/app with --opt 0 before running
   -h, --help   Show this help
 
-Environment: APP_ENV, APP_NAME, APP_URL, DATABASE_PATH, APP_ROOT,
+Environment: APP_ENV, APP_URL, DATABASE_PATH, APP_ROOT,
 MAIL_TRANSPORT, MAIL_FROM, MAIL_FROM_NAME, RESEND_API_KEY. A local .env file
 is read when present; variables already set in the environment take precedence.
 EOF

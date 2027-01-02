@@ -1,0 +1,38 @@
+/// Appearance choice: light, dark, or follow the system. The choice lives in a `theme` cookie,
+/// so it also applies before sign-in, and `/theme.css` turns it into one `color-scheme` rule.
+/// Every colour in public/app.css is a `light-dark()` pair, so that rule switches the whole app.
+namespace app.theme
+
+pub const COOKIE: str = "theme"
+
+/// "light", "dark", or "system" (the default, and the answer for any other cookie value).
+pub fn choice(req: http.Request) -> str {
+    normalize(http.Cookie.get(req.header("Cookie") ?? "", COOKIE) ?? "")
+}
+
+pub fn normalize(raw: str) -> str {
+    match raw {
+        "light" | "dark" => raw.clone(),
+        _ => "system".clone(),
+    }
+}
+
+/// Set-Cookie value that stores the choice for a year.
+pub fn cookie_header(raw: str) -> str needs { app.config.AppConfig } {
+    let secure = if app.config.AppConfig.dev_mode() { "" } else { "; Secure" }
+    "${COOKIE}=${normalize(raw)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax${secure}"
+}
+
+/// GET /theme.css
+pub fn stylesheet(req: http.Request) -> http.Response {
+    let scheme = match choice(req) {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "light dark",
+    }
+    http.Response.text(200u16, ":root{color-scheme:${scheme}}\n")
+        .with_content_type("text/css; charset=utf-8")
+        .with_header("Cache-Control", "private, no-cache")
+        .with_header("Vary", "Cookie")
+        .with_header("X-Content-Type-Options", "nosniff")
+}

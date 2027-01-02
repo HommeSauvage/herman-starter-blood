@@ -66,3 +66,12 @@ priv fn record_option_event(key: str, now_ms: i64) needs { sql.Db } {
 priv fn outstanding_challenges(now_ms: i64) -> i64 needs { sql.Db } {
     sql"SELECT COUNT(*) AS n FROM auth_passkey_challenges WHERE expires_at_ms > ${now_ms}".scalar<i64>() catch { _ => 0i64 }
 }
+
+// --- account deletion ----------------------------------------------------------------
+
+pub fn account_deletion_problem(_user_id: str) -> str needs { sql.Db } { "" }
+
+pub fn delete_account_data(user_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM auth_passkey_challenges WHERE user_id = ${user_id}".exec()?
+    let _ = sql"DELETE FROM auth_passkeys WHERE user_id = ${user_id}".exec()?
+}

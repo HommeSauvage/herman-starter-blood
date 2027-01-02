@@ -25,7 +25,7 @@ priv const R_TEAM_TRANSFER: u32 = 215u32
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     let items: Vec<app.ui.NavItem> = []
     if signed_in {
-        items.push(app.ui.NavItem { title: "Teams", path: "/teams", icon: "◈" })
+        items.push(app.ui.NavItem { title: "Teams", path: "/teams", icon: "users" })
     }
     items
 }

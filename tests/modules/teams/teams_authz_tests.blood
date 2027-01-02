@@ -23,7 +23,7 @@ test "member permissions are denied server-side without side effects" {
         add_member(team_path, alice, bob, "bob@example.com", "admin")?
         add_member(team_path, alice, carol, "carol@example.com", "member")?
         let invite_resp = invite_email(team_path, alice, "dave@example.com", "member")?
-        assert invite_resp.status == 303u16
+        assert invite_resp.status == 200u16
         let alice_team = get_as("http://app.test${team_path}", alice)?
         let alice_html = alice_team.text()?
         let inv_id = revoke_id_from_page(alice_html, team_id)
@@ -90,7 +90,7 @@ test "admins can rename, invite, revoke, and remove members but not delete or ch
         add_member(team_path, alice, bob, "bob@example.com", "admin")?
         add_member(team_path, alice, carol, "carol@example.com", "member")?
         let dave_inv = invite_email(team_path, alice, "dave@example.com", "member")?
-        assert dave_inv.status == 303u16
+        assert dave_inv.status == 200u16
         let alice_team = get_as("http://app.test${team_path}", alice)?
         let alice_html = alice_team.text()?
         let dave_inv_id = revoke_id_from_page(alice_html, team_id)
@@ -100,8 +100,8 @@ test "admins can rename, invite, revoke, and remove members but not delete or ch
         let renamed: str = sql"SELECT name FROM teams WHERE id = ${team_id}".scalar<str>()?
         assert renamed == "Admin Edit"
         let eve_inv = invite_email(team_path, bob, "eve@example.com", "member")?
-        assert eve_inv.status == 303u16
-        let eve_token = invited_token(eve_inv)
+        assert eve_inv.status == 200u16
+        let eve_token = invited_token(eve_inv)?
         assert eve_token.starts_with("inv_")
         let inv_count: i64 = sql"SELECT COUNT(*) FROM team_invitations WHERE team_id = ${team_id} AND accepted_at_ms = 0".scalar<i64>()?
         assert inv_count == 2i64
@@ -273,8 +273,8 @@ test "non-members cannot read or mutate teams and cross-team ids are rejected" {
         let beta_path = create_team(bob, "Beta")?
         let beta_id = team_id_of(beta_path)
         let eve_inv = invite_email(beta_path, bob, "eve@example.com", "member")?
-        assert eve_inv.status == 303u16
-        let eve_token = invited_token(eve_inv)
+        assert eve_inv.status == 200u16
+        let eve_token = invited_token(eve_inv)?
         let bob_beta = get_as("http://app.test${beta_path}", bob)?
         let bob_beta_html = bob_beta.text()?
         let beta_inv_id = revoke_id_from_page(bob_beta_html, beta_id)
@@ -355,7 +355,7 @@ test "mutations require an authenticated session and CSRF protection" {
         let team_path = create_team(alice, "Acme")?
         let team_id = team_id_of(team_path)
         let invite_resp = invite_email(team_path, alice, "bob@example.com", "member")?
-        let token = invited_token(invite_resp)
+        let token = invited_token(invite_resp)?
         let guest_list = get_as("http://app.test/teams", "")?
         assert guest_list.status == 303u16
         assert (guest_list.header("Location") ?? "") == "/login"

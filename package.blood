@@ -1,4 +1,4 @@
-/// Herman Blood Starter: a server-rendered Blood app with SSR pages, SQLite, and token sessions.
+/// A server-rendered Blood web app on SQLite. The product name is in app/brand.blood.
 Package {
     name: "app"
     src: "."

@@ -1,11 +1,11 @@
-/// Mail module: durable SQLite outbox, transactional enqueue API for other modules,
-/// dev-only mailbox page, and the scheduled worker (log locally, Resend in production).
+/// Mail module: `enqueue` writes a message to an outbox table in the caller's database, and the
+/// worker delivers it (printed locally, sent through Resend in production). Write bodies as
+/// plain text; html.blood builds the HTML version. Every message is listed at /dev/mailbox while
+/// developing.
 namespace app.modules.mail
 
 pub const ROUTE_BASE: u32 = 800u32
 pub const ROUTE_LIMIT: u32 = 100u32
-/// Migration versions start at 8001 for the module's reserved route range.
-pub const MIGRATION_VERSION: i64 = 8001i64
 /// Delivery attempts before a message is marked failed.
 pub const MAX_ATTEMPTS: i64 = 5i64
 
@@ -21,13 +21,17 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/dev/mailbox", R_DEV_MAILBOX)?
 }
 
-/// Forward-only additive DDL for the durable outbox. Version 8001 is reserved for mail.
 pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration {
-            version: MIGRATION_VERSION,
+            version: 8001i64,
             name: "create_mail_outbox",
             up: "CREATE TABLE mail_outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, to_email TEXT NOT NULL, subject TEXT NOT NULL, body_text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', attempts BIGINT NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, sent_at_ms BIGINT NOT NULL DEFAULT 0)",
+        },
+        sql.Migration {
+            version: 20270102000100i64,
+            name: "add_mail_outbox_next_attempt",
+            up: "ALTER TABLE mail_outbox ADD COLUMN next_attempt_at_ms BIGINT NOT NULL DEFAULT 0; CREATE INDEX idx_mail_outbox_due ON mail_outbox (status, next_attempt_at_ms)",
         },
     ]
 }
@@ -80,20 +84,18 @@ pub fn enqueue(kind: str, to_email: str, subject: str, body_text: str) -> bool n
     changed > 0i64
 }
 
-/// Scheduled worker entry: dispatches up to `limit` due rows to the configured transport and
-/// returns the number of rows attempted (sent + failed). Never fails; returns 0 when mail is
-/// unavailable, nothing is due, or limit is 0.
+/// Delivers up to `limit` due messages and returns how many were attempted. Run by `app work`,
+/// which herman.yaml schedules every minute in production. Never fails.
 pub fn work(limit: u64) -> u64 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
-    let transport = app.config.AppConfig.mail_transport()
+    if limit == 0u64 { return 0u64 }
     if !available() {
         std.sys.Stdio.eprintln("mail:work skipped: ${unavailable_reason()}")
         return 0u64
     }
-    let report = if transport == "resend" {
-        work_resend(limit)
-    } else {
-        work_log(limit)
+    let transport = app.config.AppConfig.mail_transport()
+    let report = deliver_due(transport, limit)
+    if report.attempted > 0u64 {
+        std.sys.Stdio.eprintln("mail:work transport=${transport} attempted=${report.attempted} sent=${report.sent} failed=${report.failed}")
     }
-    std.sys.Stdio.eprintln("mail:work transport=${transport} attempted=${report.attempted} sent=${report.sent} failed=${report.failed}")
     report.attempted
 }

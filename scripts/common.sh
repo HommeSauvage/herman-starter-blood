@@ -8,14 +8,14 @@ COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${COMMON_DIR}/.." && pwd)"
 BLOOD_VERSION="0.0.30"
 
-# Local toolchain layout from CONTRACT.txt. Override the directories when the
-# starter is checked out elsewhere, or when HERMAN_BLOOD_HOME is used.
-CONTRACT_TOOLCHAIN_DIR="${HERMAN_BLOOD_TOOLCHAIN_DIR:-/Users/aladdin/Projects/clique-herman/scratchpad/assessment/toolchain}"
-CONTRACT_PKG_CACHE="${HERMAN_BLOOD_PKG_CACHE:-/Users/aladdin/Projects/clique-herman/scratchpad/assessment/pkg-cache}"
+# Where the compiler comes from. HERMAN_BLOOD_TOOLCHAIN_DIR and HERMAN_BLOOD_PKG_CACHE are
+# optional overrides; without them the pinned version is looked up under HERMAN_BLOOD_HOME.
+TOOLCHAIN_DIR="${HERMAN_BLOOD_TOOLCHAIN_DIR:-}"
+PKG_CACHE_DIR="${HERMAN_BLOOD_PKG_CACHE:-}"
 HERMAN_BLOOD_HOME="${HERMAN_BLOOD_HOME:-${HOME}/.blood}"
 
-case "${CONTRACT_TOOLCHAIN_DIR}" in /*) ;; *) CONTRACT_TOOLCHAIN_DIR="${PWD}/${CONTRACT_TOOLCHAIN_DIR}" ;; esac
-case "${CONTRACT_PKG_CACHE}" in /*) ;; *) CONTRACT_PKG_CACHE="${PWD}/${CONTRACT_PKG_CACHE}" ;; esac
+case "${TOOLCHAIN_DIR}" in ""|/*) ;; *) TOOLCHAIN_DIR="${PWD}/${TOOLCHAIN_DIR}" ;; esac
+case "${PKG_CACHE_DIR}" in ""|/*) ;; *) PKG_CACHE_DIR="${PWD}/${PKG_CACHE_DIR}" ;; esac
 case "${HERMAN_BLOOD_HOME}" in /*) ;; *) HERMAN_BLOOD_HOME="${PWD}/${HERMAN_BLOOD_HOME}" ;; esac
 
 log() { printf '[blood] %s\n' "$*" >&2; }
@@ -56,15 +56,13 @@ use_toolchain_dir() {
     export BLOOD_TOOLCHAIN
 }
 
-# Resolve BLOOD_BIN and the contract's Blood env vars. Resolution order:
-#   BLOOD_BIN -> contract toolchain -> $HERMAN_BLOOD_HOME toolchains/v0.0.30
+# Resolve BLOOD_BIN and the Blood env vars. Resolution order:
+#   BLOOD_BIN -> HERMAN_BLOOD_TOOLCHAIN_DIR -> $HERMAN_BLOOD_HOME toolchains/v0.0.30
 #   -> $HERMAN_BLOOD_HOME/bin -> blood on PATH. Only a 0.0.30 binary is
 #   accepted between steps so a stale install never masks a valid one.
 configure_toolchain_env() {
-    # The contract's shared package cache is preferred whenever it exists so
-    # every local Blood command reuses the same fetched dependency cache.
-    if [ -d "$CONTRACT_PKG_CACHE" ]; then
-        : "${BLOOD_PKG_CACHE:=${CONTRACT_PKG_CACHE}}"
+    if [ -n "$PKG_CACHE_DIR" ] && [ -d "$PKG_CACHE_DIR" ]; then
+        : "${BLOOD_PKG_CACHE:=${PKG_CACHE_DIR}}"
         export BLOOD_PKG_CACHE
     fi
 
@@ -80,8 +78,8 @@ configure_toolchain_env() {
         return 0
     fi
 
-    if [ -x "${CONTRACT_TOOLCHAIN_DIR}/blood" ] && blood_version_matches "${CONTRACT_TOOLCHAIN_DIR}/blood"; then
-        use_toolchain_dir "$CONTRACT_TOOLCHAIN_DIR"
+    if [ -n "$TOOLCHAIN_DIR" ] && [ -x "${TOOLCHAIN_DIR}/blood" ] && blood_version_matches "${TOOLCHAIN_DIR}/blood"; then
+        use_toolchain_dir "$TOOLCHAIN_DIR"
         return 0
     fi
 
@@ -111,7 +109,7 @@ configure_toolchain_env() {
     # report the version mismatch precisely.
     local candidate
     for candidate in \
-        "${CONTRACT_TOOLCHAIN_DIR}/blood" \
+        "${TOOLCHAIN_DIR}/blood" \
         "${HERMAN_BLOOD_HOME}/toolchains/v${BLOOD_VERSION}/blood" \
         "${HERMAN_BLOOD_HOME}/bin/blood"; do
         if [ -x "$candidate" ]; then
@@ -149,7 +147,7 @@ resolve_command() {
 }
 
 # Optional wasm-ld for WASM targets. BLOOD_WASM_LD wins; then PATH; then the
-# rustup gcc-ld shim used in CONTRACT.txt.
+# rustup gcc-ld shim.
 find_wasm_ld() {
     local candidate
     if [ -n "${BLOOD_WASM_LD:-}" ]; then
@@ -162,8 +160,7 @@ find_wasm_ld() {
         return 0
     fi
     for candidate in \
-        "${HOME}"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/wasm-ld \
-        "/Users/aladdin/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld"; do
+        "${HOME}"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/wasm-ld; do
         if [ -x "$candidate" ]; then
             printf '%s\n' "$candidate"
             return 0

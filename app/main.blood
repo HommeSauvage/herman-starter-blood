@@ -73,7 +73,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, st
             let host = app.config.AppConfig.host()
             let addr = if host == "0.0.0.0" { http.ANY_ADDR } else { http.LOOPBACK }
             let shown_host = if host == "0.0.0.0" { "0.0.0.0" } else { "127.0.0.1" }
-            std.sys.Stdio.eprintln("Herman Blood Starter listening on http://${shown_host}:${app.config.AppConfig.port()}")
+            std.sys.Stdio.eprintln("${app.brand.NAME} listening on http://${shown_host}:${app.config.AppConfig.port()}")
             http.serve_with(app.config.AppConfig.port(), .{ addr }, { _ms => .Continue })?
         }
     }

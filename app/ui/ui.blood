@@ -1,117 +1,172 @@
-/// Shared UI shell, design-system components, and form helpers for the starter.
+/// UI kit entry point: pages. Everything a feature needs is in `app.ui`, split by file:
 ///
-/// All visual styling lives in public/app.css (served at /assets/app.css). The default
-/// path is Tier Static: no inline styles, no inline scripts, no client JS required.
+///   ui.blood          page, page_with, settings_page, auth_page, error pages, page_header
+///   forms.blood       input, field, textarea, select_field, checkbox, switch_field, submit,
+///                     link_button, hidden, confirm_form
+///   components.blood  card, stat_card, badge, alert, data_table, cell, dialog, tabs, avatar,
+///                     detail_list, progress, bar_chart, time_ago, empty_state, pagination
+///   marketing.blood   hero, feature_grid, pricing_table, faq, cta for public pages
+///   icons.blood       icon(mut v, "name"): Lucide names
+///   shell.blood       the sidebar, public header, and footer (private to the kit)
 ///
-/// ── Stable public API (do not change signatures; used by core and modules) ──────────
-///   NavItem { title, path, icon }
-///   page(title, user, active, body) -> http.Response
-///   field(mut v, label, name, kind, value, error, required)
-///   textarea(mut v, label, name, value, error, required)
-///   alert(mut v, kind, message)                       kind: error | success | info | warning
-///   submit(mut v, label)
-///   error_page(status, title, message) -> http.Response
+/// See every component rendered at /dev/ui while the app runs locally; the source of that
+/// page (app/gallery.blood) is copy-paste ready. Styling lives in public/app.css: shadcn/ui
+/// token and component names in plain CSS. Pages are static HTML under a strict CSP, so no
+/// inline styles, no inline scripts, and nothing here needs client JavaScript.
 ///
-/// ── Additional presentation helpers for modules ─────────────────────────────────────
-///   page_header(mut v, title, lede, actions: (mut web.View<()>) -> ())
-///     Heading block with optional lede and an actions closure. Renders nothing for an empty
-///     lede or empty actions. Example:
-///       page_header(mut v, "Notes", "Keep the record straight.") { v =>
-///           v.el("a") { v => v.attr("href", "/notes/new"); v.attr("class", "btn btn-primary"); v.text("New note") }
-///       }
-///     With no actions: page_header(mut v, "Notes", "") { _v => }
-///   badge(mut v, label, tone)
-///     tone: "" | "neutral" | "seal" | "success" | "warning" | "danger" | "info".
-///   empty_state(mut v, title, message, action_label, action_href)
-///     Empty-list panel. Pass "" for action_label and action_href to omit the action link.
-///   pagination(mut v, current, total, base_path)
-///     1-based page numbers. Renders nothing when total <= 1. Keeps any query string already
-///     in base_path and appends `page=N` with ? or &. Example: pagination(mut v, 2, 5, "/notes?q=ledger")
-///   select_field(mut v, label, name, value, options, error, required)
-///     options: Vec<(value, label)>; the matching option is selected.
-///   hidden(mut v, name, value)
-///     Hidden form input for ids, return paths, etc.
-///
-/// ── CSRF note ───────────────────────────────────────────────────────────────────────
-/// Blood checks CSRF on POST with Origin / Sec-Fetch-Site (web.http.check_csrf,
-/// app.identity.guard, web.http.require); there is no token form field to emit, so no
-/// hidden CSRF helper is needed. Native forms work as-is in browsers; curl and tests must
-/// send a matching `Origin` header (for example `-H 'Origin: http://127.0.0.1:18081'`).
-///
-/// ── NavItem.icon convention ─────────────────────────────────────────────────────────
-/// `icon` is an optional short glyph (for example "◇", "⌂", "✎") rendered aria-hidden
-/// beside the title. Pass "" when a module has no icon.
+/// There is no CSRF field to add to forms: POSTs are checked by Origin / Sec-Fetch-Site inside
+/// `app.identity.guard`. curl and tests must send a matching `Origin` header.
 namespace app.ui
 
+/// One navigation entry contributed by a module's `nav(signed_in)`.
+///   icon   a name from icons.blood
+///   group  ""          sidebar
+///          "settings"  tab on every settings page
+///          "public"    link in the public site header
 pub struct NavItem {
     pub title: str
     pub path: str
     pub icon: str
+    pub group: str = ""
 }
 
-/// Full HTML document: skip link, masthead (brand, primary module nav, user/auth area),
-/// main content, and footer. Works with zero, one, or many module nav items.
-/// `active` is the current section path (for example "/notes"); a nested path such as
-/// "/notes/42" also marks "/notes" active. `user` is the signed-in user, if any.
+/// Which frame surrounds a page's content.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// Sidebar for signed-in users, public header and footer for guests.
+    Auto
+    App
+    Public
+    /// Centred column with only the logo: sign-in, registration, confirmations.
+    Auth
+}
+
+/// Everything `page_with` can set. Only `title` is required.
+pub struct PageOptions {
+    pub title: str
+    pub description: str = ""
+    /// Current path; highlights the matching navigation entry.
+    pub active: str = ""
+    pub layout: Layout = .Auto
+    pub status: u16 = 200u16
+    /// Absolute URL for search engines and social cards.
+    pub canonical: str = ""
+    pub og_type: str = ""
+    /// Same-origin script URLs. A non-empty list switches the page to the Tap CSP
+    /// (`script-src 'self'`); leave empty for the default no-script policy.
+    pub scripts: Vec<str> = []
+}
+
+/// A page with default options. This is the one most features use.
 pub fn page(title: str, user: Option<app.identity.User>, active: str, body: (mut web.View<()>) -> ()) -> http.Response {
+    page_with(PageOptions { title: title.clone(), active: active.clone() }, user, body)
+}
+
+/// A page with an explicit layout, status, SEO head, or external script.
+pub fn page_with(opts: PageOptions, user: Option<app.identity.User>, body: (mut web.View<()>) -> ()) -> http.Response {
     let signed_in = user is .Some(_)
-    let show_verify_banner = match user {
-        .Some(account) => account.email_verified_at == 0i64 && active != "/verify-email",
-        .None => false,
+    let layout = match opts.layout {
+        .Auto => if signed_in { Layout.App } else { Layout.Public },
+        other => other,
     }
-    let nav = app.modules.nav(signed_in)
-    let auth_enabled = app.modules.AUTH_ENABLED
+    let tier = if opts.scripts.is_empty() { web.http.Tier.Static } else { web.http.Tier.Tap }
+    let active = opts.active.clone()
+    let heading = opts.title.clone()
+    let title = document_title(opts.title)
+    let description = if opts.description.is_empty() { app.brand.DESCRIPTION.clone() } else { opts.description.clone() }
+    let canonical = opts.canonical.clone()
+    let og_type = opts.og_type.clone()
     let head = web.Head {
-        title: title.clone(),
-        description: "Herman Blood Starter — a calm, server-rendered starting point built with Blood.",
+        title,
+        description,
+        canonical,
+        icon: "/assets/favicon.svg",
         color_scheme: "light dark",
-        styles: ["/assets/app.css"],
-        more: theme_metas(),
+        // theme.css carries the visitor's appearance choice and must come after app.css.
+        styles: ["/assets/app.css", "/theme.css"],
+        social: if og_type.is_empty() { web.Social {} } else { web.Social { card: .Summary, site_name: app.brand.NAME, og_type } },
+        more: head_tags(opts.scripts),
     }
-    web.http.page(head, .Static, false) { v =>
-        v.el("a") { v =>
-            v.attr("class", "skip-link")
-            v.attr("href", "#main")
-            v.text("Skip to main content")
+    let resp = web.http.page(head, tier, false) { v =>
+        skip_link(mut v)
+        match layout {
+            .App => draw_app_frame(mut v, heading, user, active, body),
+            .Auth => draw_auth_frame(mut v, body),
+            _ => draw_public_frame(mut v, signed_in, active, body),
         }
-        draw_header(signed_in, user, active, nav, auth_enabled, mut v)
-        v.el("main") { v =>
-            v.attr("id", "main")
-            v.attr("class", "container page-shell")
-            v.attr("tabindex", "-1")
-            if show_verify_banner {
-                v.el("div") { v =>
-                    v.attr("class", "alert alert-warning verify-banner")
-                    v.el("span") { v => v.text("Your email address is not verified yet. Verify it to unlock all features.") }
-                    v.el("a") { v =>
-                        v.attr("href", "/verify-email")
-                        v.attr("class", "btn btn-sm btn-secondary")
-                        v.text("Verify email")
-                    }
-                }
+    }
+    if opts.status != 200u16 { resp.status = opts.status }
+    resp
+}
+
+/// A page inside Settings: the shared heading, one tab per `group: "settings"` nav item, and
+/// the section content. `active` is the tab's path.
+pub fn settings_page(title: str, lede: str, user: app.identity.User, active: str, status: u16, body: (mut web.View<()>) -> ()) -> http.Response {
+    settings_page_with(PageOptions { title: title.clone(), active: active.clone(), status }, lede, user, body)
+}
+
+/// settings_page with full page options (for example an external script).
+pub fn settings_page_with(opts: PageOptions, lede: str, user: app.identity.User, body: (mut web.View<()>) -> ()) -> http.Response {
+    let tabs: Vec<NavItem> = []
+    let nav = app.modules.nav(true)
+    for i in 0..nav.len() {
+        if nav[i].group == "settings" { tabs.push(nav[i].clone()) }
+    }
+    let title = opts.title.clone()
+    let active = opts.active.clone()
+    page_with(opts, .Some(user.clone()), { v =>
+        v.el("div") { v =>
+            v.attr("class", "settings")
+            v.el("nav") { v =>
+                v.attr("class", "settings-nav")
+                v.attr("aria-label", "Settings")
+                for i in 0..tabs.len() { draw_nav_link(mut v, tabs[i], active, "settings-link") }
             }
+            v.el("div") { v =>
+                v.attr("class", "settings-body stack")
+                page_header(mut v, title, lede) { _v => }
+                body(mut v)
+            }
+        }
+    })
+}
+
+/// Signed-out account pages: logo, heading, one line of help, then a card with `body`.
+pub fn auth_page(title: str, lede: str, status: u16, body: (mut web.View<()>) -> ()) -> http.Response {
+    auth_page_with(PageOptions { title: title.clone(), layout: .Auth, status }, lede, body)
+}
+
+/// auth_page with full page options (for example an external script).
+pub fn auth_page_with(opts: PageOptions, lede: str, body: (mut web.View<()>) -> ()) -> http.Response {
+    let title = opts.title.clone()
+    page_with(opts, .None, { v =>
+        v.el("div") { v =>
+            v.attr("class", "auth-head")
+            v.el("h1") { v => v.attr("class", "auth-title"); v.text(title.clone()) }
+            if !lede.is_empty() {
+                v.el("p") { v => v.attr("class", "muted"); v.text(lede.clone()) }
+            }
+        }
+        v.el("section") { v =>
+            v.attr("class", "card auth-card")
             body(mut v)
         }
-        draw_footer(mut v)
-    }
+    })
 }
 
-/// Page heading block for module pages. `actions` renders buttons/links on the right.
-/// Use the trailing-closure form: page_header(mut v, "Notes", "Lede") { v => ... }
+/// Page heading with optional lede and actions. Example:
+///   page_header(mut v, "Notes", "Shared with your team.") { v =>
+///       app.ui.link_button(mut v, "/notes/new", "New note", "btn btn-primary")
+///   }
+/// With no actions: page_header(mut v, "Notes", "") { _v => }
 pub fn page_header(mut v: web.View<()>, title: str, lede: str, actions: (mut web.View<()>) -> ()) {
     v.el("header") { v =>
         v.attr("class", "page-header")
         v.el("div") { v =>
             v.attr("class", "page-header-main")
-            v.el("h1") { v =>
-                v.attr("class", "page-title")
-                v.text(title.clone())
-            }
+            v.el("h1") { v => v.attr("class", "page-title"); v.text(title.clone()) }
             if !lede.trim().is_empty() {
-                v.el("p") { v =>
-                    v.attr("class", "page-lede")
-                    v.text(lede.clone())
-                }
+                v.el("p") { v => v.attr("class", "page-lede"); v.text(lede.clone()) }
             }
         }
         v.el("div") { v =>
@@ -121,576 +176,32 @@ pub fn page_header(mut v: web.View<()>, title: str, lede: str, actions: (mut web
     }
 }
 
-/// Labelled text input with inline error, required and aria wiring.
-/// `kind` is the HTML input type: text, email, password, search, tel, url, number, date, ...
-/// Email and name fields get sensible autocomplete/inputmode hints automatically.
-pub fn field(mut v: web.View<()>, label: str, name: str, kind: str, value: str, error: str, required: bool) {
-    let input_type = if kind.trim().is_empty() { "text" } else { kind.trim() }
-    let invalid = !error.is_empty()
-    let hinted = field_hints(input_type, name, label)
-    v.el("div") { v =>
-        v.attr("class", "field")
-        draw_field_label(mut v, label, name, required)
-        v.el("input") { v =>
-            v.attr("id", name.clone())
-            v.attr("name", name.clone())
-            v.attr("type", input_type.clone())
-            if !value.is_empty() { v.attr("value", value.clone()) }
-            if required {
-                v.attr("required", "required")
-                v.attr("aria-required", "true")
-            }
-            if invalid {
-                v.attr("aria-invalid", "true")
-                v.attr("aria-describedby", "${name}-error")
-            }
-            if !hinted.autocomplete.is_empty() { v.attr("autocomplete", hinted.autocomplete.clone()) }
-            if !hinted.inputmode.is_empty() { v.attr("inputmode", hinted.inputmode.clone()) }
-            if hinted.spellcheck_off { v.attr("spellcheck", "false") }
-            if hinted.no_caps { v.attr("autocapitalize", "none") }
+// --- errors --------------------------------------------------------------------------
+
+/// Error page with the status code, a plain message, and a way home.
+pub fn error_page(status: u16, title: str, message: str) -> http.Response {
+    page_with(PageOptions { title: title.clone(), layout: .Auth, status }, .None, { v =>
+        v.el("section") { v =>
+            v.attr("class", "error-page")
+            v.el("p") { v => v.attr("class", "error-code"); v.text("${status}") }
+            v.el("h1") { v => v.attr("class", "page-title"); v.text(title.clone()) }
+            v.el("p") { v => v.attr("class", "page-lede"); v.text(message.clone()) }
+            link_button(mut v, "/", "Back to home", "btn btn-primary")
         }
-        draw_field_error(mut v, name, error)
-    }
+    })
 }
 
-/// Multi-line form field (rows=6) with inline error, required and aria wiring.
-pub fn textarea(mut v: web.View<()>, label: str, name: str, value: str, error: str, required: bool) {
-    let invalid = !error.is_empty()
-    v.el("div") { v =>
-        v.attr("class", "field")
-        draw_field_label(mut v, label, name, required)
-        v.el("textarea") { v =>
-            v.attr("id", name.clone())
-            v.attr("name", name.clone())
-            v.attr("rows", "6")
-            if required {
-                v.attr("required", "required")
-                v.attr("aria-required", "true")
-            }
-            if invalid {
-                v.attr("aria-invalid", "true")
-                v.attr("aria-describedby", "${name}-error")
-            }
-            v.text(value.clone())
-        }
-        draw_field_error(mut v, name, error)
-    }
-}
-
-/// Select field. `options` are (value, label) pairs; the option matching `value` is selected.
-pub fn select_field(mut v: web.View<()>, label: str, name: str, value: str, options: Vec<(str, str)>, error: str, required: bool) {
-    let invalid = !error.is_empty()
-    v.el("div") { v =>
-        v.attr("class", "field")
-        draw_field_label(mut v, label, name, required)
-        v.el("select") { v =>
-            v.attr("id", name.clone())
-            v.attr("name", name.clone())
-            if required {
-                v.attr("required", "required")
-                v.attr("aria-required", "true")
-            }
-            if invalid {
-                v.attr("aria-invalid", "true")
-                v.attr("aria-describedby", "${name}-error")
-            }
-            for i in 0..options.len() {
-                let (opt_value, opt_label) = options[i]
-                v.el("option") { v =>
-                    v.attr("value", opt_value.clone())
-                    if opt_value == value { v.attr("selected", "selected") }
-                    v.text(opt_label.clone())
-                }
-            }
-        }
-        draw_field_error(mut v, name, error)
-    }
-}
-
-/// Inline status slip. `kind`: error | success | info | warning (error/danger -> alert-error).
-/// Empty messages render nothing. Errors get role="alert"; other kinds get role="status".
-pub fn alert(mut v: web.View<()>, kind: str, message: str) {
-    if message.trim().is_empty() { return }
-    let normalized = lower_ascii(kind.trim())
-    let cls = match normalized {
-        "success" => "alert alert-success",
-        "warning" | "warn" => "alert alert-warning",
-        "info" => "alert alert-info",
-        "error" | "danger" | "failed" => "alert alert-error",
-        _ => "alert alert-info",
-    }
-    let role = if cls == "alert alert-error" { "alert" } else { "status" }
-    v.el("div") { v =>
-        v.attr("class", cls)
-        v.attr("role", role)
-        v.text(message.clone())
-    }
-}
-
-/// Primary submit button for the enclosing form.
-pub fn submit(mut v: web.View<()>, label: str) {
-    v.el("button") { v =>
-        v.attr("type", "submit")
-        v.attr("class", "btn btn-primary")
-        v.text(label.clone())
-    }
-}
-
-/// Compact status badge. `tone`: "" | neutral | seal | success | warning | danger | info.
-pub fn badge(mut v: web.View<()>, label: str, tone: str) {
-    if label.trim().is_empty() { return }
-    let t = lower_ascii(tone.trim())
-    let cls = match t {
-        "seal" | "success" | "warning" | "danger" | "info" | "neutral" => "badge badge-${t}",
-        _ => "badge",
-    }
-    v.el("span") { v =>
-        v.attr("class", cls)
-        v.text(label.clone())
-    }
-}
-
-/// Empty-list panel: dashed stamp slot, serif title, optional copy, optional action link.
-/// Pass "" for action_label and action_href to omit the action.
-pub fn empty_state(mut v: web.View<()>, title: str, message: str, action_label: str, action_href: str) {
-    v.el("div") { v =>
-        v.attr("class", "empty-state")
-        v.el("span") { v =>
-            v.attr("class", "empty-mark")
-            v.attr("aria-hidden", "true")
-        }
-        if !title.trim().is_empty() {
-            v.el("p") { v =>
-                v.attr("class", "empty-title")
-                v.text(title.clone())
-            }
-        }
-        if !message.trim().is_empty() {
-            v.el("p") { v =>
-                v.attr("class", "empty-copy")
-                v.text(message.clone())
-            }
-        }
-        if !action_label.trim().is_empty() && !action_href.trim().is_empty() {
-            v.el("a") { v =>
-                v.attr("class", "btn btn-secondary")
-                v.attr("href", action_href.clone())
-                v.text(action_label.clone())
-            }
-        }
-    }
-}
-
-/// Ledger pagination. `current` and `total` are 1-based page counts; renders nothing when
-/// total <= 1. `base_path` may already contain a query string; `page=N` is appended with
-/// ? or &. Example: pagination(mut v, 2, 5, "/notes?q=ledger")
-pub fn pagination(mut v: web.View<()>, current: u64, total: u64, base_path: str) {
-    if total <= 1u64 { return }
-    let cur = if current < 1u64 { 1u64 } else if current > total { total } else { current }
-    let sep = page_query_sep(base_path)
-    v.el("nav") { v =>
-        v.attr("class", "pagination")
-        v.attr("aria-label", "Pagination")
-        if cur > 1u64 {
-            v.el("a") { v =>
-                v.attr("class", "page-link page-prev")
-                v.attr("href", "${base_path}${sep}page=${cur - 1u64}")
-                v.attr("rel", "prev")
-                v.text("Previous")
-            }
-        } else {
-            v.el("span") { v =>
-                v.attr("class", "page-link page-prev is-disabled")
-                v.attr("aria-disabled", "true")
-                v.text("Previous")
-            }
-        }
-        v.el("span") { v =>
-            v.attr("class", "page-status")
-            v.text("Page ${cur} of ${total}")
-        }
-        if cur < total {
-            v.el("a") { v =>
-                v.attr("class", "page-link page-next")
-                v.attr("href", "${base_path}${sep}page=${cur + 1u64}")
-                v.attr("rel", "next")
-                v.text("Next")
-            }
-        } else {
-            v.el("span") { v =>
-                v.attr("class", "page-link page-next is-disabled")
-                v.attr("aria-disabled", "true")
-                v.text("Next")
-            }
-        }
-    }
-}
-
-/// Hidden form input for ids, return paths and similar values. No CSRF token is required:
-/// Blood validates Origin / Sec-Fetch-Site on POST (see the CSRF note at the top).
-pub fn hidden(mut v: web.View<()>, name: str, value: str) {
-    v.el("input") { v =>
-        v.attr("type", "hidden")
-        v.attr("name", name.clone())
-        v.attr("value", value.clone())
-    }
-}
-
-/// Renders the branded error page for a denied authorization Decision. Use with Gate.authorize:
+/// Error page for a denied authorization Decision:
 ///   let decision = gate.authorize(actor, app.authz.UPDATE, resource)
 ///   if !decision.allowed { return app.ui.denied(decision, "Only the owner can update this.") }
 pub fn denied(decision: app.authz.Decision, fallback: str) -> http.Response {
-    if decision.status == 404u16 {
-        error_page(404u16, "Not found", fallback)
-    } else if decision.status == 403u16 {
-        error_page(403u16, "Forbidden", fallback)
-    } else {
-        error_page(decision.status, "Not allowed", fallback)
+    match decision.status {
+        404u16 => not_found(fallback),
+        403u16 => forbidden(fallback),
+        other => error_page(other, "Not allowed", fallback),
     }
 }
 
-pub fn forbidden(message: str) -> http.Response {
-    error_page(403u16, "Forbidden", message)
-}
+pub fn forbidden(message: str) -> http.Response { error_page(403u16, "Forbidden", message) }
 
-pub fn not_found(message: str) -> http.Response {
-    error_page(404u16, "Not found", message)
-}
-
-/// Standalone error document (Tier Static) with a seal stamp, title, message and a way home.
-/// `status` is sent as the HTTP status code; safe for 403/404/500 responses.
-pub fn error_page(status: u16, title: str, message: str) -> http.Response {
-    let page_title = "${title} · Herman Blood Starter"
-    let page_description = "Error ${status} — ${title}"
-    let head = web.Head {
-        title: page_title.clone(),
-        description: page_description.clone(),
-        color_scheme: "light dark",
-        styles: ["/assets/app.css"],
-        more: theme_metas(),
-    }
-    let bytes = web.page_bytes(head) { v =>
-        v.el("a") { v =>
-            v.attr("class", "skip-link")
-            v.attr("href", "#main")
-            v.text("Skip to main content")
-        }
-        v.el("header") { v =>
-            v.attr("class", "site-header")
-            v.el("div") { v =>
-                v.attr("class", "container header-inner")
-                draw_brand(mut v)
-            }
-        }
-        v.el("main") { v =>
-            v.attr("id", "main")
-            v.attr("class", "container page-shell error-shell")
-            v.attr("tabindex", "-1")
-            v.el("section") { v =>
-                v.attr("class", "error-card")
-                v.el("div") { v =>
-                    v.attr("class", "error-seal")
-                    v.attr("aria-hidden", "true")
-                    v.el("span") { v => v.attr("class", "error-code"); v.text("${status}") }
-                    v.el("span") { v => v.attr("class", "error-label"); v.text("Error") }
-                }
-                v.el("p") { v => v.attr("class", "eyebrow"); v.text("Herman Blood Starter") }
-                v.el("h1") { v => v.attr("class", "page-title"); v.text(title.clone()) }
-                v.el("p") { v => v.attr("class", "page-lede"); v.text(message.clone()) }
-                v.el("div") { v =>
-                    v.attr("class", "row")
-                    v.el("a") { v =>
-                        v.attr("href", "/")
-                        v.attr("class", "btn btn-primary")
-                        v.text("Back to home")
-                    }
-                }
-            }
-        }
-        draw_footer(mut v)
-    }
-    let markup = std.text.from_utf8_lossy(bytes.view_of())
-    web.http.html_response(status, markup, .Static, false)
-}
-
-// ── Private building blocks ──────────────────────────────────────────────────────────
-
-priv struct FieldHints {
-    autocomplete: str
-    inputmode: str
-    spellcheck_off: bool
-    no_caps: bool
-}
-
-priv fn field_hints(input_type: str, name: str, label: str) -> FieldHints {
-    let n = lower_ascii(name.trim())
-    let t = lower_ascii(input_type.trim())
-    let l = lower_ascii(label.trim())
-    if t == "email" || n == "email" {
-        return FieldHints { autocomplete: "email", inputmode: "email", spellcheck_off: true, no_caps: true }
-    }
-    if n == "name" || n == "full_name" || n == "display_name" {
-        return FieldHints { autocomplete: "name", inputmode: "", spellcheck_off: false, no_caps: false }
-    }
-    if t == "password" {
-        let fresh = l.contains("new") || l.contains("confirm") || l.contains("choose") || l.contains("create") || n.contains("new") || n.contains("confirm")
-        return FieldHints {
-            autocomplete: if fresh { "new-password" } else { "current-password" },
-            inputmode: "",
-            spellcheck_off: false,
-            no_caps: false,
-        }
-    }
-    if t == "tel" {
-        return FieldHints { autocomplete: "tel", inputmode: "tel", spellcheck_off: false, no_caps: false }
-    }
-    if t == "url" {
-        return FieldHints { autocomplete: "url", inputmode: "url", spellcheck_off: true, no_caps: true }
-    }
-    if n == "username" {
-        return FieldHints { autocomplete: "username", inputmode: "", spellcheck_off: true, no_caps: true }
-    }
-    FieldHints { autocomplete: "", inputmode: "", spellcheck_off: false, no_caps: false }
-}
-
-priv fn draw_field_label(mut v: web.View<()>, label: str, name: str, required: bool) {
-    v.el("label") { v =>
-        v.attr("for", name.clone())
-        v.attr("class", "field-label")
-        v.text(label.clone())
-        if required {
-            v.el("span") { v =>
-                v.attr("class", "field-required")
-                v.attr("aria-hidden", "true")
-                v.text("*")
-            }
-        }
-    }
-}
-
-priv fn draw_field_error(mut v: web.View<()>, name: str, error: str) {
-    if error.trim().is_empty() { return }
-    v.el("p") { v =>
-        v.attr("class", "error-text")
-        v.attr("id", "${name}-error")
-        v.attr("role", "alert")
-        v.text(error.clone())
-    }
-}
-
-priv fn draw_header(signed_in: bool, user: Option<app.identity.User>, active: str, nav: Vec<NavItem>, auth_enabled: bool, mut v: web.View<()>) {
-    v.el("header") { v =>
-        v.attr("class", "site-header")
-        v.el("div") { v =>
-            v.attr("class", "container header-inner")
-            draw_brand(mut v)
-            if nav.len() > 0u64 {
-                v.el("nav") { v =>
-                    v.attr("class", "site-nav")
-                    v.attr("aria-label", "Primary")
-                    for i in 0..nav.len() {
-                        let item = nav[i]
-                        draw_nav_link(item, active, mut v)
-                    }
-                }
-            }
-            draw_auth_area(signed_in, user, auth_enabled, mut v)
-        }
-    }
-}
-
-priv fn draw_brand(mut v: web.View<()>) {
-    v.el("a") { v =>
-        v.attr("class", "brand")
-        v.attr("href", "/")
-        v.attr("aria-label", "Herman Blood Starter — home")
-        draw_brand_mark(mut v)
-        v.el("span") { v =>
-            v.attr("class", "brand-text")
-            v.el("span") { v => v.attr("class", "brand-name"); v.text("Herman") }
-            v.el("span") { v => v.attr("class", "brand-sub"); v.text("Blood Starter") }
-        }
-    }
-}
-
-priv fn draw_brand_mark(mut v: web.View<()>) {
-    v.el("svg") { v =>
-        v.attr("class", "brand-mark")
-        v.attr("viewBox", "0 0 32 32")
-        v.attr("width", "32")
-        v.attr("height", "32")
-        v.attr("aria-hidden", "true")
-        v.attr("focusable", "false")
-        v.el("circle") { v =>
-            v.attr("cx", "16")
-            v.attr("cy", "16")
-            v.attr("r", "14.25")
-            v.attr("fill", "none")
-            v.attr("stroke", "currentColor")
-            v.attr("stroke-width", "1.5")
-        }
-        v.el("circle") { v =>
-            v.attr("cx", "16")
-            v.attr("cy", "16")
-            v.attr("r", "11")
-            v.attr("fill", "none")
-            v.attr("stroke", "currentColor")
-            v.attr("stroke-width", "0.75")
-            v.attr("stroke-dasharray", "1.6 2.4")
-        }
-        v.el("path") { v =>
-            v.attr("d", "M16 8.2 L17.75 14.25 L23.8 16 L17.75 17.75 L16 23.8 L14.25 17.75 L8.2 16 L14.25 14.25 Z")
-            v.attr("fill", "currentColor")
-        }
-    }
-}
-
-priv fn nav_is_active(path: str, active: str) -> bool {
-    if active.is_empty() { return false }
-    if active == path { return true }
-    if path != "/" && active.starts_with("${path}/") { return true }
-    false
-}
-
-priv fn draw_nav_link(item: NavItem, active: str, mut v: web.View<()>) {
-    let is_active = nav_is_active(item.path.clone(), active)
-    v.el("a") { v =>
-        if is_active {
-            v.attr("class", "nav-link is-active")
-            v.attr("aria-current", "page")
-        } else {
-            v.attr("class", "nav-link")
-        }
-        v.attr("href", item.path.clone())
-        if !item.icon.trim().is_empty() {
-            v.el("span") { v =>
-                v.attr("class", "nav-icon")
-                v.attr("aria-hidden", "true")
-                v.text(item.icon.clone())
-            }
-        }
-        v.el("span") { v =>
-            v.attr("class", "nav-label")
-            v.text(item.title.clone())
-        }
-    }
-}
-
-priv fn draw_auth_area(signed_in: bool, user: Option<app.identity.User>, auth_enabled: bool, mut v: web.View<()>) {
-    if signed_in {
-        match user {
-            .Some(u) => {
-                v.el("div") { v =>
-                    v.attr("class", "auth-area")
-                    v.el("div") { v =>
-                        v.attr("class", "user-chip")
-                        draw_user_icon(mut v)
-                        v.el("span") { v =>
-                            v.attr("class", "user-ident")
-                            v.el("span") { v =>
-                                v.attr("class", "user-name")
-                                if u.name.trim().is_empty() {
-                                    v.text(u.email.clone())
-                                } else {
-                                    v.text(u.name.clone())
-                                }
-                            }
-                            if !u.name.trim().is_empty() && !u.email.trim().is_empty() {
-                                v.el("span") { v =>
-                                    v.attr("class", "user-email")
-                                    v.text(u.email.clone())
-                                }
-                            }
-                        }
-                    }
-                    if auth_enabled {
-                        v.el("form") { v =>
-                            v.attr("class", "inline-form")
-                            v.attr("action", "/logout")
-                            v.attr("method", "post")
-                            v.el("button") { v =>
-                                v.attr("type", "submit")
-                                v.attr("class", "btn btn-secondary btn-sm")
-                                v.text("Sign out")
-                            }
-                        }
-                    }
-                }
-            },
-            .None => (),
-        }
-    } else if auth_enabled {
-        v.el("div") { v =>
-            v.attr("class", "auth-area")
-            v.el("a") { v =>
-                v.attr("href", "/login")
-                v.attr("class", "btn btn-secondary btn-sm")
-                v.text("Sign in")
-            }
-            v.el("a") { v =>
-                v.attr("href", "/register")
-                v.attr("class", "btn btn-primary btn-sm")
-                v.text("Create account")
-            }
-        }
-    }
-}
-
-priv fn draw_user_icon(mut v: web.View<()>) {
-    v.el("span") { v =>
-        v.attr("class", "user-avatar")
-        v.attr("aria-hidden", "true")
-        v.el("svg") { v =>
-            v.attr("viewBox", "0 0 24 24")
-            v.attr("width", "16")
-            v.attr("height", "16")
-            v.attr("fill", "none")
-            v.attr("stroke", "currentColor")
-            v.attr("stroke-width", "1.8")
-            v.attr("stroke-linecap", "round")
-            v.attr("stroke-linejoin", "round")
-            v.el("circle") { v => v.attr("cx", "12"); v.attr("cy", "8"); v.attr("r", "3.4") }
-            v.el("path") { v => v.attr("d", "M5 20c0-3.7 3.1-6.2 7-6.2s7 2.5 7 6.2") }
-        }
-    }
-}
-
-priv fn draw_footer(mut v: web.View<()>) {
-    v.el("footer") { v =>
-        v.attr("class", "site-footer")
-        v.el("div") { v =>
-            v.attr("class", "container footer-inner")
-            v.el("p") { v =>
-                v.attr("class", "footer-brand")
-                v.text("Herman · Blood Starter")
-            }
-            v.el("p") { v =>
-                v.attr("class", "footer-note")
-                v.text("Built with Blood. Server-rendered; no client script required.")
-            }
-        }
-    }
-}
-
-priv fn page_query_sep(base_path: str) -> str {
-    let base = base_path.trim()
-    if base.is_empty() { return "?" }
-    if base.ends_with("?") || base.ends_with("&") { return "" }
-    if base.contains("?") { return "&" }
-    "?"
-}
-
-priv fn theme_metas() -> Vec<web.Head.Tag> {
-    [
-        web.Head.Tag.meta("theme-color", "#f0eee6").attr("media", "(prefers-color-scheme: light)"),
-        web.Head.Tag.meta("theme-color", "#14161d").attr("media", "(prefers-color-scheme: dark)"),
-    ]
-}
-
-priv fn lower_ascii(s: str) -> str {
-    let out: Vec<u8> = []
-    for i in 0..s.len() {
-        out.push_byte(web.to_lower_ascii(s.byte(i)))
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
+pub fn not_found(message: str) -> http.Response { error_page(404u16, "Not found", message) }

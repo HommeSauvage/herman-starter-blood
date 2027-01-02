@@ -1,11 +1,5 @@
-/// Posts pages: public blog index/detail with per-page SEO head, author manage table, and
-/// create/edit forms.
-///
-/// Public pages render through a local `public_page` shell that mirrors the starter's
-/// `app.ui.page` chrome (same CSS classes and nav/auth markup) so they can carry a post-specific
-/// title, meta description, canonical URL, and Open Graph tags that `app.ui.page` does not
-/// accept. Author pages use `app.ui.page` directly. Markdown bodies render only through
-/// `render_markdown` (v.el/v.text, never raw HTML).
+/// Posts pages: the public blog, the author's table, and the create and edit forms. Markdown is
+/// rendered only through `render_markdown`, which never emits raw HTML.
 namespace app.modules.posts
 
 /// Formats a millisecond timestamp as UTC RFC 3339 for metadata.
@@ -33,20 +27,6 @@ priv fn canonical_url(path: str) -> str needs { app.config.AppConfig } {
     if base.is_empty() { path.clone() } else { "${base}${path}" }
 }
 
-priv fn active_nav(path: str, active: str) -> bool {
-    if active.is_empty() { return false }
-    if active == path { return true }
-    if path != "/" && active.starts_with("${path}/") { return true }
-    false
-}
-
-priv fn theme_metas() -> Vec<web.Head.Tag> {
-    [
-        web.Head.Tag.meta("theme-color", "#f0eee6").attr("media", "(prefers-color-scheme: light)"),
-        web.Head.Tag.meta("theme-color", "#14161d").attr("media", "(prefers-color-scheme: dark)"),
-    ]
-}
-
 priv fn notice_message(code: str) -> str {
     match code {
         "created" => "Post created.",
@@ -56,235 +36,26 @@ priv fn notice_message(code: str) -> str {
     }
 }
 
-// --- public layout (mirrors app.ui.page chrome, custom web.Head) -----------------------
-
-priv fn draw_brand(mut v: web.View<()>) {
-    v.el("a") { v =>
-        v.attr("class", "brand")
-        v.attr("href", "/")
-        v.attr("aria-label", "Herman Blood Starter — home")
-        v.el("svg") { v =>
-            v.attr("class", "brand-mark")
-            v.attr("viewBox", "0 0 32 32")
-            v.attr("width", "32")
-            v.attr("height", "32")
-            v.attr("aria-hidden", "true")
-            v.attr("focusable", "false")
-            v.el("circle") { v =>
-                v.attr("cx", "16")
-                v.attr("cy", "16")
-                v.attr("r", "14.25")
-                v.attr("fill", "none")
-                v.attr("stroke", "currentColor")
-                v.attr("stroke-width", "1.5")
-            }
-            v.el("circle") { v =>
-                v.attr("cx", "16")
-                v.attr("cy", "16")
-                v.attr("r", "11")
-                v.attr("fill", "none")
-                v.attr("stroke", "currentColor")
-                v.attr("stroke-width", "0.75")
-                v.attr("stroke-dasharray", "1.6 2.4")
-            }
-            v.el("path") { v =>
-                v.attr("d", "M16 8.2 L17.75 14.25 L23.8 16 L17.75 17.75 L16 23.8 L14.25 17.75 L8.2 16 L14.25 14.25 Z")
-                v.attr("fill", "currentColor")
-            }
-        }
-        v.el("span") { v =>
-            v.attr("class", "brand-text")
-            v.el("span") { v => v.attr("class", "brand-name"); v.text("Herman") }
-            v.el("span") { v => v.attr("class", "brand-sub"); v.text("Blood Starter") }
-        }
-    }
-}
-
-priv fn draw_user_icon(mut v: web.View<()>) {
-    v.el("span") { v =>
-        v.attr("class", "user-avatar")
-        v.attr("aria-hidden", "true")
-        v.el("svg") { v =>
-            v.attr("viewBox", "0 0 24 24")
-            v.attr("width", "16")
-            v.attr("height", "16")
-            v.attr("fill", "none")
-            v.attr("stroke", "currentColor")
-            v.attr("stroke-width", "1.8")
-            v.attr("stroke-linecap", "round")
-            v.attr("stroke-linejoin", "round")
-            v.el("circle") { v => v.attr("cx", "12"); v.attr("cy", "8"); v.attr("r", "3.4") }
-            v.el("path") { v => v.attr("d", "M5 20c0-3.7 3.1-6.2 7-6.2s7 2.5 7 6.2") }
-        }
-    }
-}
-
-priv fn draw_nav_link(item: app.ui.NavItem, active: str, mut v: web.View<()>) {
-    let is_active = active_nav(item.path.clone(), active)
-    v.el("a") { v =>
-        if is_active {
-            v.attr("class", "nav-link is-active")
-            v.attr("aria-current", "page")
-        } else {
-            v.attr("class", "nav-link")
-        }
-        v.attr("href", item.path.clone())
-        if !item.icon.trim().is_empty() {
-            v.el("span") { v =>
-                v.attr("class", "nav-icon")
-                v.attr("aria-hidden", "true")
-                v.text(item.icon.clone())
-            }
-        }
-        v.el("span") { v =>
-            v.attr("class", "nav-label")
-            v.text(item.title.clone())
-        }
-    }
-}
-
-priv fn draw_auth_area(signed_in: bool, user: Option<app.identity.User>, auth_enabled: bool, mut v: web.View<()>) {
-    if signed_in {
-        match user {
-            .Some(u) => {
-                v.el("div") { v =>
-                    v.attr("class", "auth-area")
-                    v.el("div") { v =>
-                        v.attr("class", "user-chip")
-                        draw_user_icon(mut v)
-                        v.el("span") { v =>
-                            v.attr("class", "user-ident")
-                            v.el("span") { v =>
-                                v.attr("class", "user-name")
-                                if u.name.trim().is_empty() {
-                                    v.text(u.email.clone())
-                                } else {
-                                    v.text(u.name.clone())
-                                }
-                            }
-                            if !u.name.trim().is_empty() && !u.email.trim().is_empty() {
-                                v.el("span") { v =>
-                                    v.attr("class", "user-email")
-                                    v.text(u.email.clone())
-                                }
-                            }
-                        }
-                    }
-                    if auth_enabled {
-                        v.el("form") { v =>
-                            v.attr("class", "inline-form")
-                            v.attr("action", "/logout")
-                            v.attr("method", "post")
-                            v.el("button") { v =>
-                                v.attr("type", "submit")
-                                v.attr("class", "btn btn-secondary btn-sm")
-                                v.text("Sign out")
-                            }
-                        }
-                    }
-                }
-            },
-            .None => (),
-        }
-    } else if auth_enabled {
-        v.el("div") { v =>
-            v.attr("class", "auth-area")
-            v.el("a") { v => v.attr("href", "/login"); v.attr("class", "btn btn-secondary btn-sm"); v.text("Sign in") }
-            v.el("a") { v => v.attr("href", "/register"); v.attr("class", "btn btn-primary btn-sm"); v.text("Create account") }
-        }
-    }
-}
-
-priv fn draw_public_header(mut v: web.View<()>, signed_in: bool, user: Option<app.identity.User>, active: str) {
-    let nav = app.modules.nav(signed_in)
-    let auth_enabled = app.modules.AUTH_ENABLED
-    v.el("header") { v =>
-        v.attr("class", "site-header")
-        v.el("div") { v =>
-            v.attr("class", "container header-inner")
-            draw_brand(mut v)
-            if nav.len() > 0u64 {
-                v.el("nav") { v =>
-                    v.attr("class", "site-nav")
-                    v.attr("aria-label", "Primary")
-                    for i in 0..nav.len() {
-                        let item = nav[i]
-                        draw_nav_link(item, active, mut v)
-                    }
-                }
-            }
-            draw_auth_area(signed_in, user, auth_enabled, mut v)
-        }
-    }
-}
-
-priv fn draw_public_footer(mut v: web.View<()>) {
-    v.el("footer") { v =>
-        v.attr("class", "site-footer")
-        v.el("div") { v =>
-            v.attr("class", "container footer-inner")
-            v.el("p") { v => v.attr("class", "footer-brand"); v.text("Herman · Blood Starter") }
-            v.el("p") { v => v.attr("class", "footer-note"); v.text("Built with Blood. Server-rendered; no client script required.") }
-        }
-    }
-}
-
-/// Full public document with a post-specific title, description, canonical URL, and social
-/// tags. Chrome mirrors app.ui.page so public posts match the rest of the starter.
-priv fn public_page(title: str, description: str, canonical: str, og_type: str, user: Option<app.identity.User>, active: str, body: (mut web.View<()>) -> ()) -> http.Response needs { app.config.AppConfig } {
-    let signed_in = user is .Some(_)
-    let app_name = app.config.AppConfig.app_name()
-    let head = web.Head {
-        title: title.clone(),
-        description: description.clone(),
-        canonical: canonical.clone(),
-        color_scheme: "light dark",
-        styles: ["/assets/app.css"],
-        social: web.Social { card: .Summary, site_name: app_name.clone(), og_type: og_type.clone() },
-        more: theme_metas(),
-    }
-    web.http.page(head, .Static, false) { v =>
-        v.el("a") { v =>
-            v.attr("class", "skip-link")
-            v.attr("href", "#main")
-            v.text("Skip to main content")
-        }
-        draw_public_header(mut v, signed_in, user, active)
-        v.el("main") { v =>
-            v.attr("id", "main")
-            v.attr("class", "container page-shell")
-            v.attr("tabindex", "-1")
-            body(mut v)
-        }
-        draw_public_footer(mut v)
-    }
+/// Public page with its own description, canonical URL, and social tags.
+priv fn public_page(title: str, description: str, canonical: str, og_type: str, user: Option<app.identity.User>, body: (mut web.View<()>) -> ()) -> http.Response {
+    let opts = app.ui.PageOptions { title: title.clone(), description: description.clone(), canonical: canonical.clone(), og_type: og_type.clone(), active: "/posts", layout: .Public }
+    app.ui.page_with(opts, user, body)
 }
 
 // --- public pages ----------------------------------------------------------------------
 
 /// GET /posts: published posts newest first, card grid, pagination, empty state, SEO head.
-priv fn page_public_index(user: Option<app.identity.User>, posts: Vec<Post>, page: u64, total_pages: u64) -> http.Response needs { app.config.AppConfig } {
+priv fn page_public_index(user: Option<app.identity.User>, posts: Vec<PostCard>, page: u64, total_pages: u64) -> http.Response needs { app.config.AppConfig } {
     let app_name = app.config.AppConfig.app_name()
-    let seo_title = "Posts · ${app_name}"
     let description = "Guides, release notes, and lessons from the ${app_name} team."
     let path = if page > 1u64 { "/posts?page=${page}" } else { "/posts".clone() }
     let canonical = canonical_url(path)
     let signed_in = user is .Some(_)
-    public_page(seo_title, description.clone(), canonical, "website", user, "/posts/manage", { v =>
-        v.el("header") { v =>
-            v.attr("class", "page-header")
-            v.el("div") { v =>
-                v.attr("class", "page-header-main")
-                v.el("p") { v => v.attr("class", "eyebrow"); v.text("BLOG") }
-                v.el("h1") { v => v.attr("class", "page-title"); v.text("Posts") }
-                v.el("p") { v => v.attr("class", "page-lede"); v.text(description.clone()) }
-            }
-            v.el("div") { v =>
-                v.attr("class", "page-header-actions")
-                if signed_in {
-                    v.el("a") { v => v.attr("href", "/posts/new"); v.attr("class", "btn btn-primary"); v.text("New post") }
-                    v.el("a") { v => v.attr("href", "/posts/manage"); v.attr("class", "btn btn-secondary"); v.text("Manage posts") }
-                }
+    public_page("Blog", description, canonical, "website", user, { v =>
+        app.ui.page_header(mut v, "Blog", description) { v =>
+            if signed_in {
+                app.ui.link_button(mut v, "/posts/manage", "Manage posts", "btn btn-secondary")
+                app.ui.link_button(mut v, "/posts/new", "New post", "btn btn-primary")
             }
         }
         if posts.is_empty() {
@@ -299,7 +70,7 @@ priv fn page_public_index(user: Option<app.identity.User>, posts: Vec<Post>, pag
                 for k in 0..posts.len() {
                     let slug = posts[k].slug.clone()
                     let title = posts[k].title.clone()
-                    let summary = card_summary(posts[k].excerpt.clone(), posts[k].body.clone())
+                    let summary = card_summary(posts[k].excerpt, posts[k].body)
                     let date = format_date(posts[k].published_at_ms)
                     let full = format_time(posts[k].published_at_ms)
                     v.el("a") { v =>
@@ -319,7 +90,6 @@ priv fn page_public_index(user: Option<app.identity.User>, posts: Vec<Post>, pag
                         if !summary.is_empty() {
                             v.el("p") { v => v.attr("class", "muted"); v.text(summary.clone()) }
                         }
-                        v.el("p") { v => v.attr("class", "meta"); v.text("Read post →") }
                     }
                 }
             }
@@ -332,8 +102,7 @@ priv fn page_public_index(user: Option<app.identity.User>, posts: Vec<Post>, pag
 priv fn page_public_detail(user: Option<app.identity.User>, post: Post, author_name: str) -> http.Response needs { app.config.AppConfig } {
     let app_name = app.config.AppConfig.app_name()
     let title = post.title.clone()
-    let seo_title = "${title} · ${app_name}"
-    let description = meta_description(post.excerpt.clone(), post.body.clone(), title.clone(), app_name.clone())
+    let description = meta_description(post.excerpt, post.body, title, app_name)
     let canonical = canonical_url("/posts/${post.slug}")
     let excerpt = post.excerpt.trim().clone()
     let date = format_date(post.published_at_ms)
@@ -342,220 +111,100 @@ priv fn page_public_detail(user: Option<app.identity.User>, post: Post, author_n
     let author_display = if author.is_empty() { "Unknown author".clone() } else { author.clone() }
     let owner_edit = if user is .Some(u) { u.id == post.user_id } else { false }
     let edit_href = "/posts/${post.id}/edit"
-    public_page(seo_title, description, canonical, "article", user, "/posts/manage", { v =>
-        v.el("div") { v =>
-            v.attr("class", "medium")
-            v.el("div") { v =>
-                v.attr("class", "stack")
-                v.el("div") { v =>
-                    v.attr("class", "row")
-                    v.el("a") { v => v.attr("href", "/posts"); v.attr("class", "btn btn-ghost btn-sm"); v.text("← All posts") }
-                    if owner_edit {
-                        v.el("a") { v => v.attr("href", edit_href.clone()); v.attr("class", "btn btn-secondary btn-sm"); v.text("Edit post") }
-                    }
-                }
-                v.el("article") { v =>
-                    v.attr("class", "card")
-                    v.el("header") { v =>
-                        v.el("p") { v => v.attr("class", "eyebrow"); v.text("BLOG POST") }
-                        v.el("h1") { v => v.attr("class", "page-title"); v.text(title.clone()) }
-                        if !excerpt.is_empty() {
-                            v.el("p") { v => v.attr("class", "page-lede"); v.text(excerpt.clone()) }
-                        }
-                        v.el("p") { v =>
-                            v.attr("class", "meta")
-                            v.text("By ${author_display} · ")
-                            v.el("time") { v =>
-                                v.attr("datetime", full.clone())
-                                v.text(date.clone())
-                            }
-                        }
-                    }
-                    render_markdown(mut v, post.body.clone())
-                }
+    public_page(title, description, canonical, "article", user, { v =>
+        v.el("article") { v =>
+            v.attr("class", "prose medium")
+            app.ui.breadcrumb(mut v, [("/posts", "Blog"), ("", title.clone())])
+            v.el("h1") { v => v.text(title.clone()) }
+            if !excerpt.is_empty() { v.el("p") { v => v.attr("class", "page-lede"); v.text(excerpt.clone()) } }
+            v.el("p") { v =>
+                v.attr("class", "meta")
+                v.text("By ${author_display}, ")
+                v.el("time") { v => v.attr("datetime", full.clone()); v.text(date.clone()) }
             }
+            if owner_edit { v.el("p") { v => app.ui.link_button(mut v, edit_href, "Edit post", "btn btn-secondary btn-sm") } }
+            render_markdown(mut v, post.body)
         }
     })
 }
 
 // --- author pages ----------------------------------------------------------------------
 
-/// GET /posts/manage: the signed-in author's drafts and published posts with status badges.
-priv fn page_manage(move user: app.identity.User, posts: Vec<Post>, notice: str) -> http.Response {
-    let notice_msg = notice_message(notice)
-    let gate = app.modules.gate()
-    let actor = app.authz.Actor.from_user(user.clone())
-    let can_edit: Vec<bool> = []
-    let can_delete: Vec<bool> = []
-    for k in 0..posts.len() {
-        let resource = post_resource(posts[k].clone())
-        can_edit.push(gate.can(actor.clone(), app.authz.UPDATE, resource.clone()))
-        can_delete.push(gate.can(actor.clone(), app.authz.DELETE, resource))
-    }
-    app.ui.page("Manage posts", .Some(user), "/posts/manage", { v =>
-        app.ui.page_header(mut v, "Manage posts", "Drafts and published posts you have written.") { v =>
-            v.el("a") { v => v.attr("href", "/posts/new"); v.attr("class", "btn btn-primary"); v.text("New post") }
-            v.el("a") { v => v.attr("href", "/posts"); v.attr("class", "btn btn-secondary"); v.text("View blog") }
+/// GET /posts/manage: the signed-in author's drafts and published posts.
+priv fn page_manage(move user: app.identity.User, posts: Vec<PostSummary>, page: u64, total_pages: u64, notice: str) -> http.Response needs { std.sys.Clock } {
+    let now = app.identity.now_ms()
+    app.ui.page("Posts", .Some(user), "/posts/manage", { v =>
+        app.ui.page_header(mut v, "Posts", "Drafts and published posts you have written.") { v =>
+            app.ui.link_button(mut v, "/posts", "View blog", "btn btn-secondary")
+            app.ui.link_button(mut v, "/posts/new", "New post", "btn btn-primary")
         }
-        app.ui.alert(mut v, "success", notice_msg.clone())
+        app.ui.alert(mut v, "success", notice_message(notice))
         if posts.is_empty() {
             app.ui.empty_state(mut v, "No posts yet", "Write a draft, then publish it when you are ready.", "Write your first post", "/posts/new")
-        } else {
-            v.el("div") { v =>
-                v.attr("class", "card card-flush")
-                v.el("div") { v =>
-                    v.attr("class", "table-wrap table-stack")
-                    v.el("table") { v =>
-                        v.attr("class", "table")
-                        v.el("thead") { v =>
-                            v.el("tr") { v =>
-                                v.el("th") { v => v.text("Post") }
-                                v.el("th") { v => v.text("Status") }
-                                v.el("th") { v => v.text("Updated") }
-                                v.el("th") { v => v.attr("class", "actions"); v.text("Actions") }
-                            }
-                        }
-                        v.el("tbody") { v =>
-                            for k in 0..posts.len() {
-                                let id = posts[k].id.clone()
-                                let title = posts[k].title.clone()
-                                let slug = posts[k].slug.clone()
-                                let published = posts[k].status == STATUS_PUBLISHED && posts[k].published_at_ms > 0i64
-                                let status_label = if published { "Published".clone() } else { "Draft".clone() }
-                                let tone = if published { "success".clone() } else { "neutral".clone() }
-                                let updated = format_time(posts[k].updated_at_ms)
-                                v.el("tr") { v =>
-                                    v.el("td") { v =>
-                                        v.attr("data-label", "Post")
-                                        v.el("a") { v =>
-                                            v.attr("href", "/posts/${id}/edit")
-                                            v.text(title.clone())
-                                        }
-                                        v.el("p") { v =>
-                                            v.attr("class", "meta")
-                                            v.text("/posts/${slug}")
-                                        }
-                                    }
-                                    v.el("td") { v =>
-                                        v.attr("data-label", "Status")
-                                        app.ui.badge(mut v, status_label.clone(), tone.clone())
-                                    }
-                                    v.el("td") { v =>
-                                        v.attr("data-label", "Updated")
-                                        v.el("time") { v =>
-                                            v.attr("datetime", updated.clone())
-                                            v.text(updated.clone())
-                                        }
-                                    }
-                                    v.el("td") { v =>
-                                        v.attr("class", "actions")
-                                        v.attr("data-label", "Actions")
-                                        if can_edit[k] {
-                                            v.el("a") { v => v.attr("href", "/posts/${id}/edit"); v.attr("class", "btn btn-secondary btn-sm"); v.text("Edit") }
-                                        }
-                                        if published {
-                                            v.el("a") { v => v.attr("href", "/posts/${slug}"); v.attr("class", "btn btn-ghost btn-sm"); v.text("View") }
-                                        }
-                                        if can_delete[k] {
-                                            v.el("a") { v => v.attr("href", "/posts/${id}/delete"); v.attr("class", "btn btn-danger btn-sm"); v.text("Delete") }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    })
-}
-
-/// GET /posts/{id}/delete: server-rendered confirmation before deleting a post.
-priv fn page_confirm_delete(move user: app.identity.User, post: Post, error: str) -> http.Response {
-    let post_id = post.id.clone()
-    let title = post.title.clone()
-    let slug = post.slug.clone()
-    app.ui.page("Delete post", .Some(user), "/posts/manage", { v =>
-        app.ui.page_header(mut v, "Delete post", "This permanently removes the post and its public URL.") { _v => }
-        app.ui.alert(mut v, "error", error)
-        v.el("section") { v =>
-            v.attr("class", "card medium")
-            v.el("p") { v => v.attr("class", "eyebrow"); v.text("CONFIRM DELETION") }
-            v.el("h2") { v => v.attr("class", "card-title"); v.text(title.clone()) }
-            v.el("p") { v => v.attr("class", "meta"); v.text("/posts/${slug}") }
-            v.el("p") { v => v.text("Deleting a post cannot be undone. Its public page will return 404 immediately. Drafts and published posts are both removed.") }
-            v.el("form") { v =>
-                v.attr("method", "post")
-                v.attr("action", "/posts/${post_id}/delete")
-                v.attr("class", "stack-sm")
-                app.ui.hidden(mut v, "confirm", "delete")
-                v.el("div") { v =>
-                    v.attr("class", "form-actions")
-                    v.el("button") { v =>
-                        v.attr("type", "submit")
-                        v.attr("class", "btn btn-danger")
-                        v.text("Delete post")
-                    }
-                    v.el("a") { v =>
-                        v.attr("href", "/posts/manage")
-                        v.attr("class", "btn btn-secondary")
-                        v.text("Cancel")
-                    }
-                }
-            }
-        }
-    })
-}
-
-/// Shared create/edit form. Tests and handlers pass the raw draft and per-field errors so an
-/// invalid submit re-renders with the user's input; `view_href` adds a public-post link on edit.
-priv fn page_form(move user: app.identity.User, heading: str, action: str, submit_label: str, draft: PostDraft, errors: PostErrors, view_href: str) -> http.Response {
-    let title_value = draft.title.clone()
-    let slug_value = draft.slug.clone()
-    let excerpt_value = draft.excerpt.clone()
-    let body_value = draft.body.clone()
-    let status_value = draft.status.clone()
-    let title_problem = errors.title.clone()
-    let slug_problem = errors.slug.clone()
-    let excerpt_problem = errors.excerpt.clone()
-    let body_problem = errors.body.clone()
-    let status_problem = errors.status.clone()
-    let has_errors = !errors_valid(errors)
-    let view_link = view_href.clone()
-    let lede = "Title up to ${TITLE_MAX} characters, body up to ${BODY_MAX} characters, excerpt optional up to ${EXCERPT_MAX}. Leave slug blank to generate it from the title."
-    app.ui.page(heading.clone(), .Some(user), "/posts/manage", { v =>
-        app.ui.page_header(mut v, heading.clone(), lede.clone()) { v =>
-            if !view_link.is_empty() {
-                v.el("a") { v => v.attr("href", view_link.clone()); v.attr("class", "btn btn-secondary"); v.text("View post") }
-            }
-            v.el("a") { v => v.attr("href", "/posts/manage"); v.attr("class", "btn btn-ghost"); v.text("All posts") }
-        }
-        if has_errors {
-            app.ui.alert(mut v, "error", "Check the highlighted fields and try again.")
+            return
         }
         v.el("div") { v =>
+            v.attr("class", "card card-flush")
+            app.ui.data_table(mut v, ["Post", "Status", "Updated", "Actions"], { v =>
+                for i in 0..posts.len() { manage_row(mut v, posts[i], now) }
+            })
+        }
+        if total_pages > 1u64 { app.ui.pagination(mut v, page, total_pages, "/posts/manage") }
+    })
+}
+
+priv fn manage_row(mut v: web.View<()>, post: PostSummary, now_ms: i64) {
+    let published = post.status == STATUS_PUBLISHED && post.published_at_ms > 0i64
+    v.el("tr") { v =>
+        app.ui.cell(mut v, "Post") { v =>
+            v.el("div") { v =>
+                v.el("a") { v => v.attr("href", "/posts/${post.id}/edit"); v.text(post.title.clone()) }
+                v.el("p") { v => v.attr("class", "meta"); v.text("/posts/${post.slug}") }
+            }
+        }
+        app.ui.cell(mut v, "Status") { v => app.ui.badge(mut v, if published { "Published" } else { "Draft" }, if published { "success" } else { "" }) }
+        app.ui.cell(mut v, "Updated") { v => app.ui.time_ago(mut v, post.updated_at_ms, now_ms) }
+        app.ui.cell(mut v, "Actions") { v =>
+            if published { app.ui.link_button(mut v, "/posts/${post.slug}", "View", "btn btn-ghost btn-sm") }
+            app.ui.link_button(mut v, "/posts/${post.id}/edit", "Edit", "btn btn-ghost btn-sm")
+            app.ui.link_button(mut v, "/posts/${post.id}/delete", "Delete", "btn btn-ghost btn-sm")
+        }
+    }
+}
+
+/// GET /posts/{id}/delete and the re-render of an unconfirmed delete POST.
+priv fn page_confirm_delete(move user: app.identity.User, post: Post, error: str) -> http.Response {
+    app.ui.page("Delete post", .Some(user), "/posts/manage", { v =>
+        app.ui.page_header(mut v, "Delete post", "") { _v => }
+        app.ui.alert(mut v, "error", error)
+        app.ui.confirm_form(mut v, "/posts/${post.id}/delete", "delete", "Delete post", "/posts/manage", "This removes the post and its public URL. Deleting a post cannot be undone.") { v =>
+            v.el("p") { v => v.attr("class", "item-title"); v.text(post.title.clone()) }
+            v.el("p") { v => v.attr("class", "meta"); v.text("/posts/${post.slug}") }
+        }
+    })
+}
+
+/// The one form behind create and edit. `view_href` links to the public page once published.
+priv fn page_form(move user: app.identity.User, heading: str, action: str, submit_label: str, draft: PostDraft, errors: PostErrors, view_href: str) -> http.Response {
+    app.ui.page(heading, .Some(user), "/posts/manage", { v =>
+        app.ui.page_header(mut v, heading, "") { v =>
+            if !view_href.is_empty() { app.ui.link_button(mut v, view_href, "View post", "btn btn-secondary") }
+        }
+        v.el("form") { v =>
             v.attr("class", "card medium")
-            v.el("form") { v =>
-                v.attr("method", "post")
-                v.attr("action", action.clone())
-                v.el("div") { v =>
-                    v.attr("class", "stack")
-                    app.ui.field(mut v, "Title", "title", "text", title_value.clone(), title_problem.clone(), true)
-                    app.ui.field(mut v, "Slug (optional)", "slug", "text", slug_value.clone(), slug_problem.clone(), false)
-                    app.ui.field(mut v, "Excerpt (optional)", "excerpt", "text", excerpt_value.clone(), excerpt_problem.clone(), false)
-                    app.ui.textarea(mut v, "Body", "body", body_value.clone(), body_problem.clone(), true)
-                    let status_options: Vec<(str, str)> = [("draft", "Draft"), ("published", "Published")]
-                    app.ui.select_field(mut v, "Status", "status", status_value.clone(), status_options, status_problem.clone(), true)
-                    v.el("p") { v =>
-                        v.attr("class", "field-hint")
-                        v.text("Markdown is supported: headings, lists, code fences, links, quotes, bold and italic.")
-                    }
-                    v.el("div") { v =>
-                        v.attr("class", "form-actions")
-                        app.ui.submit(mut v, submit_label.clone())
-                        v.el("a") { v => v.attr("href", "/posts/manage"); v.attr("class", "btn btn-secondary"); v.text("Cancel") }
-                    }
-                }
+            v.attr("method", "post")
+            v.attr("action", action.clone())
+            if !errors_valid(errors) { app.ui.alert(mut v, "error", "Check the highlighted fields and try again.") }
+            app.ui.field(mut v, "Title", "title", "text", draft.title, errors.title, true)
+            app.ui.input(mut v, app.ui.Input { label: "URL name (optional)", name: "slug", value: draft.slug.clone(), error: errors.slug.clone(), hint: "Leave blank to make one from the title." })
+            app.ui.input(mut v, app.ui.Input { label: "Excerpt (optional)", name: "excerpt", value: draft.excerpt.clone(), error: errors.excerpt.clone(), hint: "Shown in the post list and in search results." })
+            app.ui.textarea(mut v, "Body", "body", draft.body, errors.body, true)
+            v.el("p") { v => v.attr("class", "field-hint"); v.text("Markdown is supported: headings, lists, code blocks, links, quotes, bold, and italic.") }
+            app.ui.select_field(mut v, "Status", "status", draft.status, [("draft", "Draft"), ("published", "Published")], errors.status, true)
+            v.el("div") { v =>
+                v.attr("class", "form-actions")
+                app.ui.submit(mut v, submit_label)
+                app.ui.link_button(mut v, "/posts/manage", "Cancel", "btn btn-secondary")
             }
         }
     })

@@ -1,0 +1,220 @@
+/// Form controls. Every control renders its label, hint, error, and aria wiring, and keeps the
+/// submitted value, so an invalid POST is re-rendered by calling the same code with errors.
+namespace app.ui
+
+/// A labelled `<input>`. Only `label` and `name` are required:
+///   input(mut v, app.ui.Input { label: "Website", name: "site", kind: "url", hint: "Optional" })
+pub struct Input {
+    pub label: str
+    pub name: str
+    /// HTML input type: text, email, password, search, tel, url, number, date, ...
+    pub kind: str = "text"
+    pub value: str = ""
+    pub error: str = ""
+    pub hint: str = ""
+    pub placeholder: str = ""
+    /// Empty uses a sensible default for email, name, password, tel, url, and code fields.
+    pub autocomplete: str = ""
+    pub required: bool = false
+    pub autofocus: bool = false
+    /// Element id; empty uses `name`. Set it when two forms on a page share a field name.
+    pub id: str = ""
+}
+
+pub fn input(mut v: web.View<()>, f: Input) {
+    let kind = if f.kind.trim().is_empty() { "text".clone() } else { f.kind.trim().clone() }
+    let hints = field_hints(kind, f.name, f.label)
+    let autocomplete = if f.autocomplete.is_empty() { hints.autocomplete.clone() } else { f.autocomplete.clone() }
+    let id = if f.id.is_empty() { f.name.clone() } else { f.id.clone() }
+    v.el("div") { v =>
+        v.attr("class", "field")
+        draw_label(mut v, f.label, id)
+        v.el("input") { v =>
+            v.attr("id", id.clone())
+            v.attr("name", f.name.clone())
+            v.attr("type", kind.clone())
+            if !f.value.is_empty() { v.attr("value", f.value.clone()) }
+            if !f.placeholder.is_empty() { v.attr("placeholder", f.placeholder.clone()) }
+            control_attrs(mut v, id, f.hint, f.error, f.required)
+            if !autocomplete.is_empty() { v.attr("autocomplete", autocomplete.clone()) }
+            if !hints.inputmode.is_empty() { v.attr("inputmode", hints.inputmode.clone()) }
+            if hints.literal {
+                v.attr("spellcheck", "false")
+                v.attr("autocapitalize", "none")
+            }
+            if f.autofocus { v.attr("autofocus", "") }
+        }
+        draw_help(mut v, id, f.hint, f.error)
+    }
+}
+
+/// Positional shorthand for `input`.
+pub fn field(mut v: web.View<()>, label: str, name: str, kind: str, value: str, error: str, required: bool) {
+    input(mut v, Input { label: label.clone(), name: name.clone(), kind: kind.clone(), value: value.clone(), error: error.clone(), required })
+}
+
+pub fn textarea(mut v: web.View<()>, label: str, name: str, value: str, error: str, required: bool) {
+    v.el("div") { v =>
+        v.attr("class", "field")
+        draw_label(mut v, label, name)
+        v.el("textarea") { v =>
+            v.attr("id", name.clone())
+            v.attr("name", name.clone())
+            v.attr("rows", "6")
+            control_attrs(mut v, name, "", error, required)
+            v.text(value.clone())
+        }
+        draw_help(mut v, name, "", error)
+    }
+}
+
+/// `options` are (value, label) pairs; the one matching `value` is selected.
+pub fn select_field(mut v: web.View<()>, label: str, name: str, value: str, options: Vec<(str, str)>, error: str, required: bool) {
+    v.el("div") { v =>
+        v.attr("class", "field")
+        draw_label(mut v, label, name)
+        v.el("select") { v =>
+            v.attr("id", name.clone())
+            v.attr("name", name.clone())
+            control_attrs(mut v, name, "", error, required)
+            for i in 0..options.len() {
+                let (opt_value, opt_label) = options[i]
+                v.el("option") { v =>
+                    v.attr("value", opt_value.clone())
+                    if opt_value == value { v.attr("selected", "selected") }
+                    v.text(opt_label.clone())
+                }
+            }
+        }
+        draw_help(mut v, name, "", error)
+    }
+}
+
+/// Checkbox with its label and an optional hint. Unchecked boxes are absent from the form body.
+pub fn checkbox(mut v: web.View<()>, label: str, name: str, value: str, checked: bool, hint: str) {
+    toggle(mut v, "check", label, name, value, checked, hint)
+}
+
+/// On/off switch for settings that apply when the form is saved.
+pub fn switch_field(mut v: web.View<()>, label: str, name: str, checked: bool, hint: str) {
+    toggle(mut v, "check switch", label, name, "1", checked, hint)
+}
+
+priv fn toggle(mut v: web.View<()>, class_name: str, label: str, name: str, value: str, checked: bool, hint: str) {
+    v.el("label") { v =>
+        v.attr("class", class_name.clone())
+        v.el("input") { v =>
+            v.attr("type", "checkbox")
+            v.attr("name", name.clone())
+            v.attr("value", value.clone())
+            if checked { v.attr("checked", "checked") }
+        }
+        v.el("span") { v =>
+            v.attr("class", "check-text")
+            v.el("span") { v => v.text(label.clone()) }
+            if !hint.is_empty() { v.el("span") { v => v.attr("class", "field-hint"); v.text(hint.clone()) } }
+        }
+    }
+}
+
+/// Primary submit button for the enclosing form.
+pub fn submit(mut v: web.View<()>, label: str) { submit_as(mut v, label, "btn btn-primary") }
+
+/// Submit button with an explicit class: btn-secondary, btn-ghost, btn-danger, btn-sm, btn-block.
+pub fn submit_as(mut v: web.View<()>, label: str, class_name: str) {
+    v.el("button") { v => v.attr("type", "submit"); v.attr("class", class_name.clone()); v.text(label.clone()) }
+}
+
+/// A link styled as a button.
+pub fn link_button(mut v: web.View<()>, href: str, label: str, class_name: str) {
+    v.el("a") { v => v.attr("href", href.clone()); v.attr("class", class_name.clone()); v.text(label.clone()) }
+}
+
+pub fn hidden(mut v: web.View<()>, name: str, value: str) {
+    v.el("input") { v => v.attr("type", "hidden"); v.attr("name", name.clone()); v.attr("value", value.clone()) }
+}
+
+// --- private -------------------------------------------------------------------------
+
+priv fn control_attrs(mut v: web.View<()>, name: str, hint: str, error: str, required: bool) {
+    if required {
+        v.attr("required", "required")
+        v.attr("aria-required", "true")
+    }
+    if !error.is_empty() {
+        v.attr("aria-invalid", "true")
+        v.attr("aria-describedby", "${name}-error")
+    } else if !hint.is_empty() {
+        v.attr("aria-describedby", "${name}-hint")
+    }
+}
+
+priv fn draw_label(mut v: web.View<()>, label: str, name: str) {
+    v.el("label") { v =>
+        v.attr("for", name.clone())
+        v.attr("class", "field-label")
+        v.text(label.clone())
+    }
+}
+
+priv fn draw_help(mut v: web.View<()>, name: str, hint: str, error: str) {
+    if !error.trim().is_empty() {
+        v.el("p") { v =>
+            v.attr("class", "error-text")
+            v.attr("id", "${name}-error")
+            v.attr("role", "alert")
+            v.text(error.clone())
+        }
+    } else if !hint.is_empty() {
+        v.el("p") { v => v.attr("class", "field-hint"); v.attr("id", "${name}-hint"); v.text(hint.clone()) }
+    }
+}
+
+priv struct FieldHints {
+    autocomplete: str = ""
+    inputmode: str = ""
+    /// Turns off spellcheck and capitalisation for values that are not prose.
+    literal: bool = false
+}
+
+priv fn field_hints(kind: str, name: str, label: str) -> FieldHints {
+    let n = lower_ascii(name.trim())
+    let k = lower_ascii(kind.trim())
+    if k == "email" || n == "email" { return FieldHints { autocomplete: "email", inputmode: "email", literal: true } }
+    if n == "name" || n == "full_name" || n == "display_name" { return FieldHints { autocomplete: "name" } }
+    if n == "code" { return FieldHints { autocomplete: "one-time-code", literal: true } }
+    if k == "password" {
+        let l = lower_ascii(label.trim())
+        let fresh = l.contains("new") || l.contains("confirm") || l.contains("choose") || l.contains("create") || n.contains("new") || n.contains("confirm")
+        return FieldHints { autocomplete: if fresh { "new-password" } else { "current-password" } }
+    }
+    if k == "tel" { return FieldHints { autocomplete: "tel", inputmode: "tel" } }
+    if k == "url" { return FieldHints { autocomplete: "url", inputmode: "url", literal: true } }
+    if n == "username" { return FieldHints { autocomplete: "username", literal: true } }
+    FieldHints {}
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push_byte(web.to_lower_ascii(s.byte(i))) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A confirmation page's card: a warning, `body` describing what is affected, then a form that
+/// posts `confirm=<value>` with a danger button and a Cancel link. The handler must check the
+/// `confirm` value before acting. `body` is inside the form, so it may add hidden fields.
+pub fn confirm_form(mut v: web.View<()>, action: str, value: str, label: str, cancel_href: str, warning: str, body: (mut web.View<()>) -> ()) {
+    v.el("form") { v =>
+        v.attr("class", "card medium")
+        v.attr("method", "post")
+        v.attr("action", action.clone())
+        alert(mut v, "warning", warning)
+        body(mut v)
+        hidden(mut v, "confirm", value)
+        v.el("div") { v =>
+            v.attr("class", "form-actions")
+            submit_as(mut v, label, "btn btn-danger")
+            link_button(mut v, cancel_href, "Cancel", "btn btn-secondary")
+        }
+    }
+}

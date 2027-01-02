@@ -1,0 +1,82 @@
+/// __TITLE__ module: each signed-in user keeps their own __ID__.
+///
+///   __ID__.blood    routes, navigation, tables, and the access policy (this file)
+///   handlers.blood  one function per route: check access, read the form, call store, pick a page
+///   store.blood     the row type, validation, and every SQL statement
+///   pages.blood     HTML, built from the app.ui kit
+///
+/// Started from tools/module-template. To add a field: add a migration here, the field to
+/// `Item` and its SQL in store.blood, and an input in pages.blood.
+namespace app.modules.__ID__
+
+pub const ROUTE_BASE: u32 = __BASE__u32
+pub const ROUTE_LIMIT: u32 = 100u32
+
+priv const LIST: u32 = __TENS__0u32
+priv const NEW: u32 = __TENS__1u32
+priv const CREATE: u32 = __TENS__2u32
+priv const EDIT: u32 = __TENS__3u32
+priv const UPDATE: u32 = __TENS__4u32
+priv const DELETE_CONFIRM: u32 = __TENS__5u32
+priv const DELETE: u32 = __TENS__6u32
+
+/// Sidebar entry for signed-in users. Icon names are in app/ui/icons.blood.
+pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
+    if !signed_in { return [] }
+    [app.ui.NavItem { title: "__TITLE__", path: "/__ID__", icon: "file-text" }]
+}
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/__ID__", LIST)?
+    b.add(.Get, "/__ID__/new", NEW)?
+    b.add(.Post, "/__ID__", CREATE)?
+    b.add(.Get, "/__ID__/{id}/edit", EDIT)?
+    b.add(.Post, "/__ID__/{id}", UPDATE)?
+    b.add(.Get, "/__ID__/{id}/delete", DELETE_CONFIRM)?
+    b.add(.Post, "/__ID__/{id}/delete", DELETE)?
+}
+
+/// Migrations only ever get appended: once one has run anywhere, never edit or renumber it. Give
+/// a new one the current UTC time as its version (YYYYMMDDHHMMSS).
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: __STAMP__i64,
+            name: "create___ID__",
+            up: "CREATE TABLE __ID__ (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL); CREATE INDEX idx___ID___user_updated ON __ID__ (user_id, updated_at_ms)",
+        },
+    ]
+}
+
+/// Demo rows for `app seed`. Return how many were added; running twice must add nothing.
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    0u64
+}
+
+/// Who may do what. Someone else's row is `not_found`, so its existence does not leak.
+pub fn register_policies(mut gate: app.authz.Gate) {
+    gate.define("__ID__", app.authz.CREATE, { (actor: app.authz.Actor, _r: app.authz.Resource) -> app.authz.Decision => may_create(actor) })
+    gate.define("__ID__", app.authz.UPDATE, { (actor: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => owner_only(actor, r) })
+    gate.define("__ID__", app.authz.DELETE, { (actor: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision => owner_only(actor, r) })
+}
+
+priv fn may_create(actor: app.authz.Actor) -> app.authz.Decision {
+    if actor.is_authenticated() && actor.email_verified { app.authz.allow() } else { app.authz.deny() }
+}
+
+priv fn owner_only(actor: app.authz.Actor, r: app.authz.Resource) -> app.authz.Decision {
+    if actor.is_authenticated() && actor.id == r.owner_id { app.authz.allow() } else { app.authz.not_found() }
+}
+
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    match req.route_id() {
+        LIST => handle_list(req),
+        NEW => handle_new(req),
+        CREATE => handle_create(req),
+        EDIT => handle_edit(req),
+        UPDATE => handle_update(req),
+        DELETE_CONFIRM => handle_delete_confirm(req),
+        DELETE => handle_delete(req),
+        _ => app.ui.not_found("The page does not exist."),
+    }
+}

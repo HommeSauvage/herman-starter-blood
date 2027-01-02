@@ -60,6 +60,12 @@ priv const TWO_FACTOR_FAIL_WINDOW_MS: i64 = 600_000i64
 
 // --- login throttling ----------------------------------------------------------------
 
+/// Bucket for failed sign-ins: the address plus the client IP when a trusted proxy reports one,
+/// so a stranger's wrong guesses never lock the owner out of their own account.
+priv fn login_key(email: str, ip_key: str) -> str {
+    if ip_key.is_empty() { email.clone() } else { "${email}|${ip_key}" }
+}
+
 priv fn login_failure_count(email: str, now_ms: i64) -> i64 needs { sql.Db } {
     let cutoff = now_ms - LOGIN_WINDOW_MS
     sql"SELECT COUNT(*) AS n FROM auth_login_attempts WHERE email = ${email} AND attempted_at_ms > ${cutoff}".scalar<i64>() catch { _ => 0i64 }
@@ -75,8 +81,10 @@ priv fn record_login_failure(email: str, now_ms: i64) needs { sql.Db } {
     let _ = sql"DELETE FROM auth_login_attempts WHERE attempted_at_ms <= ${cutoff}".exec() catch { _ => 0i64 }
 }
 
+/// Clears every bucket for the address, from any IP.
 priv fn clear_login_failures(email: str) needs { sql.Db } {
-    let _ = sql"DELETE FROM auth_login_attempts WHERE email = ${email}".exec() catch { _ => 0i64 }
+    let prefix = "${email}|"
+    let _ = sql"DELETE FROM auth_login_attempts WHERE email = ${email} OR SUBSTR(email, 1, LENGTH(${prefix})) = ${prefix}".exec() catch { _ => 0i64 }
 }
 
 // --- generic per-action throttles ----------------------------------------------------
@@ -181,31 +189,26 @@ priv fn purge_email_verifications(user_id: str) needs { sql.Db } {
 
 // --- TOTP secrets + recovery codes ---------------------------------------------------
 
+/// The stored row with its secret decrypted. The secret is "" when it cannot be decrypted (rotated
+/// APP_KEY, tampering): the account stays protected, and recovery codes still work.
 priv fn load_two_factor(user_id: str) -> Option<TwoFactorRow> needs { sql.Db, app.config.AppConfig } {
     let found = sql"SELECT user_id, secret, enabled, last_used_step, created_at_ms, enabled_at_ms FROM auth_two_factor WHERE user_id = ${user_id}".query_opt<TwoFactorRow>() catch { _ => return .None }
     let .Some(row) = found else { return .None }
-    // Secrets are AES-256-GCM encrypted at rest (v1.<nonce>.<sealed>); fail closed on a
-    // legacy plaintext row, wrong key, or tampered ciphertext.
-    let decrypted = decrypt_totp_secret(user_id, row.secret.clone())
-    let .Some(plain) = decrypted else { return .None }
     let out = row.clone()
-    out.secret = plain
+    out.secret = decrypt_totp_secret(user_id, row.secret) ?? ""
     .Some(out)
 }
 
-priv fn two_factor_enabled(user_id: str) -> bool needs { sql.Db, app.config.AppConfig } {
-    match load_two_factor(user_id) {
-        .Some(row) => row.enabled != 0i64 && !row.secret.is_empty(),
-        .None => false,
-    }
+/// Whether sign-in needs a second factor. Reads the flag alone, and a failed read counts as
+/// enabled, so a broken key or database can never turn the second factor off.
+priv fn two_factor_enabled(user_id: str) -> bool needs { sql.Db } {
+    let n = sql"SELECT COUNT(*) AS n FROM auth_two_factor WHERE user_id = ${user_id} AND enabled != 0".scalar<i64>() catch { _ => 1i64 }
+    n > 0i64
 }
 
 /// Stores (or replaces) a pending, not-yet-enabled TOTP secret. Returns false if enabled.
 priv fn save_pending_totp_secret(user_id: str, secret: str, now_ms: i64) -> bool needs { sql.Db, std.sys.Random, app.config.AppConfig } {
-    match load_two_factor(user_id) {
-        .Some(row) => { if row.enabled != 0i64 { return false } },
-        .None => {},
-    }
+    if two_factor_enabled(user_id) { return false }
     let _ = sql"DELETE FROM auth_two_factor WHERE user_id = ${user_id} AND enabled = 0".exec() catch { _ => 0i64 }
     let encrypted = encrypt_totp_secret(user_id, secret)
     let .Some(sealed) = encrypted else { return false }
@@ -213,9 +216,29 @@ priv fn save_pending_totp_secret(user_id: str, secret: str, now_ms: i64) -> bool
     inserted > 0i64
 }
 
-priv fn enable_two_factor(user_id: str, now_ms: i64) -> bool needs { sql.Db } {
-    let updated = sql"UPDATE auth_two_factor SET enabled = 1, enabled_at_ms = ${now_ms}, last_used_step = 0 WHERE user_id = ${user_id} AND enabled = 0".exec() catch { _ => 0i64 }
-    updated > 0i64
+/// Turns on a pending secret and stores its recovery codes together, so an account can never be
+/// left with a second factor and no codes. `step` is the setup code's step, spent by this call.
+priv fn enable_two_factor(user_id: str, step: i64, hashes: [str], now_ms: i64) -> bool needs { sql.Db, std.sys.Random } {
+    let ids = new_ids(hashes.len())
+    if ids.len() != hashes.len() { return false }
+    let saved: Result<bool, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let updated = tx.exec(sql"UPDATE auth_two_factor SET enabled = 1, enabled_at_ms = ${now_ms}, last_used_step = ${step} WHERE user_id = ${user_id} AND enabled = 0")?
+            if updated != 1i64 { return false }
+            let _ = tx.exec(sql"DELETE FROM auth_recovery_codes WHERE user_id = ${user_id}")?
+            for i in 0..hashes.len() {
+                let _ = tx.exec(sql"INSERT INTO auth_recovery_codes (id, user_id, code_hash, used_at_ms, created_at_ms) VALUES (${ids[i]}, ${user_id}, ${hashes[i]}, ${0i64}, ${now_ms})")?
+            }
+            true
+        }?
+    }
+    match saved { .Ok(done) => done, .Err(_) => false }
+}
+
+priv fn new_ids(count: u64) -> Vec<str> needs { std.sys.Random } {
+    let ids: Vec<str> = []
+    for _i in 0..count { ids.push(app.identity.new_id() catch { _ => return [] }) }
+    ids
 }
 
 priv fn disable_two_factor(user_id: str) needs { sql.Db } {
@@ -233,13 +256,18 @@ priv fn consume_totp_step(user_id: str, step: i64) -> bool needs { sql.Db } {
 
 /// Replaces the user's recovery codes with hashed values (raw codes are never stored).
 priv fn replace_recovery_codes(user_id: str, hashes: [str], now_ms: i64) -> bool needs { sql.Db, std.sys.Random } {
-    let _ = sql"DELETE FROM auth_recovery_codes WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
-    for i in 0..hashes.len() {
-        let id = app.identity.new_id() catch { _ => return false }
-        let inserted = sql"INSERT INTO auth_recovery_codes (id, user_id, code_hash, used_at_ms, created_at_ms) VALUES (${id}, ${user_id}, ${hashes[i]}, ${0i64}, ${now_ms})".exec() catch { _ => return false }
-        if inserted <= 0i64 { return false }
+    let ids = new_ids(hashes.len())
+    if ids.len() != hashes.len() { return false }
+    let saved: Result<bool, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let _ = tx.exec(sql"DELETE FROM auth_recovery_codes WHERE user_id = ${user_id}")?
+            for i in 0..hashes.len() {
+                let _ = tx.exec(sql"INSERT INTO auth_recovery_codes (id, user_id, code_hash, used_at_ms, created_at_ms) VALUES (${ids[i]}, ${user_id}, ${hashes[i]}, ${0i64}, ${now_ms})")?
+            }
+            true
+        }?
     }
-    true
+    match saved { .Ok(done) => done, .Err(_) => false }
 }
 
 /// Marks a matching unused recovery code as used; returns true only for the first use.
@@ -280,4 +308,27 @@ priv fn consume_two_factor_challenge(challenge_id: str, now_ms: i64) -> i64 need
 
 priv fn purge_two_factor_challenges(user_id: str) needs { sql.Db } {
     let _ = sql"DELETE FROM auth_two_factor_challenges WHERE user_id = ${user_id}".exec() catch { _ => 0i64 }
+}
+
+// --- account deletion ----------------------------------------------------------------
+
+/// Removes the account and everything the auth module holds about it. Other modules remove their
+/// own rows first, through app.modules.delete_account_data.
+priv fn delete_account(user: app.identity.User) -> bool needs { sql.Db } {
+    let id = user.id.clone()
+    clear_login_failures(user.email)
+    let deleted: Result<i64, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let _ = tx.exec(sql"DELETE FROM auth_password_resets WHERE user_id = ${id}")?
+            let _ = tx.exec(sql"DELETE FROM auth_email_verifications WHERE user_id = ${id}")?
+            let _ = tx.exec(sql"DELETE FROM auth_two_factor WHERE user_id = ${id}")?
+            let _ = tx.exec(sql"DELETE FROM auth_recovery_codes WHERE user_id = ${id}")?
+            let _ = tx.exec(sql"DELETE FROM auth_two_factor_challenges WHERE user_id = ${id}")?
+            let _ = tx.exec(sql"DELETE FROM auth_audit_log WHERE user_id = ${id}")?
+            let _ = tx.exec(sql"DELETE FROM auth_session_meta WHERE user_id = ${id}")?
+            let _ = tx.exec(sql"DELETE FROM auth_sessions WHERE user_id = ${id}")?
+            tx.exec(sql"DELETE FROM users WHERE id = ${id}")?
+        }?
+    }
+    match deleted { .Ok(n) => n == 1i64, .Err(_) => false }
 }

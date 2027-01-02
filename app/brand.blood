@@ -1,0 +1,8 @@
+/// The product's name and one-line pitch. Change these two values to rebrand the whole app:
+/// the sidebar, page titles, error pages, passkey prompts, and every email read from here.
+/// The logo is `draw_logo` in app/ui/shell.blood; colours are the tokens in public/app.css.
+namespace app.brand
+
+pub const NAME: str = "Acme"
+
+pub const DESCRIPTION: str = "Accounts, teams, and a fast server-rendered app you own."

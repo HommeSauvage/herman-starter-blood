@@ -3,7 +3,7 @@ namespace app.tests.notifications_support
 
 pub fn test_config() -> app.config.Config {
     app.config.Config {
-        app_name: "Herman Blood Starter",
+        app_name: "Test App",
         env: "local",
         port: 18080u16,
         host: "127.0.0.1",
@@ -13,7 +13,7 @@ pub fn test_config() -> app.config.Config {
         trust_forwarded: false,
         mail_transport: "log",
         mail_from: "noreply@example.com",
-        mail_from_name: "Herman Blood Starter",
+        mail_from_name: "Test App",
         resend_api_key: "",
     }
 }

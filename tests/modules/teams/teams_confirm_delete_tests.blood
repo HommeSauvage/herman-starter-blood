@@ -23,8 +23,8 @@ test "team deletion requires the typed team name and leaves non-team rows intact
         add_member(team_path, alice, bob, "bob@example.com", "admin")?
         add_member(team_path, alice, carol, "carol@example.com", "member")?
         let dave_inv = invite_email(team_path, alice, "dave@example.com", "member")?
-        assert dave_inv.status == 303u16
-        let dave_token = invited_token(dave_inv)
+        assert dave_inv.status == 200u16
+        let dave_token = invited_token(dave_inv)?
         let notes_table: i64 = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'notes'".scalar<i64>()?
         if notes_table > 0i64 {
             let _ = sql"INSERT INTO notes (id, user_id, title, body, created_at_ms, updated_at_ms) VALUES ('n_keep', 'u_alice', 'Keep me', 'Referenced Acme', 1, 1)".exec()?
@@ -233,7 +233,7 @@ test "invitation revocation requires explicit confirmation and stays team-scoped
         add_member(team_path, alice, bob, "bob@example.com", "admin")?
         add_member(team_path, alice, carol, "carol@example.com", "member")?
         let dave_inv = invite_email(team_path, alice, "dave@example.com", "member")?
-        let dave_token = invited_token(dave_inv)
+        let dave_token = invited_token(dave_inv)?
         let alice_html = (get_as("http://app.test${team_path}", alice)?).text()?
         let inv_id = revoke_id_from_page(alice_html, team_id)
         assert !inv_id.is_empty()
@@ -277,7 +277,7 @@ test "invitation revocation requires explicit confirmation and stays team-scoped
         let gone_link = get_as("http://app.test/invitations/${dave_token}", "")?
         assert gone_link.status == 404u16
         let eve_inv = invite_email(team_path, alice, "eve@example.com", "member")?
-        assert eve_inv.status == 303u16
+        assert eve_inv.status == 200u16
         let eve_html = (get_as("http://app.test${team_path}", alice)?).text()?
         let eve_inv_id = revoke_id_from_page(eve_html, team_id)
         assert !eve_inv_id.is_empty()

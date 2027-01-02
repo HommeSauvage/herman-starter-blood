@@ -1,0 +1,318 @@
+/// QR codes as server-rendered SVG: byte mode, error correction level L, versions 1 to 10
+/// (up to 271 bytes of text), always mask 0.
+namespace app.ui
+
+/// Draws `text` as a QR code and returns true, or returns false and draws nothing when it is too
+/// long. Always show the same value as text too, for people who cannot scan it.
+pub fn qr_code(mut v: web.View<()>, text: str, label: str) -> bool {
+    let .Some(code) = qr_encode(text) else { return false }
+    let size = code.size
+    let path = std.text.with_capacity(4096u64)
+    for y in 0..size {
+        let x = 0u64
+        while x < size {
+            if code.dark[y * size + x] {
+                let start = x
+                while x < size && code.dark[y * size + x] { x += 1u64 }
+                let run = x - start
+                path.push("M${start + 2u64} ${y + 2u64}h${run}v1h-${run}z")
+            } else {
+                x += 1u64
+            }
+        }
+    }
+    let span = size + 4u64
+    v.el("div") { v =>
+        v.attr("class", "qr")
+        v.el("svg") { v =>
+            v.attr("viewBox", "0 0 ${span} ${span}")
+            v.attr("role", "img")
+            v.attr("aria-label", label.clone())
+            v.el("path") { v => v.attr("d", path.clone()) }
+        }
+    }
+    true
+}
+
+pub struct QrCode {
+    pub size: u64
+    /// Row by row, true for a dark module.
+    pub dark: Vec<bool>
+}
+
+priv struct QrVersion {
+    number: u64
+    /// Error correction bytes per block.
+    ec: u64
+    /// Data bytes in each block.
+    blocks: Vec<u64>
+    align: Vec<u64>
+}
+
+priv fn qr_versions() -> Vec<QrVersion> {
+    [
+        QrVersion { number: 1u64, ec: 7u64, blocks: [19u64], align: [] },
+        QrVersion { number: 2u64, ec: 10u64, blocks: [34u64], align: [6u64, 18u64] },
+        QrVersion { number: 3u64, ec: 15u64, blocks: [55u64], align: [6u64, 22u64] },
+        QrVersion { number: 4u64, ec: 20u64, blocks: [80u64], align: [6u64, 26u64] },
+        QrVersion { number: 5u64, ec: 26u64, blocks: [108u64], align: [6u64, 30u64] },
+        QrVersion { number: 6u64, ec: 18u64, blocks: [68u64, 68u64], align: [6u64, 34u64] },
+        QrVersion { number: 7u64, ec: 20u64, blocks: [78u64, 78u64], align: [6u64, 22u64, 38u64] },
+        QrVersion { number: 8u64, ec: 24u64, blocks: [97u64, 97u64], align: [6u64, 24u64, 42u64] },
+        QrVersion { number: 9u64, ec: 30u64, blocks: [116u64, 116u64], align: [6u64, 26u64, 46u64] },
+        QrVersion { number: 10u64, ec: 18u64, blocks: [68u64, 68u64, 69u64, 69u64], align: [6u64, 28u64, 50u64] },
+    ]
+}
+
+/// The module matrix for `text`, or None when it does not fit version 10.
+pub fn qr_encode(text: str) -> Option<QrCode> {
+    let versions = qr_versions()
+    for i in 0..versions.len() {
+        let capacity = sum(versions[i].blocks)
+        let count_bytes = if versions[i].number < 10u64 { 1u64 } else { 2u64 }
+        // Mode and length take 12 or 20 bits, so text needs two or three bytes of headroom.
+        if text.len() + count_bytes + 1u64 <= capacity {
+            return .Some(qr_draw(versions[i], qr_codewords(versions[i], text)))
+        }
+    }
+    .None
+}
+
+// --- data and error correction ---------------------------------------------------------
+
+priv fn qr_codewords(version: QrVersion, text: str) -> Vec<u8> {
+    let bits: Vec<bool> = []
+    push_bits(mut bits, 4u32, 4u32)
+    push_bits(mut bits, text.len().to_u32(), if version.number < 10u64 { 8u32 } else { 16u32 })
+    for i in 0..text.len() { push_bits(mut bits, text.byte(i).to_u32(), 8u32) }
+    push_bits(mut bits, 0u32, 4u32)
+
+    let data: Vec<u8> = []
+    let at = 0u64
+    while at + 8u64 <= bits.len() {
+        let byte = 0u8
+        for i in 0u64..8u64 { byte = (byte << 1u8) | (if bits[at + i] { 1u8 } else { 0u8 }) }
+        data.push_byte(byte)
+        at += 8u64
+    }
+    let capacity = sum(version.blocks)
+    let pad = 236u8
+    while data.len() < capacity {
+        data.push_byte(pad)
+        pad = if pad == 236u8 { 17u8 } else { 236u8 }
+    }
+
+    let starts: Vec<u64> = []
+    let checks: Vec<Vec<u8>> = []
+    let offset = 0u64
+    let longest = 0u64
+    let generator = rs_generator(version.ec)
+    for b in 0..version.blocks.len() {
+        let len = version.blocks[b]
+        starts.push(offset)
+        checks.push(rs_remainder(data, offset, len, generator))
+        offset += len
+        if len > longest { longest = len }
+    }
+    let out: Vec<u8> = []
+    for i in 0..longest {
+        for b in 0..version.blocks.len() {
+            if i < version.blocks[b] { out.push_byte(data[starts[b] + i]) }
+        }
+    }
+    for i in 0..version.ec {
+        for b in 0..checks.len() { out.push_byte(checks[b][i]) }
+    }
+    out
+}
+
+priv fn push_bits(mut bits: Vec<bool>, value: u32, count: u32) {
+    let i = count
+    while i > 0u32 {
+        i -= 1u32
+        bits.push(((value >> i) & 1u32) == 1u32)
+    }
+}
+
+priv fn sum(items: Vec<u64>) -> u64 {
+    let total = 0u64
+    for i in 0..items.len() { total += items[i] }
+    total
+}
+
+/// Product in GF(256) modulo x^8 + x^4 + x^3 + x^2 + 1.
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let product = 0u32
+    let i = 8u32
+    while i > 0u32 {
+        i -= 1u32
+        product = product << 1u32
+        if (product & 256u32) != 0u32 { product = product ^ 285u32 }
+        if ((b.to_u32() >> i) & 1u32) == 1u32 { product = product ^ a.to_u32() }
+    }
+    product.to_u8()
+}
+
+priv fn rs_generator(degree: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..degree { out.push_byte(if i + 1u64 == degree { 1u8 } else { 0u8 }) }
+    let root = 1u8
+    for _i in 0..degree {
+        for j in 0..degree {
+            let next = if j + 1u64 < degree { out[j + 1u64] } else { 0u8 }
+            out[j] = gf_mul(out[j], root) ^ next
+        }
+        root = gf_mul(root, 2u8)
+    }
+    out
+}
+
+priv fn rs_remainder(data: Vec<u8>, start: u64, len: u64, generator: Vec<u8>) -> Vec<u8> {
+    let degree = generator.len()
+    let out: Vec<u8> = []
+    for _i in 0..degree { out.push_byte(0u8) }
+    for i in 0..len {
+        let factor = data[start + i] ^ out[0u64]
+        for j in 0..degree {
+            let next = if j + 1u64 < degree { out[j + 1u64] } else { 0u8 }
+            out[j] = next ^ gf_mul(generator[j], factor)
+        }
+    }
+    out
+}
+
+// --- drawing ---------------------------------------------------------------------------
+
+priv struct QrCanvas {
+    size: u64
+    dark: Vec<bool>
+    /// Finder, timing, alignment, format, and version modules, which data must skip.
+    reserved: Vec<bool>
+}
+
+priv fn qr_set(mut c: QrCanvas, x: u64, y: u64, dark: bool) {
+    c.dark[y * c.size + x] = dark
+    c.reserved[y * c.size + x] = true
+}
+
+priv fn qr_draw(version: QrVersion, codewords: Vec<u8>) -> QrCode {
+    let size = version.number * 4u64 + 17u64
+    let c = QrCanvas { size, dark: [], reserved: [] }
+    for _i in 0..(size * size) { c.dark.push(false); c.reserved.push(false) }
+
+    for i in 0..size {
+        qr_set(mut c, 6u64, i, i % 2u64 == 0u64)
+        qr_set(mut c, i, 6u64, i % 2u64 == 0u64)
+    }
+    qr_finder(mut c, 3u64, 3u64)
+    qr_finder(mut c, size - 4u64, 3u64)
+    qr_finder(mut c, 3u64, size - 4u64)
+    let last = if version.align.is_empty() { 0u64 } else { version.align.len() - 1u64 }
+    for i in 0..version.align.len() {
+        for j in 0..version.align.len() {
+            let in_finder = (i == 0u64 && j == 0u64) || (i == 0u64 && j == last) || (i == last && j == 0u64)
+            if !in_finder { qr_square(mut c, version.align[i], version.align[j], 2u64) }
+        }
+    }
+    qr_format(mut c)
+    if version.number >= 7u64 { qr_version_info(mut c, version.number) }
+    qr_data(mut c, codewords)
+    QrCode { size, dark: c.dark.clone() }
+}
+
+/// Concentric square around (cx, cy): dark centre and edge, light ring between.
+priv fn qr_square(mut c: QrCanvas, cx: u64, cy: u64, radius: u64) {
+    for y in (cy - radius)..(cy + radius + 1u64) {
+        for x in (cx - radius)..(cx + radius + 1u64) {
+            qr_set(mut c, x, y, qr_distance(x, y, cx, cy) != 1u64)
+        }
+    }
+}
+
+priv fn qr_finder(mut c: QrCanvas, cx: u64, cy: u64) {
+    let left = if cx >= 4u64 { cx - 4u64 } else { 0u64 }
+    let top = if cy >= 4u64 { cy - 4u64 } else { 0u64 }
+    for y in top..(cy + 5u64) {
+        for x in left..(cx + 5u64) {
+            if x < c.size && y < c.size {
+                let d = qr_distance(x, y, cx, cy)
+                qr_set(mut c, x, y, d != 2u64 && d != 4u64)
+            }
+        }
+    }
+}
+
+priv fn qr_distance(x: u64, y: u64, cx: u64, cy: u64) -> u64 {
+    let dx = if x > cx { x - cx } else { cx - x }
+    let dy = if y > cy { y - cy } else { cy - y }
+    if dx > dy { dx } else { dy }
+}
+
+/// Format bits for level L, mask 0, in both copies, plus the fixed dark module.
+priv fn qr_format(mut c: QrCanvas) {
+    let data = 8u32
+    let rem = data
+    for _i in 0u64..10u64 { rem = (rem << 1u32) ^ ((rem >> 9u32) * 1335u32) }
+    let bits = ((data << 10u32) | rem) ^ 21522u32
+    let size = c.size
+    for i in 0u64..15u64 {
+        let on = ((bits >> i.to_u32()) & 1u32) == 1u32
+        if i < 6u64 {
+            qr_set(mut c, 8u64, i, on)
+        } else if i == 6u64 {
+            qr_set(mut c, 8u64, 7u64, on)
+        } else if i == 7u64 {
+            qr_set(mut c, 8u64, 8u64, on)
+        } else if i == 8u64 {
+            qr_set(mut c, 7u64, 8u64, on)
+        } else {
+            qr_set(mut c, 14u64 - i, 8u64, on)
+        }
+        if i < 8u64 {
+            qr_set(mut c, size - 1u64 - i, 8u64, on)
+        } else {
+            qr_set(mut c, 8u64, size + i - 15u64, on)
+        }
+    }
+    qr_set(mut c, 8u64, size - 8u64, true)
+}
+
+priv fn qr_version_info(mut c: QrCanvas, number: u64) {
+    let data = number.to_u32()
+    let rem = data
+    for _i in 0u64..12u64 { rem = (rem << 1u32) ^ ((rem >> 11u32) * 7973u32) }
+    let bits = (data << 12u32) | rem
+    let size = c.size
+    for i in 0u64..18u64 {
+        let on = ((bits >> i.to_u32()) & 1u32) == 1u32
+        let a = size - 11u64 + i % 3u64
+        let b = i / 3u64
+        qr_set(mut c, a, b, on)
+        qr_set(mut c, b, a, on)
+    }
+}
+
+/// Fills the free modules in two-column strips from the bottom right, applying mask 0.
+priv fn qr_data(mut c: QrCanvas, codewords: Vec<u8>) {
+    let size = c.size
+    let total = codewords.len() * 8u64
+    let n = 0u64
+    let right = size - 1u64
+    while true {
+        if right == 6u64 { right = 5u64 }
+        let upward = ((right + 1u64) & 2u64) == 0u64
+        for step in 0..size {
+            let y = if upward { size - 1u64 - step } else { step }
+            for j in 0u64..2u64 {
+                let x = right - j
+                if !c.reserved[y * size + x] {
+                    let on = n < total && ((codewords[n / 8u64].to_u32() >> (7u64 - n % 8u64).to_u32()) & 1u32) == 1u32
+                    c.dark[y * size + x] = on != ((x + y) % 2u64 == 0u64)
+                    n += 1u64
+                }
+            }
+        }
+        if right < 3u64 { break }
+        right -= 2u64
+    }
+}

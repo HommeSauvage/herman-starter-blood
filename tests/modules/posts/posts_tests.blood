@@ -21,7 +21,7 @@ test "guests are gated from author routes and authenticated mutations enforce CS
         assert index.status == 200u16
         let index_html = index.text()?
         assert index_html.contains("No posts yet")
-        assert index_html.contains("<title>Posts · Posts Test Starter</title>")
+        assert index_html.contains("<title>Blog · ${app.brand.NAME}</title>")
         assert index_html.contains("<link rel=\"canonical\" href=\"/posts\">")
         assert !index_html.contains("href=\"/posts/manage\"")
         assert !index_html.contains("href=\"/posts/new\"")
@@ -52,11 +52,11 @@ test "guests are gated from author routes and authenticated mutations enforce CS
         assert count_posts()? == 0i64
 
         // Signed-in nav shows Posts -> /posts/manage; public index exposes author actions.
-        let home = http.Call.execute(req_get("/", alice))?
+        let home = http.Call.execute(req_get("/posts/new", alice))?
         assert home.status == 200u16
         let home_html = home.text()?
         assert home_html.contains("href=\"/posts/manage\"")
-        assert home_html.contains(">Posts<")
+        assert home_html.contains("Posts</span>") || home_html.contains(">Posts<")
         let signed_index = http.Call.execute(req_get("/posts", alice))?
         assert signed_index.status == 200u16
         let signed_html = signed_index.text()?
@@ -113,7 +113,6 @@ test "author CRUD lifecycle covers draft, publish, unpublish, re-publish, and de
         let manage_html = manage.text()?
         assert manage_html.contains("Post created.")
         assert manage_html.contains("First draft")
-        assert manage_html.contains("badge-neutral")
         assert manage_html.contains(">Draft<")
         assert !manage_html.contains("badge-success")
         assert manage_html.contains("href=\"/posts/${id}/edit\"")
@@ -164,7 +163,7 @@ test "author CRUD lifecycle covers draft, publish, unpublish, re-publish, and de
         let detail = http.Call.execute(req_get_anon("/posts/first-draft"))?
         assert detail.status == 200u16
         let detail_html = detail.text()?
-        assert detail_html.contains("<title>First post · Posts Test Starter</title>")
+        assert detail_html.contains("<title>First post · ${app.brand.NAME}</title>")
         assert detail_html.contains("<h2>Heading</h2>")
         assert detail_html.contains("<strong>world</strong>")
         assert detail_html.contains("<a href=\"/posts\">home</a>")

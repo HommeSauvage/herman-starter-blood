@@ -91,3 +91,12 @@ priv fn notification_exists_kind(user_id: str, kind: str) -> bool needs { sql.Db
     let n: i64 = sql"SELECT COUNT(*) AS n FROM notifications WHERE user_id = ${user_id} AND kind = ${kind}".scalar<i64>() catch { _ => 0i64 }
     n > 0i64
 }
+
+// --- account deletion ----------------------------------------------------------------
+
+pub fn account_deletion_problem(_user_id: str) -> str needs { sql.Db } { "" }
+
+pub fn delete_account_data(user_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM notifications WHERE user_id = ${user_id}".exec()?
+    let _ = sql"DELETE FROM notification_preferences WHERE user_id = ${user_id}".exec()?
+}

@@ -35,6 +35,10 @@ priv fn load_row(id: str) -> Option<MailRow> needs { sql.Db } {
     sql"SELECT id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms FROM mail_outbox WHERE id = ${id}".query_opt<MailRow>() catch { _ => .None }
 }
 
+priv fn make_due(id: str) needs { sql.Db } {
+    let _ = sql"UPDATE mail_outbox SET next_attempt_at_ms = 0 WHERE id = ${id}".exec() catch { _ => 0i64 }
+}
+
 priv fn log_config() -> app.config.Config {
     test_config()
 }
@@ -65,7 +69,6 @@ test "mail migration 8001, empty seed, installed flag, and availability gating" 
         app.db.migrate()?
         assert app.modules.mail.seed() == 0u64
         let ms = app.modules.mail.migrations()
-        assert ms.len() == 1u64
         assert ms[0u64].version == 8001i64
         assert app.modules.installed("mail")
         assert app.modules.mail.available()
@@ -168,18 +171,6 @@ test "mail retry backoff and due checks follow 1m, 5m, 15m, 1h up to five attemp
     assert app.modules.mail.retry_delay_ms(3i64) == 900_000i64
     assert app.modules.mail.retry_delay_ms(4i64) == 3_600_000i64
     assert app.modules.mail.retry_delay_ms(5i64) == 0i64
-    assert app.modules.mail.next_attempt_at_ms(1_000i64, 0i64) == 1_000i64
-    assert app.modules.mail.next_attempt_at_ms(1_000i64, 1i64) == 61_000i64
-    assert app.modules.mail.next_attempt_at_ms(1_000i64, 2i64) == 361_000i64
-    assert app.modules.mail.next_attempt_at_ms(1_000i64, 3i64) == 1_261_000i64
-    assert app.modules.mail.next_attempt_at_ms(1_000i64, 4i64) == 4_861_000i64
-    assert app.modules.mail.next_attempt_at_ms(1_000i64, 5i64) == 4_861_000i64
-    assert app.modules.mail.due_for_attempt(1_000i64, 0i64, 1_000i64)
-    assert !app.modules.mail.due_for_attempt(1_000i64, 1i64, 60_999i64)
-    assert app.modules.mail.due_for_attempt(1_000i64, 1i64, 61_000i64)
-    assert !app.modules.mail.due_for_attempt(1_000i64, 2i64, 360_999i64)
-    assert app.modules.mail.due_for_attempt(1_000i64, 2i64, 361_000i64)
-    assert !app.modules.mail.due_for_attempt(1_000i64, 5i64, 999_999_999_999i64)
 }
 
 @derive(std.Json)
@@ -188,6 +179,7 @@ priv struct PayloadCheck {
     pub to: Vec<str>
     pub subject: str
     pub text: str
+    pub html: str
 }
 
 test "mail transport helpers format From, log email, Resend JSON, and clipped errors" {
@@ -201,7 +193,7 @@ test "mail transport helpers format From, log email, Resend JSON, and clipped er
     assert logged.contains("Subject: Reset password")
     assert logged.contains("X-Mail-Kind: password_reset")
     assert logged.contains("Open https://app.test/reset?t=1")
-    let payload = app.modules.mail.resend_payload("Herman <noreply@example.com>", "user@example.com", "Say \"hi\"\nnow", "Line 1\nLine 2")
+    let payload = app.modules.mail.resend_payload("Herman <noreply@example.com>", "user@example.com", "Say \"hi\"\nnow", "Line 1\nLine 2", "<p>Line 1</p>")
     let decoded = std.json.decode<PayloadCheck>(payload)?
     assert decoded.from == "Herman <noreply@example.com>"
     assert decoded.to.len() == 1u64
@@ -283,8 +275,7 @@ test "mail work respects --limit, transport availability, and never fails when u
         assert app.modules.mail.work(20u64) == 0u64
         let queued: i64 = sql"SELECT COUNT(*) FROM mail_outbox WHERE status = 'queued' AND attempts = 0".scalar<i64>()?
         assert queued == 1i64
-        let captured = std.sys.Stdio.Capture.stderr_text()?
-        assert captured.contains("mail:work skipped:")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("mail:work skipped:")
     }
 }
 
@@ -317,6 +308,7 @@ test "mail work resend posts Bearer JSON to Resend and marks 2xx responses sent"
         assert sent[0u64].url == "https://api.resend.com/emails"
         assert sent[0u64].headers.get("Authorization") == .Some("Bearer re_test_key")
         assert sent[0u64].headers.get("Content-Type") == .Some("application/json")
+        assert sent[0u64].headers.get("Idempotency-Key") is .Some(_)
         let payload = body_text_of(sent[0u64].body.clone())
         let decoded = std.json.decode<PayloadCheck>(payload)?
         assert decoded.from == "Mail Test Starter <noreply@example.com>"
@@ -357,17 +349,21 @@ test "mail work resend records errors, backs off 1m/5m/15m/1h, and fails after f
         assert first.last_error.contains("resend status 500")
         assert first.last_error.contains("provider down")
         assert first.created_at_ms <= now
-        // Backoff: the failed row is not due again immediately (1m window from creation).
+        // Backoff: the failed row is not due again for a minute.
         assert app.modules.mail.work(20u64) == 0u64
-        // Backdate creation so each retry falls due, and fail until the fifth attempt.
-        let old = now - 10_000_000i64
-        let _ = sql"UPDATE mail_outbox SET created_at_ms = ${old} WHERE id = ${id}".exec()?
+        let wait: i64 = sql"SELECT next_attempt_at_ms FROM mail_outbox WHERE id = ${id}".scalar<i64>()?
+        assert wait > now + 50_000i64
+        // Make each retry due at once, and fail until the fifth attempt.
+        make_due(id)
         assert app.modules.mail.work(20u64) == 1u64
         assert (load_row(id.clone()) ?? first).attempts == 2i64
+        make_due(id)
         assert app.modules.mail.work(20u64) == 1u64
         assert (load_row(id.clone()) ?? first).attempts == 3i64
+        make_due(id)
         assert app.modules.mail.work(20u64) == 1u64
         assert (load_row(id.clone()) ?? first).attempts == 4i64
+        make_due(id)
         assert app.modules.mail.work(20u64) == 1u64
         let last = load_row(id.clone()) ?? first
         assert last.attempts == 5i64
@@ -458,4 +454,47 @@ test "mail dev mailbox lists bodies locally and is 404 in production and non-loc
         let page = http.Call.execute(http.ClientRequest.get("http://app.test/dev/mailbox"))?
         assert page.status == 404u16
     }
+}
+
+test "mail claims a row once, hides it while it is being sent, and releases it after a crash" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        app.db.migrate()?
+        assert app.modules.mail.enqueue("generic", "user@example.com", "Hello", "Body")
+        let now = app.identity.now_ms()
+        let rows = app.modules.mail.due_rows(now, 10u64)
+        assert rows.len() == 1u64
+        assert app.modules.mail.claim(rows[0u64], now)
+        assert !app.modules.mail.claim(rows[0u64], now)
+        assert app.modules.mail.due_rows(now, 10u64).is_empty()
+        let later = now + app.modules.mail.CLAIM_MS + 1i64
+        let again = app.modules.mail.due_rows(later, 10u64)
+        assert again.len() == 1u64
+        assert again[0u64].attempts == 1i64
+    }
+}
+
+test "mail erases delivered bodies in production and prunes old rows" {
+    let cfg = resend_config()
+    cfg.env = "production"
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(cfg), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/emails", 200u16, "{}")
+        app.db.migrate()?
+        assert app.modules.mail.enqueue("password_reset", "user@example.com", "Reset", "https://app.test/reset?t=secret")
+        assert app.modules.mail.work(5u64) == 1u64
+        let body: str = sql"SELECT body_text FROM mail_outbox".scalar<str>()?
+        assert body == ""
+        app.modules.mail.prune(app.identity.now_ms() + app.modules.mail.KEEP_MS + 1_000i64)
+        let left: i64 = sql"SELECT COUNT(*) FROM mail_outbox".scalar<i64>()?
+        assert left == 0i64
+    }
+}
+
+test "mail HTML version escapes text and turns link lines into buttons" {
+    let html = app.modules.mail.html_body("A & B", "Reset <now>", "Hi <b>Ann</b>,\n\nOpen this link:\nhttps://app.test/r?a=1&b=2\n\nPreferences: https://app.test/p")
+    assert html.contains("A &amp; B")
+    assert html.contains("Reset &lt;now&gt;")
+    assert html.contains("Hi &lt;b&gt;Ann&lt;/b&gt;,")
+    assert html.contains("href=\"https://app.test/r?a=1&amp;b=2\"")
+    assert html.contains(">Open link</a>")
+    assert html.contains("Preferences: <a href=\"https://app.test/p\"")
 }

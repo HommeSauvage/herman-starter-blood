@@ -31,7 +31,7 @@ test "health, home, asset, and 404 answer over loopback" {
         let home = http.Call.execute(http.ClientRequest.get("http://app.test/"))?
         assert home.status == 200
         let html = home.text()?
-        assert html.contains("Herman Blood Starter")
+        assert html.contains(app.brand.NAME)
         assert html.contains("<meta charset=\"utf-8\">")
         assert html.contains("/assets/app.css")
         let missing = http.Call.execute(http.ClientRequest.get("http://app.test/does-not-exist"))?

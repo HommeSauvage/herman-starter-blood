@@ -1,6 +1,6 @@
 /// Passkeys (WebAuthn) module root: constants, navigation, route table, migrations, seed,
 /// and dispatch. Handlers live in handlers.blood, ceremony logic in ceremonies.blood, SQL in
-/// store.blood, Relying Party/origin derivation in rp.blood, and pages in shell/views.blood.
+/// store.blood, Relying Party/origin derivation in rp.blood, and pages in views.blood.
 ///
 /// Module layout (all in namespace app.modules.passkeys):
 ///   model.blood       request/response structs and small domain value types
@@ -8,7 +8,6 @@
 ///   rp.blood          APP_URL / Origin / Host Relying Party derivation
 ///   ceremonies.blood  begin/verify registration and authentication via web.auth + web.auth.sql
 ///   handlers.blood    HTTP handlers and JSON/HTML error mapping
-///   shell.blood       Tap-tier page shell (external script, same markup as app.ui.page)
 ///   views.blood       sign-in and management pages
 ///   client_js.blood   browser JavaScript served at GET /passkeys/client.js
 namespace app.modules.passkeys
@@ -30,7 +29,7 @@ priv const R_CLIENT_JS: u32 = 508u32
 /// Adds "Passkeys" to the shell navigation only for signed-in users.
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     if signed_in {
-        [app.ui.NavItem { title: "Passkeys", path: "/passkeys", icon: "⚿" }]
+        [app.ui.NavItem { title: "Passkeys", path: "/passkeys", icon: "lock", group: "settings" }]
     } else {
         []
     }

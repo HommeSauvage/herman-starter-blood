@@ -1,0 +1,26 @@
+/// The public home page. This is placeholder copy: replace it with the product's own.
+/// Sections come from app/ui/marketing.blood.
+namespace app.home
+
+pub fn page(user: Option<app.identity.User>) -> http.Response {
+    let signed_in = user is .Some(_)
+    let start_href = if signed_in { "/dashboard" } else { "/register" }
+    let start_label = if signed_in { "Open dashboard" } else { "Create an account" }
+    app.ui.page_with(app.ui.PageOptions { title: app.brand.NAME, active: "/", layout: .Public }, user, { v =>
+        app.ui.hero(mut v, app.ui.Hero {
+            title: "Everything an app needs before its first feature",
+            lede: "Accounts, teams, email, and notifications are in place. Describe what makes your product different and build that.",
+            primary_label: if app.modules.AUTH_ENABLED { start_label.clone() } else { "" },
+            primary_href: start_href.clone(),
+            secondary_label: if app.modules.AUTH_ENABLED && !signed_in { "Sign in" } else { "" },
+            secondary_href: "/login",
+        })
+        app.ui.section(mut v, "Ready on day one", "") { v =>
+            app.ui.feature_grid(mut v, [
+                app.ui.Feature { icon: "shield-check", title: "Secure accounts", text: "Passwords, passkeys, two-factor codes, and active sessions people can review." },
+                app.ui.Feature { icon: "users", title: "Teams", text: "Invite people by email, give them roles, and hand over ownership." },
+                app.ui.Feature { icon: "bell", title: "Notifications", text: "An in-app inbox and email, with preferences for each kind of update." },
+            ])
+        }
+    })
+}

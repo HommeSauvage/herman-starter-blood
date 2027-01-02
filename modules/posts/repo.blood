@@ -3,9 +3,10 @@
 /// `policy.find_owned` is the one ownership decision.
 namespace app.modules.posts
 
-/// Lists published posts newest first. `rowid` breaks same-millisecond ties by insertion order.
-priv fn list_published(limit: i64, offset: i64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, user_id, title, slug, excerpt, body, status, published_at_ms, created_at_ms, updated_at_ms FROM posts WHERE status = 'published' AND published_at_ms > 0 ORDER BY published_at_ms DESC, rowid DESC LIMIT ${limit} OFFSET ${offset}".query_as<Post>()?
+/// Lists published post cards newest first. `body` is fetched only when `excerpt` is empty,
+/// since a non-empty excerpt is the whole card summary. `rowid` breaks same-millisecond ties.
+priv fn list_published(limit: i64, offset: i64) -> Vec<PostCard> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, slug, title, excerpt, CASE WHEN excerpt = '' THEN body ELSE '' END AS body, published_at_ms FROM posts WHERE status = 'published' AND published_at_ms > 0 ORDER BY published_at_ms DESC, rowid DESC LIMIT ${limit} OFFSET ${offset}".query_as<PostCard>()?
 }
 
 /// Counts rows visible on the public index (published with a publish time).
@@ -23,9 +24,15 @@ priv fn find_by_id(id: str) -> Option<Post> needs { sql.Db } fails { sql.Error }
     sql"SELECT id, user_id, title, slug, excerpt, body, status, published_at_ms, created_at_ms, updated_at_ms FROM posts WHERE id = ${id}".query_opt<Post>()?
 }
 
-/// Lists one author's drafts and published posts, most recently updated first.
-priv fn list_for_author(user_id: str) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, user_id, title, slug, excerpt, body, status, published_at_ms, created_at_ms, updated_at_ms FROM posts WHERE user_id = ${user_id} ORDER BY updated_at_ms DESC, rowid DESC".query_as<Post>()?
+/// Counts one author's drafts and published posts (for manage pagination).
+priv fn count_for_author(user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM posts WHERE user_id = ${user_id}".scalar<i64>()?
+}
+
+/// One page of an author's drafts and published posts, most recently updated first, selecting
+/// only the manage-table columns (never `body`/`excerpt`).
+priv fn list_for_author(user_id: str, limit: i64, offset: i64) -> Vec<PostSummary> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, user_id, title, slug, status, published_at_ms, updated_at_ms FROM posts WHERE user_id = ${user_id} ORDER BY updated_at_ms DESC, rowid DESC LIMIT ${limit} OFFSET ${offset}".query_as<PostSummary>()?
 }
 
 /// True when any post already uses `slug`.
@@ -83,4 +90,13 @@ priv fn update_owned(user_id: str, id: str, post: ValidatedPost, now_ms: i64) ->
 priv fn delete_owned(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
     let changed = sql"DELETE FROM posts WHERE id = ${id} AND user_id = ${user_id}".exec()?
     changed > 0i64
+}
+
+// --- account deletion ----------------------------------------------------------------
+
+pub fn account_deletion_problem(_user_id: str) -> str needs { sql.Db } { "" }
+
+/// Deletes the user's drafts. Published posts stay online under "Unknown author".
+pub fn delete_account_data(user_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM posts WHERE user_id = ${user_id} AND status != ${STATUS_PUBLISHED}".exec()?
 }

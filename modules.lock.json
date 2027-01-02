@@ -9,20 +9,21 @@
     "auth": {
       "id": "auth",
       "name": "Accounts & Auth",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "routeBase": 100,
       "routeLimit": 100,
       "providesAuth": true,
       "worker": false,
       "policies": false,
-      "checksum": "sha256:cdd6c042d3e7bb67ecd48cdc50cf5a71d8a545bfd6ea004ae1de00700d751dae",
-      "manifestSha256": "sha256:bb981a79ffd716a07dd0e0804b6c10fd5ed711ca668b3bb1cb1a0b719500329d",
+      "accountData": false,
+      "checksum": "sha256:c1fdb3a32d70d0add288161bcc328ecddf9e199cc37f548ed7c38772eab90d3f",
+      "manifestSha256": "sha256:1be5f062bcfc53e5e46f26a60a91782c92d1ffb465c9ddf5ee3dba5da4698b7b",
       "requires": {
         "toolchain": "0.0.30",
         "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
         "modules": {
-          "mail": "^0.2.0",
-          "notifications": "^0.2.0"
+          "mail": "^0.3.0",
+          "notifications": "^0.3.0"
         }
       },
       "compatibility": {
@@ -41,45 +42,51 @@
       },
       "source": {
         "repository": "git@github.com:HommeSauvage/blood-modules.git",
-        "commit": "c8b9c712e831274da4125a481ee583803fc8f623",
+        "commit": "7a3ef27432b5ea8be4e984ff9cd5475be1f0c9b4",
         "dirty": false
       },
       "files": {
-        "modules/auth/auth.blood": "sha256:a896d6c53ee529593d775b109a62394eb12e3b048370c8e8f97140c3e68da5e6",
-        "modules/auth/handlers.blood": "sha256:0074ada7d1f5387f59d8c7274119f570f2ec589735cc8db8eb03008bf9afb32a",
-        "modules/auth/handlers_two_factor.blood": "sha256:27615f0366e6c7e60772215e60de9a3fc2c217003f62f8acadc17e5c82c4b665",
-        "modules/auth/handlers_verify.blood": "sha256:c0900f6b70ee2b840a757334d65d346fc55a0dadced22c29400df486bbb154fa",
+        "modules/auth/auth.blood": "sha256:3d9c5af73e98a74982815412f25b07c160af8d2358872251451a36e461479f2d",
+        "modules/auth/handlers.blood": "sha256:748016971d133c276d3aa9cefcf87b157ba6ec29e13ac251b461a919730a2231",
+        "modules/auth/handlers_reset.blood": "sha256:60d910fa1a383c5b332cb6a0837877dfb67e79a490dc065ee3dc3bb1f200a6ba",
+        "modules/auth/handlers_settings.blood": "sha256:a5d6993aa07a745c3d458e97cbc2b804a5155182e024542be20a3f2c0ee9dcc4",
+        "modules/auth/handlers_two_factor.blood": "sha256:238362c74c981f9b9b872d8dc73ca42605f2fbf88c94c23004472677fd6ed44c",
+        "modules/auth/handlers_verify.blood": "sha256:fd08d62ce0f1895cc064320844113f73d5b5958ff2125884c823287b9784da8b",
         "modules/auth/passwords.blood": "sha256:53448029568c141287d2904a9ba4fd0441f17a668d92d15a0ad9ea7bbdb03f2e",
-        "modules/auth/security.blood": "sha256:4d319e2cf4233ffca06d935dddac7e99b28be9f12ceb9b9542c21b93a41221b3",
+        "modules/auth/security.blood": "sha256:4df4e34dc6dca882b0f06b1db7b2245d46414fbf451817271948c45f23396ee9",
         "modules/auth/sessions.blood": "sha256:32690f6acad20cb1310492edd78e3f39dd158f2af40dc28a9cadebe3f14ce528",
-        "modules/auth/store.blood": "sha256:fc1206759574601e137d046b167bd45eb9a1b94df95dcfcd0459b1f3036aa4c2",
+        "modules/auth/store.blood": "sha256:11c366075706750db385cf279dc332db5a543d2a5d7d0f37c17d22909a7601ac",
+        "modules/auth/support.blood": "sha256:bd3936fea5bf4886d80f144bcc18374ea800ab6b6e8ad2705353c691c1e49596",
         "modules/auth/totp.blood": "sha256:0135dd3e8533b4d3fe55c6520968ce60593e5658304d3595fd6454eb8df987e2",
-        "modules/auth/views.blood": "sha256:3c0c49c3a06264d0475a980dab928926045b4f3a549a81bf0f5477d634ed270d",
-        "modules/auth/views_security.blood": "sha256:077f5a5a5b4d47593e4c5d9dd7de542544ebd37bef35fc5ecd5d56cb77250500",
-        "modules/auth/views_two_factor.blood": "sha256:2e3426d13e2dce844c8e004568db5d36428ffacdcd4977413d4c5722cc0bf12f",
-        "modules/auth/views_verify.blood": "sha256:d111095251e00b4f83b37de5d1707ebb778655ad7e7bed17bcf293d23037ff1a",
-        "tests/modules/auth/auth_flow_tests.blood": "sha256:a93fef4156bd7110b540e37dd83021b695ff3135c23eb5741835ba971c75eff7",
+        "modules/auth/views.blood": "sha256:a048b0d2f9828aed1c228f7bfc0247341a4ace9313b3cff6d7c5f65bdd3c3194",
+        "modules/auth/views_security.blood": "sha256:a08ed204b5ed5dad751adb01bd7b2ae1c9529b6dbc8bf4450aa2eddc0fd7300a",
+        "modules/auth/views_settings.blood": "sha256:e9d42ed567d3ee398ed04cc5840751644f244c559efcd26038c1a6824fe7b9f3",
+        "modules/auth/views_two_factor.blood": "sha256:788f6cb079b16e343884d9efb75b6f70d99e65d1b3a45fcaf876781a33d1ea5c",
+        "modules/auth/views_verify.blood": "sha256:b211c4b33ed8a21bdae76fe37a98139d82039f80e71be79090f096b3ff10bc51",
+        "tests/modules/auth/auth_flow_tests.blood": "sha256:5c46d9ed4bca8da60be7fe7f74a3d5e5ac8105157ba40d64d2beb33359dcd4e5",
         "tests/modules/auth/auth_next_tests.blood": "sha256:be5c2a56d5b10d136f4b0512879952a94c1222c3d7710f3e47f62c6ce3938e6b",
-        "tests/modules/auth/auth_reset_tests.blood": "sha256:819c145eebbf79c7d7137b9eef85e6a9d123a154772774e340c400a6e2a068f8",
-        "tests/modules/auth/auth_security_tests.blood": "sha256:f31b3d8c8f63fb930f02ab33e98e9915346a41a777fc70c087efc95c8ac8f1a6",
-        "tests/modules/auth/auth_settings_tests.blood": "sha256:527ae219e5207186c7696919a47f158c2e906d586bc344aece188cd3fab87305",
-        "tests/modules/auth/auth_totp_tests.blood": "sha256:6fb20295aed2b7225266b9601aa2f21197fccc7d672b9af5e53d157e99f92135",
+        "tests/modules/auth/auth_regression_tests.blood": "sha256:b1a9dfdccf6120f9b663297ede67081c36f72c6ecd23409b49fed51018736efa",
+        "tests/modules/auth/auth_reset_tests.blood": "sha256:0dd38c3d2e6b31478b0eac7bfe04eccbe70271af81bb1bac6f8bfa189da79e7e",
+        "tests/modules/auth/auth_security_tests.blood": "sha256:3a2307cb36806ca18c283f7a82a77d754455ae90b80fbb02b40275162495ac14",
+        "tests/modules/auth/auth_settings_tests.blood": "sha256:a0e02ab5ea3fbef194779558c5f01d0f63630a873af09b1b5be8b2dc916c6a75",
+        "tests/modules/auth/auth_totp_tests.blood": "sha256:002dc455e045ece7b8929bd4c61765552ea578d26084d6ad7d3ae570772dfca6",
         "tests/modules/auth/auth_totp_vectors_tests.blood": "sha256:5467a5299863395de38600c7226ba71fb76a52aa27533a4148e37ff7902a2bf6",
-        "tests/modules/auth/auth_verify_tests.blood": "sha256:4fee5d02776095fec2b6c780be859654be069c3e79fc8dcbd332da6da6f66331",
-        "tests/modules/auth/support.blood": "sha256:5e46da0c5279f465bc885817ea1ae466f41f63eb648eef4d7451e3c89296b33d"
+        "tests/modules/auth/auth_verify_tests.blood": "sha256:85a3ec7b0556b3aec2a0352d853e3dd96606f4266046b2e1099ade10ffd0fa2d",
+        "tests/modules/auth/support.blood": "sha256:f27fe79d652c70e59b3487475c94c7d7ac6ab8c8f8e4c0fdd656f25203141d7d"
       }
     },
     "mail": {
       "id": "mail",
       "name": "Mail",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "routeBase": 800,
       "routeLimit": 100,
       "providesAuth": false,
       "worker": true,
       "policies": false,
-      "checksum": "sha256:d534193ab7e2e1e7f1bc4e809d07911509843f3d708398c05fe17eda0fbdc0f5",
-      "manifestSha256": "sha256:b03b0f3ccf3bcd0ce22766d31bcbf644f765eb3b15038bf4b8e225e47b8485a2",
+      "accountData": false,
+      "checksum": "sha256:50daadbcfd58e05c204c4f1cf940877500ff6e20ce4e1000619dd36cf750eb35",
+      "manifestSha256": "sha256:9c2be1b0177b104770ea25ba4af27e61c41b1a748b9f866c4b6d095dec45043b",
       "requires": {
         "toolchain": "0.0.30",
         "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
@@ -101,33 +108,35 @@
       },
       "source": {
         "repository": "git@github.com:HommeSauvage/blood-modules.git",
-        "commit": "c8b9c712e831274da4125a481ee583803fc8f623",
+        "commit": "7a3ef27432b5ea8be4e984ff9cd5475be1f0c9b4",
         "dirty": false
       },
       "files": {
+        "modules/mail/html.blood": "sha256:c24321842fbaa2e35b6219c574a4cd37abeb74582527dae74468a768b9966145",
         "modules/mail/links.blood": "sha256:ab50a7525f8abb27ad3d659aad87b03cd7b41c49e3eff7778cec8d1250e304e6",
-        "modules/mail/mail.blood": "sha256:418ae63baa8271b42d880f2b3c12fa34478e5783e5d869fbae5e96b0fcbb5d27",
-        "modules/mail/mailbox.blood": "sha256:60a1d1c364558bdf9996dc0221f999ddd6f60eaf649fb8de55093e48badf7c18",
-        "modules/mail/outbox.blood": "sha256:654c70ff942e22e67f6274fcaa2cd67da422ca16212c401a67f26e28391682e9",
-        "tests/modules/mail/mail_tests.blood": "sha256:5654c280a9a6b9d16835460e81621ccbe1c658e8ded37ea0f60273370a83a615"
+        "modules/mail/mail.blood": "sha256:4345b5afc1811cca71842202081e38f8c93d50330a9b194d349334f2852a5771",
+        "modules/mail/mailbox.blood": "sha256:d97312177cf753c9ba76906b95665e0b7e8ae3c100979c9337ca2e6a4a97dfe9",
+        "modules/mail/outbox.blood": "sha256:0308406cef5a693138c10894a0df459c95f4657a026330cc490313db8eed1b2d",
+        "tests/modules/mail/mail_tests.blood": "sha256:fa22ab22d43d86118e4e39a5273159d9012dad21f28d4bc68693938b403a5fc5"
       }
     },
     "notes": {
       "id": "notes",
       "name": "Notes",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "routeBase": 300,
       "routeLimit": 100,
       "providesAuth": false,
       "worker": false,
       "policies": true,
-      "checksum": "sha256:14c7796f3310df9481e907e5cf5d4222745f89a4f6f456c4167b69c7ff80bd94",
-      "manifestSha256": "sha256:a56197f466d7e5fc5e43b510a5bf327411c7e236c84bf2278eca74385ff4f318",
+      "accountData": true,
+      "checksum": "sha256:3a924f4ae660039a6ccf092cd383df8a2be80a4690f4ed356c564e94069b93bf",
+      "manifestSha256": "sha256:2543c3b655712ee06622d3f81b149e940d9015a6dbd2b2126e36c89e4042a417",
       "requires": {
         "toolchain": "0.0.30",
         "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
         "modules": {
-          "teams": "^0.2.0"
+          "teams": "^0.3.0"
         }
       },
       "compatibility": {
@@ -146,17 +155,17 @@
       },
       "source": {
         "repository": "git@github.com:HommeSauvage/blood-modules.git",
-        "commit": "c8b9c712e831274da4125a481ee583803fc8f623",
+        "commit": "7a3ef27432b5ea8be4e984ff9cd5475be1f0c9b4",
         "dirty": false
       },
       "files": {
-        "modules/notes/forms.blood": "sha256:63f5a165d6412ea3bb4c6e7ecf449364139c413cc299eab1b516476613b78ee0",
-        "modules/notes/listing.blood": "sha256:cb7ad8305b038fb9ae95078b9437099e6ff5da0d5cd70ab25d1b49b77f05471b",
+        "modules/notes/forms.blood": "sha256:097c678efbf7c3fb95032cdcc53bcd7d6daee91a0a4de2381aef3e943c4bf0f8",
+        "modules/notes/listing.blood": "sha256:85fc632c567d130121b4c3af2865abeac97158785104bec56b77396c8da1bee2",
         "modules/notes/model.blood": "sha256:21fe2a73771cc78af20fed9e820ad8d2bfe3180d12880713365c1c8b5cec3ffd",
-        "modules/notes/pages.blood": "sha256:153cb5bccb7d598109427da0fef3dcc0de7eb1b300151232cd8d8460f3084406",
-        "modules/notes/policy.blood": "sha256:ea42b8cf92f084c862ee08829077bebdf9cddbee26ac58f2c5ca174610e9f1d9",
-        "modules/notes/repo.blood": "sha256:170cc6dd4ba79088a27e5856ecb1fd58b5e5e1646e5372bc848d049ff6e8c7ff",
-        "modules/notes/routes.blood": "sha256:f55952abe1d7c752e625f63cb17c0019b4a490a92b3c2ee824d6256061fe64dd",
+        "modules/notes/pages.blood": "sha256:99f83e7fe5611c8a8b52906466f76f57bd4451c9d6a1f883614bdb81d13131ec",
+        "modules/notes/policy.blood": "sha256:ce54c99798e03754e77514f105685e97de20b0d52b651107c0d1169e8d0b2e03",
+        "modules/notes/repo.blood": "sha256:764de6405401d6f0823fa09a9bd9418884353e62f94f683480043a0366ea0ffa",
+        "modules/notes/routes.blood": "sha256:a8c00666f2b0b7a1a2959e5fdd7d4b8c1d9860c0c10592575dadb573c97c869a",
         "modules/notes/seed.blood": "sha256:f98dd085eb9c83983da99ef15b0f7bca7ae44b1ade337962135b9e3b462a6c59",
         "tests/modules/notes/notes_listing_tests.blood": "sha256:b87a52ece1d13741f28f9699a2b4ee3fb6a8013310d76e37de43a963563402d6",
         "tests/modules/notes/notes_policy_tests.blood": "sha256:e0dc1036fa722fdbb10e9337a97f13071ee7c2d79e2f8d17824c3be72213d175",
@@ -169,19 +178,20 @@
     "notifications": {
       "id": "notifications",
       "name": "Notifications",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "routeBase": 700,
       "routeLimit": 100,
       "providesAuth": false,
       "worker": false,
       "policies": false,
-      "checksum": "sha256:af224b557c5c0850b6ab684ec0e8eb82effa7654f6d2ce8f2e94000965f8a13e",
-      "manifestSha256": "sha256:f967a385d9111b3ad57f335776667e738daab09d4632470c2f5b7c0fb2183c6d",
+      "accountData": true,
+      "checksum": "sha256:628bf1bbdf9fe674d4a349df5cbf671fff9d5a5bbfce5f2efa5da3bba94c4f5f",
+      "manifestSha256": "sha256:27a8ec95290314c450f2a64b6c32603b53bb5c8419cf2df3264b3f11e40712d6",
       "requires": {
         "toolchain": "0.0.30",
         "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
         "modules": {
-          "mail": "^0.2.0"
+          "mail": "^0.3.0"
         }
       },
       "compatibility": {
@@ -200,37 +210,38 @@
       },
       "source": {
         "repository": "git@github.com:HommeSauvage/blood-modules.git",
-        "commit": "c8b9c712e831274da4125a481ee583803fc8f623",
+        "commit": "7a3ef27432b5ea8be4e984ff9cd5475be1f0c9b4",
         "dirty": false
       },
       "files": {
         "modules/notifications/delivery.blood": "sha256:ef2cd7954f9c625e49a05d0d1dd4dbcaf8bac010eca4ca12b00fd0233e1d1ed7",
         "modules/notifications/handlers.blood": "sha256:037d0de7ddc81b572f44da580a237bdd9dea5df710384c27090b7bf9a390dabc",
-        "modules/notifications/notifications.blood": "sha256:7f8a7d4f7ef10ef0897ba4e65ca6d4601d20717bc05fd07ed37361826ba7def8",
-        "modules/notifications/pages.blood": "sha256:760db2613dbdbf015ea3410c291890a06778320ddee7b279a1f076a6b03e3317",
-        "modules/notifications/seed.blood": "sha256:b3b5a9fa8328a451b44aad58cfd51e215902ee6f19b29d8f6554335a65619b08",
-        "modules/notifications/store.blood": "sha256:f0bf715a1142b1f529719d38b05a13be13034649e396b94e8e44770430af2b23",
-        "tests/modules/notifications/notifications_tests.blood": "sha256:2e7185562d711466e0441b6d0f6afd99996dfa3bf0b61bc8fa93a321fd409128",
-        "tests/modules/notifications/support.blood": "sha256:cc95608a781ead7ffcc9874e2a62202ae98202af46ae15a638bab0de0340529b"
+        "modules/notifications/notifications.blood": "sha256:968262daf102a2f9558428793b6c8f4ce180df059b076ce36269f18a13141cb7",
+        "modules/notifications/pages.blood": "sha256:49f0457c70845aca84520da2c8817a8a446205e412d39b884c103e63111d0a51",
+        "modules/notifications/seed.blood": "sha256:e37c3d99e78a264f9adf64864bfde8b185e1608704ec1109310545ffa944d1e2",
+        "modules/notifications/store.blood": "sha256:9ad2e72457b48c21765833cb3e801908e78c2267aab98939df275a18fc71da1d",
+        "tests/modules/notifications/notifications_tests.blood": "sha256:68656a3a1164f1da0b45fd6282c939a4c66a49a7caf9e3f2b3d85987369b8f41",
+        "tests/modules/notifications/support.blood": "sha256:8ead34123bd03d72f5db0cadf9a99bd5bd1ca8fca28891df201d403edb466bac"
       }
     },
     "passkeys": {
       "id": "passkeys",
       "name": "Passkeys",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "routeBase": 500,
       "routeLimit": 100,
       "providesAuth": false,
       "worker": false,
       "policies": true,
-      "checksum": "sha256:34f13fe24cb37a8dcf12629f84ed1fecf99953effe18e8d71d95e960a5667c12",
-      "manifestSha256": "sha256:44025570f21e65c989c2a696814ccb5c431eaf0371b1007a41b9d9c386af7b6e",
+      "accountData": true,
+      "checksum": "sha256:f0894ebdc62c4135dd22a59991106fe83e9d8791d204b57c04670116dfb7204c",
+      "manifestSha256": "sha256:4ee18db55e6b65097b5fb383ecce825afe456d878f08da852c5732a97b474263",
       "requires": {
         "toolchain": "0.0.30",
         "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
         "modules": {
-          "auth": "^0.2.0",
-          "notifications": "^0.2.0"
+          "auth": "^0.3.0",
+          "notifications": "^0.3.0"
         }
       },
       "compatibility": {
@@ -249,20 +260,19 @@
       },
       "source": {
         "repository": "git@github.com:HommeSauvage/blood-modules.git",
-        "commit": "c8b9c712e831274da4125a481ee583803fc8f623",
+        "commit": "7a3ef27432b5ea8be4e984ff9cd5475be1f0c9b4",
         "dirty": false
       },
       "files": {
-        "modules/passkeys/ceremonies.blood": "sha256:3e5b7cc8a4d25341801fc3ab114ccc427f201287daa69d8b38a00b22ada6a076",
-        "modules/passkeys/client_js.blood": "sha256:9944f07ef7c16634d60263e48b4dc2134f1cbf5b47f3b15da08d7a841758bf6c",
-        "modules/passkeys/handlers.blood": "sha256:b5e4148081ce0609b79a4f2fb5de263671969980e249d5584523c80d04aef355",
+        "modules/passkeys/ceremonies.blood": "sha256:edb558c2ce22cd042211d1a2d359e68058c57c5f776095f9891f3da97bea06f5",
+        "modules/passkeys/client_js.blood": "sha256:15484971f9081647ce2d109f17d8fe8dfa2238566ef898fd48fcc86324ef1f48",
+        "modules/passkeys/handlers.blood": "sha256:1c53ea538a1dbf6114a7435c00c76e32a94909333fec62ea33bad64265a58089",
         "modules/passkeys/model.blood": "sha256:0b7ed0d7e6efcdefaba8780233f03592b2a3f4e2323ac4954c69a402aaeb9692",
-        "modules/passkeys/passkeys.blood": "sha256:0f0e04680debb2f63d429da80c164d6e21b5bd10a7ee377818b1a3e99c167582",
+        "modules/passkeys/passkeys.blood": "sha256:d6273b724dd561a4d2a83002484a5679ff6ebfb2809b62d833f2478eb267967d",
         "modules/passkeys/policy.blood": "sha256:b0220d468c0df628081f085d8b7b6782a86205e7f7ea1057a1d4a5cbea028acd",
-        "modules/passkeys/rp.blood": "sha256:6b439481a3597a0f691b68212c83415cad9f9cb5d7dce8d7b49c05a7f1a00d1e",
-        "modules/passkeys/shell.blood": "sha256:98403894fea7501432ef2b1e5c977eaebf1eaf044438e7e43f09a16a8989ce18",
-        "modules/passkeys/store.blood": "sha256:82c58f30a2a251b437a65d8d3d05dc3f650037edd1a2052155ce356bb36af47c",
-        "modules/passkeys/views.blood": "sha256:08f556e5eb277d4034dcfcaea7041349e4451a22b842b36e0482b0b1dd4925ae",
+        "modules/passkeys/rp.blood": "sha256:31e371097fc4877857634ecbbce232dd753dd89b68a2fc92eae428111e2f1cbe",
+        "modules/passkeys/store.blood": "sha256:82df483e00fc4786715662641d06590db6f26a4a66472f94a6e0721836b4e8a0",
+        "modules/passkeys/views.blood": "sha256:5807d02cf5af13008a0b61743ab5fc8daf67b5dd8919081a70aff7ba5f71de4e",
         "tests/modules/passkeys/passkeys_authz_tests.blood": "sha256:3021768601de6a9775a41f8ec6bbcf62e033d352a9bd0d3dd4f14a5d37ae26ad",
         "tests/modules/passkeys/passkeys_flow_tests.blood": "sha256:640155760bf122fc42ebb0a7960bce2ac1723bb6929244bf0eee8b9aeb266cd6",
         "tests/modules/passkeys/passkeys_notify_tests.blood": "sha256:3f94b767434e9183fe4385efa7538500b120f45a7f14c7f90bdacaef065f6f65",
@@ -276,14 +286,15 @@
     "posts": {
       "id": "posts",
       "name": "Posts & Blog",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "routeBase": 400,
       "routeLimit": 100,
       "providesAuth": false,
       "worker": false,
       "policies": true,
-      "checksum": "sha256:6e99f20b71886ee5885345ad1a25050585ddfab8c0b15938826e429223ec4a01",
-      "manifestSha256": "sha256:9c81610be41f1b884a1178aff5f22dbec39f0af9ad5bd1685c5dcc566b4bac4e",
+      "accountData": true,
+      "checksum": "sha256:be8aeec4bdab93190b7fc5962d94fef6ca30ce60d940e7933ffd0c7437e345de",
+      "manifestSha256": "sha256:f0b06763c84653a66c07b3c3699d9693b653cf7bda951469d4c62424fa52defb",
       "requires": {
         "toolchain": "0.0.30",
         "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
@@ -305,42 +316,44 @@
       },
       "source": {
         "repository": "git@github.com:HommeSauvage/blood-modules.git",
-        "commit": "c8b9c712e831274da4125a481ee583803fc8f623",
+        "commit": "7a3ef27432b5ea8be4e984ff9cd5475be1f0c9b4",
         "dirty": false
       },
       "files": {
-        "modules/posts/forms.blood": "sha256:b807585b432cee1dbb93bbf26493ab6cf452631c666c1f61904fdad695cf2881",
+        "modules/posts/forms.blood": "sha256:2ed5ca6593fe6ed97067fa4b4f8da8cba5d02a17fff68e57f336d28f72e7a065",
         "modules/posts/inline.blood": "sha256:996e2cdaac45a8df80966bf6d669df67ebeef0694508578e668494cf8331c7c4",
         "modules/posts/markdown.blood": "sha256:dad048e94d2988df74cb3c41ed749fd7bd6a8cdbefc7dfaafd2780f4b52390e3",
-        "modules/posts/model.blood": "sha256:1a609a8565bacfaf6761546ffb3efe724323f62ee309d412c45133070782b87a",
-        "modules/posts/pages.blood": "sha256:e0b8d36de9e13a4ad413c5f0b07fbd3d960f3544499ff333b95cbac6748a9a10",
+        "modules/posts/model.blood": "sha256:e27f3cd3fe26092968bed4cc5186364093bd4c46c673d4d33783288b0701cf4c",
+        "modules/posts/pages.blood": "sha256:b53edba4b3924a7c1d240e83550a67b31b81d39073ffa588a22fc454592e8b93",
         "modules/posts/policy.blood": "sha256:d2a56331f73dcd0bc7e84a3facf7a4b33a9c8ff07aa785649180d9dc18b1ac66",
-        "modules/posts/repo.blood": "sha256:f7af824a765dcdcbab8e5de51e34360f73bbea7202c1d0397528de52a06c6b4b",
-        "modules/posts/routes.blood": "sha256:4dafcb2aa80fc9fbd2cbdca52fb9c52deef64d783a45cb8f31e6a364ed4ad53f",
-        "modules/posts/seed.blood": "sha256:71db1062597816d25ae35eaa285349ae5904e91f06bc3a44f77801737215e880",
-        "tests/modules/posts/markdown_tests.blood": "sha256:3407c3fb54aebe4fc0e78e72d68c7ae640a1643ce0e45ef4cf70c0c341d2cb84",
-        "tests/modules/posts/posts_tests.blood": "sha256:209512859de7686ec964a6dfec2aafd29b2e225723c0f7fe7366b0611c395c70",
-        "tests/modules/posts/seed_tests.blood": "sha256:4c714e2ca4bafc5306c433d4a24820e5eef9b2944b7972f430325c2a3dc3a29b",
-        "tests/modules/posts/support.blood": "sha256:56888792669970167084ae75071ed49895f01579257c3b395d83687095383335"
+        "modules/posts/repo.blood": "sha256:4baa44e4cb2cbf2438f7ab310beff701a47f49c69636e458b4cb41e7c9152a75",
+        "modules/posts/routes.blood": "sha256:9c9729b34eca3779ce4961bd622b977af04087627ac76760cd0fad16ee53be48",
+        "modules/posts/seed.blood": "sha256:aa0e50864f5984017023ee7cbe3acd6293c83cefa3a8ce17e7afb9263b04e70b",
+        "tests/modules/posts/markdown_tests.blood": "sha256:b865e433889d5a22fec935b37e0b70a4a8cd7c14e279bf82d3abbc1e110972dd",
+        "tests/modules/posts/posts_tests.blood": "sha256:84b63d1debdf31950158c7534055096056fa8c7735f894ba455fb44653b82d8e",
+        "tests/modules/posts/seed_tests.blood": "sha256:ac81225d98b33c76fc09e9f4f69674c3789e297cf09694a45c567d4b2486cd6d",
+        "tests/modules/posts/support.blood": "sha256:4d50b7e1b70045025b526e30b3284ce782f393ab93a916ff3f6f4e76e124bfeb"
       }
     },
     "teams": {
       "id": "teams",
       "name": "Teams",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "routeBase": 200,
       "routeLimit": 100,
       "providesAuth": false,
       "worker": false,
       "policies": true,
-      "checksum": "sha256:5ac56159856dfe3218b12b5ec3b72b977a6e5bbf17ad142009765531bd99fbe8",
-      "manifestSha256": "sha256:8436ba2c873e1716d2651e7c650a4032b72bfde097528aaaefc332696bde48af",
+      "accountData": true,
+      "checksum": "sha256:da86a3bd494b64097003db5bb5bf7d9d95599065e3236218d6baf64644a38fed",
+      "manifestSha256": "sha256:08c0dd1095eaa052a8a7e8f9af782844e6fb72f77ce811fb22d6f4dd4526be72",
       "requires": {
         "toolchain": "0.0.30",
         "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
         "modules": {
-          "mail": "^0.2.0",
-          "notifications": "^0.2.0"
+          "auth": "^0.3.0",
+          "mail": "^0.3.0",
+          "notifications": "^0.3.0"
         }
       },
       "compatibility": {
@@ -359,29 +372,29 @@
       },
       "source": {
         "repository": "git@github.com:HommeSauvage/blood-modules.git",
-        "commit": "c8b9c712e831274da4125a481ee583803fc8f623",
+        "commit": "7a3ef27432b5ea8be4e984ff9cd5475be1f0c9b4",
         "dirty": false
       },
       "files": {
-        "modules/teams/components.blood": "sha256:0d803eb6a6ea3b13f0daad6e3121bd5cb28d2d445689133e29189eb40b05e7d5",
-        "modules/teams/confirm_pages.blood": "sha256:f41ccf28d73f5b44dfb25ada5d0547211c837e069fdc4b33fee6c027828de247",
-        "modules/teams/handlers.blood": "sha256:63c1e983cdf2866e57223a4b43ca82f25aaeeff700285af418dcf526edde22a3",
+        "modules/teams/components.blood": "sha256:f2251be253fa3553558b392a9336e3a5ae35a6b4ff3062ad7407921b8f6042b1",
+        "modules/teams/confirm_pages.blood": "sha256:8b1a888a34a7a3bef6ed409d55d3b1d3f4eb0a659acbb363a830c8942a5b1644",
+        "modules/teams/handlers.blood": "sha256:b939637a366b0c43971128c946f5248796a588b6a50c53b19e5f675c7442fc95",
         "modules/teams/handlers_confirm.blood": "sha256:af50cec04abf6198c9109e11c1d9b82b1161d98178d6624fdbd0c1831f7f6a53",
-        "modules/teams/handlers_invitations.blood": "sha256:d0bc7e2a328cd1292a97cc81adf9396bae6265d29da0e2bda2045dd0aa1d39ef",
-        "modules/teams/invitation_pages.blood": "sha256:4f25345ab159b82c07742288fb8d4f908bd62d5879db9b772f5b5df6dddc09af",
+        "modules/teams/handlers_invitations.blood": "sha256:9f6ea8e0e4e7095789711d0b8dfd271f54f00a6e11cc4e97b596c5a4529a0ecc",
+        "modules/teams/invitation_pages.blood": "sha256:da7080349527f49a9b2b401d606d069d5e10b8105d726e69d34eeccd72ba29aa",
         "modules/teams/notify.blood": "sha256:82aeee262bf0cbd480853adbf91aa8cb73afa003dad864a5e87efcf944cab627",
-        "modules/teams/pages.blood": "sha256:69fce12564b21fa5186487169cc75edcbfec7c407669619b643fb497bdc59125",
+        "modules/teams/pages.blood": "sha256:cc16bfdbfac4d471397f5eb111be10f39ae72b43bc89285601206b590cae06c5",
         "modules/teams/policies.blood": "sha256:1eda2f6e5407415932e9bb24f5f7c3c43b04fcd28eec85faf017ee660fb54f84",
-        "modules/teams/routes.blood": "sha256:1027ad9e35e475772826b87b790d3c37b73dd510fbf3de40e77450fd6c0fc25b",
-        "modules/teams/store.blood": "sha256:8932e89e9d16cc1cd76146dee2b2b88fd5d60d80d26a7e3e0f61c3c9def2fcad",
-        "tests/modules/teams/teams_authz_tests.blood": "sha256:74b8c63a2a222dd3de2662c6a506806e9a3dcb146a0044b42b9e03ff5e8c2720",
-        "tests/modules/teams/teams_confirm_delete_tests.blood": "sha256:f6a09de79e8f7d99dc5723f5bde7f1cf272d69164eed3bc0aca1e9aaf64baebc",
-        "tests/modules/teams/teams_core_tests.blood": "sha256:6edea1b1679870fd5e8ab3de3629dd479a2a6dfe31d7a3f5655f926162d033dc",
-        "tests/modules/teams/teams_flow_tests.blood": "sha256:a8c3412a01b29be2b5dcb0647106aae4ef4dbb838f38d43c7a720c9c40a9b015",
+        "modules/teams/routes.blood": "sha256:ca39ceba070ffab2aad2344a734b2edb6bc5fe60e9453f0da8bb9c4c158a317a",
+        "modules/teams/store.blood": "sha256:d465f577fed846903ebaeebec681be0c1f64fcc3112408fd8dcee5cf95b1b04e",
+        "tests/modules/teams/teams_authz_tests.blood": "sha256:5a86a1362e2517dfd796b2c8502a12f185dd96ab79d73c208c1252b55f44c749",
+        "tests/modules/teams/teams_confirm_delete_tests.blood": "sha256:3978ea68405978de7728bf33665e1917c93b7e93db1bd04213dc8146df5bf4ea",
+        "tests/modules/teams/teams_core_tests.blood": "sha256:13f4592aacae94b356e6941f17b618994298be57f0db7fd289c02d8962b89baa",
+        "tests/modules/teams/teams_flow_tests.blood": "sha256:2be63bfacacd39d2d3b63477d688a0d5247da3f0f5c55593b7ec978f5f199576",
         "tests/modules/teams/teams_helpers_tests.blood": "sha256:c3492fb8e53177730fc62ffeb31f87239e6acda015d9b8ad2ae0105748dec317",
-        "tests/modules/teams/teams_invite_notify_tests.blood": "sha256:f61818505777c999116140f92ea40184c1073608c843027d1312696db82f481d",
+        "tests/modules/teams/teams_invite_notify_tests.blood": "sha256:6d6e3657fdab0f21c2797c92e0287aac09a1189af1bb8da34c1b3bc19884ad05",
         "tests/modules/teams/teams_policy_tests.blood": "sha256:5c8a6b0b2b384e87400b349a94026a84343d6321b40b8cb169fd5a9bcb1493da",
-        "tests/modules/teams/teams_transfer_tests.blood": "sha256:bab3a2f2719aff04090ade1417922f428bf4ef831cd4e759582d64bcd22350fa"
+        "tests/modules/teams/teams_transfer_tests.blood": "sha256:28fb5b49e4532c2ec0ae673ec8eee2e6ffc83f56039cc2ca3222847fa877a3ca"
       }
     }
   }

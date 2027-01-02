@@ -185,7 +185,7 @@ pub fn config_from_env_with_db(db_override: str) -> Config needs { std.sys.Env, 
     let trust = env_str("TRUST_FORWARDED_HOST", "") == "1"
     let port = std.num.parse_u64(env_str("PORT", "8080")) ?? 8080u64
     let host = env_str("HOST", if dev { "127.0.0.1" } else { "0.0.0.0" })
-    let app_name = env_str("APP_NAME", "Herman Blood Starter")
+    let app_name = app.brand.NAME.clone()
     let default_transport = if dev { "log" } else { "none" }
     let transport_raw = env_str("MAIL_TRANSPORT", default_transport)
     let mail_transport = if transport_raw.is_empty() {

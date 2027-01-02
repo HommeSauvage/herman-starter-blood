@@ -221,7 +221,7 @@ priv fn form_body_bare(title: str, excerpt: str, body: str) -> str {
 /// Extracts the rendered public article body (between the first article tags), so tests can
 /// assert on rendered markdown without matching the site shell.
 priv fn article_of(html: str) -> str {
-    let marker = "<article class=\"card\">"
+    let marker = "<article class=\"prose medium\">"
     let start = html.find(marker) ?? std.u64.MAX
     if start == std.u64.MAX { return "" }
     let from = start + marker.len()

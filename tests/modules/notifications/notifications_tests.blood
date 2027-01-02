@@ -186,7 +186,7 @@ test "notifications seed creates one welcome for the demo user idempotently" {
         app.db.migrate()?
         // No demo user yet: seed is a no-op.
         assert app.modules.notifications.seed() == 0u64
-        assert app.modules.auth.seed() == 1u64
+        assert app.tests.notifications_support.create_user("demo", "demo@example.com", "demo-password-1", true)
         assert app.modules.notifications.seed() == 1u64
         assert app.modules.notifications.seed() == 0u64
         let row_count: i64 = sql"SELECT COUNT(*) FROM notifications".scalar<i64>()?

@@ -21,17 +21,21 @@ priv fn read_query(req: http.Request, key: str) -> str {
     http.Form.get_cloned(pairs, key) ?? ""
 }
 
-/// Browsers submit textarea line breaks as CRLF; normalize CRLF and lone CR to `\n`.
+/// Browsers submit textarea line breaks as CRLF; normalize CRLF and lone CR to `\n` in one
+/// pass (one allocation instead of two `replace` copies) so a 30k post body copies once.
 priv fn normalize_newlines(raw: str) -> str {
-    raw.replace("\r\n", "\n").replace("\r", "\n")
-}
-
-/// ASCII lowercasing that preserves every other byte (UTF-8 safe).
-priv fn lower_ascii(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    let bytes: [u8] = raw
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1u64 < bytes.len() && bytes[i + 1u64] == '\n' { i += 2u64 } else { i += 1u64 }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
     }
     std.text.from_utf8_lossy(out.view_of())
 }
@@ -45,9 +49,9 @@ priv fn is_ascii_alnum(b: u8) -> bool {
 priv fn validate_fields(draft: PostDraft) -> Result<ValidatedFields, PostErrors> {
     let title = draft.title.trim()
     let slug = draft.slug.trim()
-    let excerpt = normalize_newlines(draft.excerpt.clone()).trim()
-    let body = normalize_newlines(draft.body.clone()).trim()
-    let status = lower_ascii(draft.status.trim())
+    let excerpt = normalize_newlines(draft.excerpt).trim()
+    let body = normalize_newlines(draft.body).trim()
+    let status = std.text.ascii_lower_str(draft.status.trim())
     let errors = PostErrors {
         title: title_error(title),
         slug: slug_error(slug),
@@ -61,7 +65,7 @@ priv fn validate_fields(draft: PostDraft) -> Result<ValidatedFields, PostErrors>
             slug: slug.clone(),
             excerpt: excerpt.clone(),
             body: body.clone(),
-            status: status.clone(),
+            status: status,
         })
     } else {
         .Err(errors)

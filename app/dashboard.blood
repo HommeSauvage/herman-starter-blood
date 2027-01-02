@@ -1,0 +1,60 @@
+/// The signed-in home page. This is the product's page: replace the cards with what its users
+/// come back for. The auth module guards the route and passes the account summary.
+namespace app.dashboard
+
+pub struct Account {
+    pub sessions: i64
+    pub two_factor: bool
+    pub unread: i64
+    pub notice: str
+    /// Recent security events as (label, time in ms), newest first.
+    pub activity: Vec<(str, i64)>
+}
+
+pub fn page(user: app.identity.User, account: Account) -> http.Response needs { std.sys.Clock } {
+    let now = app.identity.now_ms()
+    app.ui.page("Dashboard", .Some(user.clone()), "/dashboard", { v =>
+        app.ui.page_header(mut v, "Dashboard", "Welcome back, ${user.name}.") { _v => }
+        app.ui.alert(mut v, "success", account.notice)
+        v.el("div") { v =>
+            v.attr("class", "grid grid-4")
+            app.ui.stat_card(mut v, "Unread notifications", "${account.unread}", "", "bell")
+            app.ui.stat_card(mut v, "Active sessions", "${account.sessions}", "", "monitor")
+            app.ui.stat_card(mut v, "Two-factor", if account.two_factor { "On" } else { "Off" }, "", "key-round")
+            app.ui.stat_card(mut v, "Member since", app.ui.date_text(user.created_at_ms), "", "calendar")
+        }
+        v.el("div") { v =>
+            v.attr("class", "grid grid-2")
+            app.ui.card(mut v, "Finish setting up", "", { v =>
+                v.el("ul") { v =>
+                    v.attr("class", "item-list")
+                    step(mut v, user.email_verified_at > 0i64, "Verify your email address", "/verify-email", "Verify")
+                    step(mut v, account.two_factor, "Turn on two-factor authentication", "/settings/two-factor", "Set up")
+                    if app.modules.installed("teams") { step(mut v, false, "Create a team and invite people", "/teams", "Open teams") }
+                }
+            })
+            app.ui.card(mut v, "Recent activity", "", { v =>
+                if account.activity.is_empty() {
+                    v.el("p") { v => v.attr("class", "muted"); v.text("Sign-ins and account changes appear here.") }
+                }
+                v.el("ul") { v =>
+                    v.attr("class", "item-list")
+                    for i in 0..account.activity.len() {
+                        v.el("li") { v =>
+                            v.el("span") { v => v.attr("class", "item-main"); v.text(account.activity[i].0) }
+                            v.el("span") { v => v.attr("class", "meta"); app.ui.time_ago(mut v, account.activity[i].1, now) }
+                        }
+                    }
+                }
+            })
+        }
+    })
+}
+
+priv fn step(mut v: web.View<()>, done: bool, title: str, href: str, action: str) {
+    v.el("li") { v =>
+        app.ui.icon(mut v, if done { "circle-check" } else { "arrow-right" })
+        v.el("span") { v => v.attr("class", if done { "item-main muted" } else { "item-main" }); v.text(title.clone()) }
+        if !done { app.ui.link_button(mut v, href, action, "btn btn-secondary btn-sm") }
+    }
+}

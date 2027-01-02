@@ -1,0 +1,137 @@
+/// __TITLE__ route handlers. Every one starts with `guard_verified`, which checks the session,
+/// the verified email, and (for POST) the request's origin.
+namespace app.modules.__ID__
+
+priv const PAGE_SIZE: u64 = 20u64
+
+priv fn handle_list(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let counted: Result<i64, sql.Error> = try { count_items(user.id)? }
+    let total = match counted {
+        .Ok(n) => n.to_u64(),
+        .Err(e) => return failed("count", e),
+    }
+    let pages = if total == 0u64 { 1u64 } else { (total + PAGE_SIZE - 1u64) / PAGE_SIZE }
+    let asked = std.num.parse_u64(query(req, "page")) ?? 1u64
+    let page = if asked < 1u64 { 1u64 } else if asked > pages { pages } else { asked }
+    let listed: Result<Vec<Item>, sql.Error> = try { list_items(user.id, PAGE_SIZE.to_i64(), ((page - 1u64) * PAGE_SIZE).to_i64())? }
+    match listed {
+        .Ok(items) => page_list(move user, items, page, pages, notice_text(query(req, "notice"))),
+        .Err(e) => failed("list", e),
+    }
+}
+
+priv fn handle_new(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    match app.identity.guard_verified(req) {
+        .Ok(user) => page_new(move user, Draft {}, Errors {}, 200u16),
+        .Err(response) => response,
+    }
+}
+
+priv fn handle_create(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Random, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let decision = app.modules.gate().authorize(app.authz.Actor.from_user(user), app.authz.CREATE, app.authz.Resource.new("__ID__"))
+    if !decision.allowed { return app.ui.denied(decision, "You cannot add __ID__.") }
+    let draft = read_draft(req)
+    let errors = validate(draft)
+    if !is_valid(errors) { return page_new(move user, draft, errors, 422u16) }
+    let id = app.identity.new_id() catch { _ => return app.ui.error_page(500u16, "Something went wrong", "Please try again.") }
+    let saved: Result<(), sql.Error> = try { insert_item(id, user.id, draft, app.identity.now_ms())? }
+    done(saved, "create", "created")
+}
+
+priv fn handle_edit(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    match load(req, app.authz.UPDATE) {
+        .Ok((user, item)) => page_edit(move user, item, Draft { name: item.name.clone(), details: item.details.clone() }, Errors {}, 200u16),
+        .Err(response) => response,
+    }
+}
+
+priv fn handle_update(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let (user, item) = match load(req, app.authz.UPDATE) {
+        .Ok(found) => found,
+        .Err(response) => return response,
+    }
+    let draft = read_draft(req)
+    let errors = validate(draft)
+    if !is_valid(errors) { return page_edit(move user, item, draft, errors, 422u16) }
+    let saved: Result<(), sql.Error> = try { update_item(item.id, user.id, draft, app.identity.now_ms())? }
+    done(saved, "update", "updated")
+}
+
+priv fn handle_delete_confirm(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    match load(req, app.authz.DELETE) {
+        .Ok((user, item)) => page_delete(move user, item),
+        .Err(response) => response,
+    }
+}
+
+priv fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let (user, item) = match load(req, app.authz.DELETE) {
+        .Ok(found) => found,
+        .Err(response) => return response,
+    }
+    if form_value(req, "confirm") != "delete" { return page_delete(move user, item) }
+    let removed: Result<(), sql.Error> = try { delete_item(item.id, user.id)? }
+    done(removed, "delete", "deleted")
+}
+
+// --- shared ----------------------------------------------------------------------------
+
+/// The signed-in user and the row named in the path, after the policy allowed `ability`.
+priv fn load(req: http.Request, ability: str) -> Result<(app.identity.User, Item), http.Response> needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match app.identity.guard_verified(req) {
+        .Ok(user) => user,
+        .Err(response) => return .Err(response),
+    }
+    let found: Result<Option<Item>, sql.Error> = try { find_item(req.param(0u64) ?? "")? }
+    let item = match found {
+        .Ok(item) => item,
+        .Err(e) => return .Err(failed("load", e)),
+    }
+    let .Some(item) = item else { return .Err(app.ui.not_found("This page does not exist.")) }
+    let resource = app.authz.Resource { kind: "__ID__", id: item.id.clone(), owner_id: item.user_id.clone() }
+    let decision = app.modules.gate().authorize(app.authz.Actor.from_user(user), ability, resource)
+    if !decision.allowed { return .Err(app.ui.denied(decision, "This page does not exist.")) }
+    .Ok((user, item))
+}
+
+priv fn read_draft(req: http.Request) -> Draft {
+    Draft { name: form_value(req, "name").trim().clone(), details: form_value(req, "details").trim().clone() }
+}
+
+priv fn form_value(req: http.Request, key: str) -> str {
+    http.Form.get_cloned(http.Form.parse(std.text.from_utf8_lossy(req.body_bytes())), key) ?? ""
+}
+
+priv fn query(req: http.Request, key: str) -> str {
+    http.Form.get_cloned(http.Form.parse(std.text.from_utf8_lossy(req.query())), key) ?? ""
+}
+
+/// After a write: back to the list with a notice, so a reload does not repeat the write.
+priv fn done(result: Result<(), sql.Error>, action: str, notice: str) -> http.Response needs { std.sys.Stdio } {
+    match result {
+        .Ok(_) => web.http.see_other("/__ID__?notice=${notice}"),
+        .Err(e) => failed(action, e),
+    }
+}
+
+priv fn failed(action: str, e: sql.Error) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("__ID__: ${action} failed: ${std.text.show(e)}")
+    app.ui.error_page(500u16, "Something went wrong", "Please try again in a moment.")
+}
+
+priv fn notice_text(code: str) -> str {
+    match code {
+        "created" => "Created.",
+        "updated" => "Saved.",
+        "deleted" => "Deleted.",
+        _ => "",
+    }
+}

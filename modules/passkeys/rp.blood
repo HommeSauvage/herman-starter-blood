@@ -168,7 +168,7 @@ priv fn request_host_header(req: http.Request) -> str needs { app.config.AppConf
 /// for POST ceremonies; GET pages derive from Host when no Origin is present.
 priv fn resolve_rp(req: http.Request, require_origin: bool) -> Result<web.auth.RelyingParty, RpFailure> needs { app.config.AppConfig } {
     let configured_name = app.config.AppConfig.app_name().trim().clone()
-    let rp_name = if configured_name.is_empty() { "Herman Blood Starter".clone() } else { configured_name }
+    let rp_name = if configured_name.is_empty() { app.brand.NAME.clone() } else { configured_name }
     let app_url = app.config.AppConfig.app_url().trim().clone()
     let origin_header = req.header("Origin") ?? ""
     let host_header = request_host_header(req)

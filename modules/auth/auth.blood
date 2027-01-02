@@ -34,13 +34,19 @@ priv const R_TWO_FACTOR_CHALLENGE: u32 = 123u32
 priv const R_TWO_FACTOR_CHALLENGE_POST: u32 = 124u32
 priv const R_TWO_FACTOR_CHALLENGE_CANCEL: u32 = 125u32
 priv const R_SESSION_REVOKE: u32 = 126u32
+priv const R_APPEARANCE: u32 = 127u32
+priv const R_APPEARANCE_POST: u32 = 128u32
+priv const R_ACCOUNT_DELETE: u32 = 129u32
 
 /// Signed-in navigation; guests get no module nav items.
 pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     if !signed_in { return [] }
     [
-        app.ui.NavItem { title: "Dashboard", path: "/dashboard", icon: "◇" },
-        app.ui.NavItem { title: "Settings", path: "/settings/profile", icon: "✎" },
+        app.ui.NavItem { title: "Dashboard", path: "/dashboard", icon: "layout-dashboard" },
+        app.ui.NavItem { title: "Profile", path: "/settings/profile", icon: "user", group: "settings" },
+        app.ui.NavItem { title: "Security", path: "/settings/security", icon: "shield-check", group: "settings" },
+        app.ui.NavItem { title: "Two-factor", path: "/settings/two-factor", icon: "key-round", group: "settings" },
+        app.ui.NavItem { title: "Appearance", path: "/settings/appearance", icon: "sun", group: "settings" },
     ]
 }
 
@@ -72,6 +78,9 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/two-factor-challenge", R_TWO_FACTOR_CHALLENGE_POST)?
     b.add(.Get, "/two-factor-challenge/cancel", R_TWO_FACTOR_CHALLENGE_CANCEL)?
     b.add(.Post, "/settings/sessions/{id}/revoke", R_SESSION_REVOKE)?
+    b.add(.Get, "/settings/appearance", R_APPEARANCE)?
+    b.add(.Post, "/settings/appearance", R_APPEARANCE_POST)?
+    b.add(.Post, "/settings/account/delete", R_ACCOUNT_DELETE)?
 }
 
 /// Forward-only additive DDL: login throttling, password resets, email verification, TOTP,
@@ -242,6 +251,9 @@ pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.S
         R_TWO_FACTOR_CHALLENGE_POST => handle_two_factor_challenge_post(req),
         R_TWO_FACTOR_CHALLENGE_CANCEL => handle_two_factor_challenge_cancel(req),
         R_SESSION_REVOKE => handle_session_revoke_post(req),
+        R_APPEARANCE => handle_appearance_get(req),
+        R_APPEARANCE_POST => handle_appearance_post(req),
+        R_ACCOUNT_DELETE => handle_account_delete_post(req),
         _ => app.ui.error_page(404u16, "Not found", "The page does not exist."),
     }
 }
@@ -297,7 +309,7 @@ priv fn query_value(req: http.Request, name: str) -> str {
 
 /// Only local, single-slash paths are accepted as post-login redirect targets.
 /// Off-site URLs, protocol-relative URLs, backslashes, control bytes and auth-loop paths fall back.
-priv fn safe_next(raw: str, fallback: str) -> str {
+pub fn safe_next(raw: str, fallback: str) -> str {
     let trimmed = raw.trim()
     if trimmed.is_empty() || trimmed.len() > 512u64 { return fallback.clone() }
     if !trimmed.starts_with("/") { return fallback.clone() }
@@ -352,18 +364,4 @@ priv fn clear_two_factor_cookie(move resp: http.Response) -> http.Response needs
 
 priv fn cleared_two_factor_redirect(target: str) -> http.Response needs { app.config.AppConfig } {
     clear_two_factor_cookie(web.http.see_other(target))
-}
-
-/// Fire-and-forget security alert through the notifications module (in-app + email) with a
-/// direct transactional-mail fallback. Records an audit entry. Never include secrets, tokens,
-/// passwords, codes, or full links in title/body.
-priv fn notify_security_alert(req: http.Request, user_id: str, kind: str, title: str, body: str, action_path: str) needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
-    audit_event(req, user_id.clone(), kind, "ok")
-    let sent = app.modules.notifications.notify_security(req, user_id.clone(), kind, title.clone(), body.clone(), action_path.clone())
-    if sent { return }
-    let .Some(user) = app.identity.find_user_by_id(user_id) else { return }
-    if user.email.is_empty() || !app.modules.mail.available() { return }
-    let link = if action_path.is_empty() { "" } else { absolute_link(req, action_path.clone()) }
-    let text = if link.is_empty() { body } else { "${body}\n\n${link}" }
-    let _ = app.modules.mail.enqueue("security", user.email, title, text)
 }
