@@ -75,8 +75,9 @@ To see what a module or the kit offers: `grep -h "^pub fn" modules/teams/*.blood
   redirect with 303 after success. Deletes get a confirmation page (`app.ui.confirm_form`).
 - Filter, count, and page lists in SQL. Select only the columns the list shows.
 - Use the kit and the CSS tokens. No inline styles or scripts: the page policy blocks them.
-- Migrations only go forward. Never edit one that has shipped. New versions are UTC timestamps,
-  `YYYYMMDDHHMMSS`, so they always sort last.
+- Migrations only go forward. Never edit one that has shipped. A new version is the current UTC
+  time, `YYYYMMDDHHMMSS`, or the highest existing version plus 1 when that is later:
+  `grep -rhoE "version: [0-9]{14}" app modules | sort | tail -1`.
 - A module that stores personal data exports `delete_account_data(user_id)`, so that deleting an
   account deletes it too.
 - After adding, renaming, or deleting module files, run `./scripts/modules.sh lock`.

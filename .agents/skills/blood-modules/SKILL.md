@@ -68,7 +68,9 @@ sql.Migration { version: 20270115093000i64, name: "invoices_add_due_date", up: "
 ```
 
 - The version is the current UTC time as `YYYYMMDDHHMMSS`. A version lower than one already applied
-  is rejected at startup, which is why short numbers do not work.
+  is rejected at startup, which is why short numbers do not work. If the app already has a version
+  later than now, use that one plus 1. To see the highest:
+  `grep -rhoE "version: [0-9]{14}" app modules | sort | tail -1`.
 - Never edit or renumber a migration that has run anywhere else. Add another one.
 - The older modules have short version numbers. Leave them.
 
