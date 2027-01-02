@@ -117,25 +117,6 @@ priv fn find_authorized(actor: app.authz.Actor, note_id: str, ability: str, gate
     .Some(note)
 }
 
-/// All notes visible to `actor` (view ability), newest first: own personal notes, every note in
-/// their current teams, and own orphaned team notes. Candidate SQL narrows by author/membership;
-/// every candidate is then checked through the gate (one authorization decision).
-priv fn visible_notes(actor: app.authz.Actor, choices: Vec<app.modules.teams.TeamChoice>, gate: app.authz.Gate) -> Vec<Note> needs { sql.Db } fails { sql.Error } {
-    let team_ids: Vec<str> = []
-    for i in 0..choices.len() {
-        team_ids.push(choices[i].id.clone())
-    }
-    let candidates = list_candidates(actor.id, team_ids)?
-    let visible: Vec<Note> = []
-    for i in 0..candidates.len() {
-        let resource = note_resource(actor, candidates[i])
-        if gate.allows(actor, app.authz.VIEW, resource) {
-            visible.push(candidates[i].clone())
-        }
-    }
-    visible
-}
-
 /// Resolves a submitted visibility value (`""` = Personal, else a team id) through the gate's
 /// `create` ability: personal is allowed for signed-in actors; a team id requires current
 /// membership (actor_team_role non-empty). Returns the canonical team id or a form error.

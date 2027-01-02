@@ -46,13 +46,18 @@ priv fn is_public(post: Post) -> bool {
     post.status == STATUS_PUBLISHED && post.published_at_ms > 0i64
 }
 
-priv fn post_resource(post: Post) -> app.authz.Resource {
+/// Pure Resource snapshot from explicit fields, so list rows need no full `Post` copy.
+priv fn post_resource_parts(id: str, owner_id: str, public: bool) -> app.authz.Resource {
     app.authz.Resource {
         kind: "post",
-        id: post.id.clone(),
-        owner_id: post.user_id.clone(),
-        is_public: is_public(post),
+        id: id.clone(),
+        owner_id: owner_id.clone(),
+        is_public: public,
     }
+}
+
+priv fn post_resource(post: Post) -> app.authz.Resource {
+    post_resource_parts(post.id, post.user_id, is_public(post))
 }
 
 /// Finds a post the signed-in author may edit/delete. Missing and foreign posts both return
@@ -62,7 +67,7 @@ priv fn find_owned(user: app.identity.User, post_id: str) -> Option<Post> needs 
     let .Some(post) = found else { return .None }
     let gate = app.modules.gate()
     let actor = app.authz.Actor.from_user(user)
-    if !gate.allows(actor, app.authz.UPDATE, post_resource(post.clone())) {
+    if !gate.allows(actor, app.authz.UPDATE, post_resource(post)) {
         return .None
     }
     .Some(post)

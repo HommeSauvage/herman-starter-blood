@@ -7,10 +7,14 @@ priv const PAGE_SIZE: u64 = 10u64
 /// Reserved `team` query value for the Personal filter (own personal + orphaned own notes).
 priv const FILTER_PERSONAL: str = "personal"
 
-/// A note ready to render in the list: visibility label and badge tone resolved from the teams
-/// helper API (Personal / current team name / Former team).
+/// A note row ready to render in the list (no body): visibility label and badge tone are
+/// resolved in SQL from the current teams table (Personal / current team name / Former team).
+@derive(sql.Row)
 priv struct NoteRow {
-    pub note: Note
+    pub id: str
+    pub title: str
+    pub updated_at_ms: i64
+    pub author_name: str
     pub visibility: str
     pub tone: str
 }
@@ -49,39 +53,6 @@ priv fn parse_team_filter(raw: str, choices: Vec<app.modules.teams.TeamChoice>) 
     ("", true)
 }
 
-/// True when `note` matches a resolved filter value ("" All, "personal", or a team id).
-/// "personal" includes the author's orphaned team notes (their team was deleted).
-priv fn matches_filter(note: Note, filter: str) -> bool needs { sql.Db } {
-    if filter.is_empty() { return true }
-    if filter == FILTER_PERSONAL {
-        return note.team_id.is_empty() || is_orphan(note)
-    }
-    note.team_id == filter
-}
-
-/// Case-insensitive (ASCII) substring match over title and body; empty query matches all.
-priv fn matches_search(note: Note, needle_lower: str) -> bool {
-    if needle_lower.is_empty() { return true }
-    let title_lower = std.text.ascii_lower_str(note.title)
-    if title_lower.contains(needle_lower) { return true }
-    let body_lower = std.text.ascii_lower_str(note.body)
-    body_lower.contains(needle_lower)
-}
-
-/// Adds the visibility label and badge tone to each note for rendering.
-priv fn note_rows(notes: Vec<Note>) -> Vec<NoteRow> needs { sql.Db } {
-    let rows: Vec<NoteRow> = []
-    for i in 0..notes.len() {
-        let label = visibility_label(notes[i])
-        rows.push(NoteRow {
-            note: notes[i].clone(),
-            visibility: label.0.clone(),
-            tone: label.1.clone(),
-        })
-    }
-    rows
-}
-
 /// Base URL for `app.ui.pagination`: `/notes` plus the active `team`/`q` query string, so
 /// page links preserve the current search and team filter.
 priv fn pager_path(q: str, filter: str) -> str {
@@ -114,48 +85,44 @@ priv fn count_label(total: u64, start: u64, end: u64) -> str {
     "Showing ${start}-${end} of ${total} notes"
 }
 
-/// Resolves filters, search, pagination, count, and row labels for GET /notes. `visible` must
-/// already be access-filtered by `policy.visible_notes`; this never widens visibility.
-priv fn build_list_state(visible: Vec<Note>, choices: Vec<app.modules.teams.TeamChoice>, q_raw: str, team_raw: str, page_raw: str) -> ListState needs { sql.Db } {
-    let q = q_raw.trim()
-    let filter = parse_team_filter(team_raw, choices)
-    let filter_value = filter.0.clone()
-    let fallback = filter.1
+/// Resolves filters, search, count, and one page of rows for GET /notes. Visibility, team
+/// filter, search, COUNT, and LIMIT/OFFSET all run in SQL, so a user with thousands of notes
+/// only loads the ten rows that render.
+priv fn build_list_state(user_id: str, move choices: Vec<app.modules.teams.TeamChoice>, q_raw: str, team_raw: str, page_raw: str) -> ListState needs { sql.Db } fails { sql.Error } {
+    let q = q_raw.trim().clone()
+    let parsed_filter = parse_team_filter(team_raw, choices)
+    let filter_value = parsed_filter.0
+    let fallback = parsed_filter.1
     let needle = std.text.ascii_lower_str(q)
-    let matched: Vec<Note> = []
-    for i in 0..visible.len() {
-        if matches_filter(visible[i], filter_value) && matches_search(visible[i], needle) {
-            matched.push(visible[i].clone())
-        }
+    let team_ids: Vec<str> = Vec.with_capacity(choices.len())
+    for i in 0..choices.len() {
+        team_ids.push(choices[i].id.clone())
     }
-    let total = matched.len()
+    let count = count_visible(user_id, team_ids, filter_value, needle)?
+    let total = if count < 0i64 { 0u64 } else { count.to_u64() }
     let total_pages = if total == 0u64 { 1u64 } else { (total + PAGE_SIZE - 1u64) / PAGE_SIZE }
     let parsed = std.num.parse_u64(page_raw.trim()) ?? 1u64
     let page = if parsed == 0u64 { 1u64 } else if parsed > total_pages { total_pages } else { parsed }
     let start_index = (page - 1u64) * PAGE_SIZE
     let end_index = std.num.min<u64>(start_index + PAGE_SIZE, total)
-    let page_notes: Vec<Note> = []
-    let index = start_index
-    while index < end_index {
-        page_notes.push(matched[index].clone())
-        index += 1u64
-    }
+    let rows = list_visible_page(user_id, team_ids, filter_value, needle, PAGE_SIZE.to_i64(), start_index.to_i64())?
     let start = if total == 0u64 { 0u64 } else { start_index + 1u64 }
     let end = if total == 0u64 { 0u64 } else { end_index }
     let filtered = !q.is_empty() || !filter_value.is_empty()
     let label = count_label(total, start, end)
+    let pager = pager_path(q, filter_value)
     ListState {
-        rows: note_rows(page_notes),
-        choices: choices.clone(),
-        q: q.clone(),
-        filter_value: filter_value.clone(),
+        rows: rows,
+        choices: choices,
+        q: q,
+        filter_value: filter_value,
         page: page,
         total_pages: total_pages,
         total: total,
         count_label: label,
         filtered: filtered,
         fallback: fallback,
-        pager_path: pager_path(q, filter_value),
+        pager_path: pager,
     }
 }
 

@@ -7,6 +7,8 @@ priv const STATUS_PUBLISHED: str = "published"
 
 /// Posts per public index page (Laravel reference uses nine).
 priv const POSTS_PER_PAGE: u64 = 9u64
+/// Posts per author manage page; keeps the author's list bounded as their archive grows.
+priv const POSTS_PER_MANAGE_PAGE: u64 = 10u64
 
 /// Field limits enforced on every create and update. Lengths count Unicode scalar values.
 priv const TITLE_MAX: u64 = 140u64
@@ -29,6 +31,30 @@ priv struct Post {
     pub status: str
     pub published_at_ms: i64
     pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// Public index card row: no author/status/created fields, and `body` is selected only when
+/// `excerpt` is empty (the only case a card derives its summary from the body).
+@derive(sql.Row)
+priv struct PostCard {
+    pub id: str
+    pub slug: str
+    pub title: str
+    pub excerpt: str
+    pub body: str
+    pub published_at_ms: i64
+}
+
+/// Author manage row: list columns only; the manage table never renders the body or excerpt.
+@derive(sql.Row)
+priv struct PostSummary {
+    pub id: str
+    pub user_id: str
+    pub title: str
+    pub slug: str
+    pub status: str
+    pub published_at_ms: i64
     pub updated_at_ms: i64
 }
 

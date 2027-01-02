@@ -80,7 +80,7 @@ pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.S
 priv fn handle_list(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
     let user = app.identity.current_user(req)
     let gate = app.modules.gate()
-    let actor = app.authz.Actor.from_optional(user.clone())
+    let actor = app.authz.Actor.from_optional(user)
     let decision = gate.authorize(actor, app.authz.VIEW_ANY, app.authz.Resource.new("post"))
     if !decision.allowed { return app.ui.denied(decision, "You are not allowed to view posts.") }
     let counted: Result<i64, sql.Error> = try { count_published()? }
@@ -94,7 +94,7 @@ priv fn handle_list(req: http.Request) -> http.Response needs { sql.Db, web.auth
     let parsed = std.num.parse_u64(requested.trim()) ?? 1u64
     let page = if parsed == 0u64 { 1u64 } else if parsed > total_pages { total_pages } else { parsed }
     let offset = (page - 1u64) * POSTS_PER_PAGE
-    let listed: Result<Vec<Post>, sql.Error> = try { list_published(POSTS_PER_PAGE.to_i64(), offset.to_i64())? }
+    let listed: Result<Vec<PostCard>, sql.Error> = try { list_published(POSTS_PER_PAGE.to_i64(), offset.to_i64())? }
     let posts = match listed {
         .Ok(posts) => posts,
         .Err(e) => return server_error("list posts", e),
@@ -113,8 +113,8 @@ priv fn handle_show(req: http.Request) -> http.Response needs { sql.Db, web.auth
     }
     let .Some(post) = post else { return not_found() }
     let gate = app.modules.gate()
-    let actor = app.authz.Actor.from_optional(user.clone())
-    if !gate.allows(actor, app.authz.VIEW, post_resource(post.clone())) { return not_found() }
+    let actor = app.authz.Actor.from_optional(user)
+    if !gate.allows(actor, app.authz.VIEW, post_resource(post)) { return not_found() }
     let author_name = match app.identity.find_user_by_id(post.user_id.clone()) {
         .Some(author) => if author.name.trim().is_empty() { "Unknown author".clone() } else { author.name.clone() },
         .None => "Unknown author".clone(),
@@ -129,15 +129,25 @@ priv fn handle_manage(req: http.Request) -> http.Response needs { sql.Db, web.au
         .Err(response) => return response,
     }
     let gate = app.modules.gate()
-    let actor = app.authz.Actor.from_user(user.clone())
+    let actor = app.authz.Actor.from_user(user)
     let decision = gate.authorize(actor, app.authz.VIEW_ANY, app.authz.Resource.new("post"))
     if !decision.allowed { return app.ui.denied(decision, "You are not allowed to manage posts.") }
-    let listed: Result<Vec<Post>, sql.Error> = try { list_for_author(user.id.clone())? }
+    let counted: Result<i64, sql.Error> = try { count_for_author(user.id)? }
+    let count = match counted {
+        .Ok(n) => n,
+        .Err(e) => return server_error("count author posts", e),
+    }
+    let total_count = if count < 0i64 { 0u64 } else { count.to_u64() }
+    let total_pages = if total_count == 0u64 { 1u64 } else { (total_count + POSTS_PER_MANAGE_PAGE - 1u64) / POSTS_PER_MANAGE_PAGE }
+    let parsed = std.num.parse_u64(read_query(req, "page").trim()) ?? 1u64
+    let page = if parsed == 0u64 { 1u64 } else if parsed > total_pages { total_pages } else { parsed }
+    let offset = (page - 1u64) * POSTS_PER_MANAGE_PAGE
+    let listed: Result<Vec<PostSummary>, sql.Error> = try { list_for_author(user.id, POSTS_PER_MANAGE_PAGE.to_i64(), offset.to_i64())? }
     let posts = match listed {
         .Ok(posts) => posts,
         .Err(e) => return server_error("list author posts", e),
     }
-    page_manage(move user, posts, read_query(req, "notice"))
+    page_manage(move user, posts, page, total_pages, read_query(req, "notice"))
 }
 
 /// GET /posts/new: create form (signed-in authors only).
@@ -147,7 +157,7 @@ priv fn handle_new(req: http.Request) -> http.Response needs { sql.Db, web.auth.
         .Err(response) => return response,
     }
     let gate = app.modules.gate()
-    let actor = app.authz.Actor.from_user(user.clone())
+    let actor = app.authz.Actor.from_user(user)
     let decision = gate.authorize(actor, app.authz.CREATE, app.authz.Resource.new("post"))
     if !decision.allowed { return app.ui.denied(decision, "Verify your email before writing posts.") }
     page_new(move user, empty_draft(), empty_errors())
@@ -160,7 +170,7 @@ priv fn handle_create(req: http.Request) -> http.Response needs { sql.Db, web.au
         .Err(response) => return response,
     }
     let gate = app.modules.gate()
-    let actor = app.authz.Actor.from_user(user.clone())
+    let actor = app.authz.Actor.from_user(user)
     let decision = gate.authorize(actor, app.authz.CREATE, app.authz.Resource.new("post"))
     if !decision.allowed { return app.ui.denied(decision, "Verify your email before writing posts.") }
     let draft = read_draft(req)
@@ -270,7 +280,7 @@ priv fn handle_delete_confirm(req: http.Request) -> http.Response needs { sql.Db
         .Err(response) => return response,
     }
     let post_id = req.param(0u64) ?? ""
-    let found: Result<Option<Post>, sql.Error> = try { find_owned(user.clone(), post_id)? }
+    let found: Result<Option<Post>, sql.Error> = try { find_owned(user, post_id)? }
     let owned = match found {
         .Ok(owned) => owned,
         .Err(e) => return server_error("delete confirm load", e),
@@ -278,7 +288,7 @@ priv fn handle_delete_confirm(req: http.Request) -> http.Response needs { sql.Db
     let .Some(post) = owned else { return not_found() }
     let gate = app.modules.gate()
     let actor = app.authz.Actor.from_user(user)
-    if !gate.allows(actor, app.authz.DELETE, post_resource(post.clone())) { return not_found() }
+    if !gate.allows(actor, app.authz.DELETE, post_resource(post)) { return not_found() }
     page_confirm_delete(move user, post, "".clone())
 }
 
@@ -289,15 +299,15 @@ priv fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, web.au
         .Err(response) => return response,
     }
     let post_id = req.param(0u64) ?? ""
-    let found: Result<Option<Post>, sql.Error> = try { find_owned(user.clone(), post_id.clone())? }
+    let found: Result<Option<Post>, sql.Error> = try { find_owned(user, post_id.clone())? }
     let owned = match found {
         .Ok(owned) => owned,
         .Err(e) => return server_error("delete load", e),
     }
     let .Some(post) = owned else { return not_found() }
     let gate = app.modules.gate()
-    let actor = app.authz.Actor.from_user(user.clone())
-    if !gate.allows(actor, app.authz.DELETE, post_resource(post.clone())) { return not_found() }
+    let actor = app.authz.Actor.from_user(user)
+    if !gate.allows(actor, app.authz.DELETE, post_resource(post)) { return not_found() }
     let pairs = http.Form.parse(std.text.from_utf8_lossy(req.body_bytes()))
     let confirm = http.Form.get_cloned(pairs, "confirm") ?? ""
     if confirm != "delete" {

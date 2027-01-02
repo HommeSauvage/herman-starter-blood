@@ -263,7 +263,7 @@ priv fn public_page(title: str, description: str, canonical: str, og_type: str, 
 // --- public pages ----------------------------------------------------------------------
 
 /// GET /posts: published posts newest first, card grid, pagination, empty state, SEO head.
-priv fn page_public_index(user: Option<app.identity.User>, posts: Vec<Post>, page: u64, total_pages: u64) -> http.Response needs { app.config.AppConfig } {
+priv fn page_public_index(user: Option<app.identity.User>, posts: Vec<PostCard>, page: u64, total_pages: u64) -> http.Response needs { app.config.AppConfig } {
     let app_name = app.config.AppConfig.app_name()
     let seo_title = "Posts · ${app_name}"
     let description = "Guides, release notes, and lessons from the ${app_name} team."
@@ -299,7 +299,7 @@ priv fn page_public_index(user: Option<app.identity.User>, posts: Vec<Post>, pag
                 for k in 0..posts.len() {
                     let slug = posts[k].slug.clone()
                     let title = posts[k].title.clone()
-                    let summary = card_summary(posts[k].excerpt.clone(), posts[k].body.clone())
+                    let summary = card_summary(posts[k].excerpt, posts[k].body)
                     let date = format_date(posts[k].published_at_ms)
                     let full = format_time(posts[k].published_at_ms)
                     v.el("a") { v =>
@@ -333,7 +333,7 @@ priv fn page_public_detail(user: Option<app.identity.User>, post: Post, author_n
     let app_name = app.config.AppConfig.app_name()
     let title = post.title.clone()
     let seo_title = "${title} · ${app_name}"
-    let description = meta_description(post.excerpt.clone(), post.body.clone(), title.clone(), app_name.clone())
+    let description = meta_description(post.excerpt, post.body, title, app_name)
     let canonical = canonical_url("/posts/${post.slug}")
     let excerpt = post.excerpt.trim().clone()
     let date = format_date(post.published_at_ms)
@@ -371,7 +371,7 @@ priv fn page_public_detail(user: Option<app.identity.User>, post: Post, author_n
                             }
                         }
                     }
-                    render_markdown(mut v, post.body.clone())
+                    render_markdown(mut v, post.body)
                 }
             }
         }
@@ -381,16 +381,17 @@ priv fn page_public_detail(user: Option<app.identity.User>, post: Post, author_n
 // --- author pages ----------------------------------------------------------------------
 
 /// GET /posts/manage: the signed-in author's drafts and published posts with status badges.
-priv fn page_manage(move user: app.identity.User, posts: Vec<Post>, notice: str) -> http.Response {
+priv fn page_manage(move user: app.identity.User, posts: Vec<PostSummary>, page: u64, total_pages: u64, notice: str) -> http.Response {
     let notice_msg = notice_message(notice)
     let gate = app.modules.gate()
-    let actor = app.authz.Actor.from_user(user.clone())
+    let actor = app.authz.Actor.from_user(user)
     let can_edit: Vec<bool> = []
     let can_delete: Vec<bool> = []
     for k in 0..posts.len() {
-        let resource = post_resource(posts[k].clone())
-        can_edit.push(gate.can(actor.clone(), app.authz.UPDATE, resource.clone()))
-        can_delete.push(gate.can(actor.clone(), app.authz.DELETE, resource))
+        let published = posts[k].status == STATUS_PUBLISHED && posts[k].published_at_ms > 0i64
+        let resource = post_resource_parts(posts[k].id, posts[k].user_id, published)
+        can_edit.push(gate.can(actor, app.authz.UPDATE, resource))
+        can_delete.push(gate.can(actor, app.authz.DELETE, resource))
     }
     app.ui.page("Manage posts", .Some(user), "/posts/manage", { v =>
         app.ui.page_header(mut v, "Manage posts", "Drafts and published posts you have written.") { v =>
@@ -465,6 +466,9 @@ priv fn page_manage(move user: app.identity.User, posts: Vec<Post>, notice: str)
                         }
                     }
                 }
+            }
+            if total_pages > 1u64 {
+                app.ui.pagination(mut v, page, total_pages, "/posts/manage")
             }
         }
     })

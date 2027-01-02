@@ -84,12 +84,12 @@ priv fn page_index(move user: app.identity.User, move state: ListState, notice: 
                         }
                         v.el("tbody") { v =>
                             for i in 0..rows.len() {
-                                let id = rows[i].note.id.clone()
-                                let title = rows[i].note.title.clone()
+                                let id = rows[i].id.clone()
+                                let title = rows[i].title.clone()
                                 let visibility = rows[i].visibility.clone()
                                 let tone = rows[i].tone.clone()
-                                let author = rows[i].note.author_name.clone()
-                                let updated = format_time(rows[i].note.updated_at_ms)
+                                let author = rows[i].author_name.clone()
+                                let updated = format_time(rows[i].updated_at_ms)
                                 v.el("tr") { v =>
                                     v.el("td") { v =>
                                         v.attr("data-label", "Note")

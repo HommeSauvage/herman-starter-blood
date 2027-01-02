@@ -101,12 +101,11 @@ priv fn handle_list(req: http.Request) -> http.Response needs { sql.Db, web.auth
         return app.ui.error_page(403u16, "Forbidden", "You cannot view notes.")
     }
     let choices = app.modules.teams.choices_for_user(user.id)
-    let visible: Result<Vec<Note>, sql.Error> = try { visible_notes(actor, choices, gate)? }
-    let notes = match visible {
-        .Ok(notes) => notes,
+    let listed: Result<ListState, sql.Error> = try { build_list_state(user.id, move choices, read_query(req, "q"), read_query(req, "team"), read_query(req, "page"))? }
+    let state = match listed {
+        .Ok(state) => state,
         .Err(e) => return server_error("list notes", e),
     }
-    let state = build_list_state(notes, choices, read_query(req, "q"), read_query(req, "team"), read_query(req, "page"))
     let notice = notice_message(read_query(req, "notice"))
     page_index(move user, move state, notice)
 }

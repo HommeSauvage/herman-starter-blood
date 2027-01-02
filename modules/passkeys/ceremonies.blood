@@ -10,7 +10,7 @@ namespace app.modules.passkeys
 
 priv fn contains_str(xs: [str], target: str) -> bool {
     for i in 0..xs.len() {
-        if web.auth.ct_eq_str(xs[i].clone(), target.clone()) { return true }
+        if web.auth.ct_eq_str(xs[i], target) { return true }
     }
     false
 }
@@ -19,7 +19,7 @@ priv fn contains_str(xs: [str], target: str) -> bool {
 /// Throttled requests still consume a valid challenge so it cannot be replayed after the
 /// throttle window; malformed clientData is ignored.
 priv fn burn_challenge(client_data_b64: str, now_ms: i64) needs { sql.Db } {
-    let raw = web.auth.base64url_decode_strict(client_data_b64.clone(), web.auth.MAX_CLIENT_DATA_BYTES) catch { _ => return }
+    let raw = web.auth.base64url_decode_strict(client_data_b64, web.auth.MAX_CLIENT_DATA_BYTES) catch { _ => return }
     let cd = web.auth.parse_client_data_json(raw) catch { _ => return }
     let ch_hash = web.auth.hash_challenge_bytes(cd.challenge_bytes)
     let _ = web.auth.sql.consume_challenge(ch_hash, now_ms) catch { _ => .None }
@@ -58,7 +58,7 @@ priv fn dummy_descriptor(email: str) -> web.auth.CredentialDescriptor {
 
 /// True when the account bucket or trusted-proxy IP bucket exceeded its issued-challenge quota.
 priv fn options_throttled(base_key: str, ip_key: Option<str>, now_ms: i64) -> bool needs { sql.Db } {
-    if !base_key.is_empty() && option_events_throttled(base_key.clone(), now_ms) { return true }
+    if !base_key.is_empty() && option_events_throttled(base_key, now_ms) { return true }
     match ip_key {
         .Some(k) => option_events_throttled(k, now_ms),
         .None => false,
@@ -81,16 +81,16 @@ priv fn challenges_exhausted(now_ms: i64) -> bool needs { sql.Db } {
 
 /// Builds the expected `Challenge` from a consumed stored challenge plus the raw challenge
 /// bytes recovered from clientDataJSON. Used only after the stored row was consumed.
-priv fn restored_challenge(stored: web.auth.StoredChallenge, raw: Vec<u8>, hash_hex: str) -> web.auth.Challenge {
+priv fn restored_challenge(move stored: web.auth.StoredChallenge, move raw: Vec<u8>, move hash_hex: str) -> web.auth.Challenge {
     web.auth.Challenge {
-        encoded: web.auth.base64url_encode(raw.clone()),
-        raw: raw.clone(),
-        hash_hex: hash_hex.clone(),
+        encoded: web.auth.base64url_encode(raw),
+        raw: raw,
+        hash_hex: hash_hex,
         kind: stored.kind,
-        user_id: stored.user_id.clone(),
+        user_id: stored.user_id,
         require_uv: stored.require_uv,
-        allow_credentials: stored.allow_credentials.clone(),
-        algorithms: stored.algorithms.clone(),
+        allow_credentials: stored.allow_credentials,
+        algorithms: stored.algorithms,
         created_at_ms: stored.created_at_ms,
         expires_at_ms: stored.expires_at_ms,
     }
@@ -104,22 +104,22 @@ priv fn restored_challenge(stored: web.auth.StoredChallenge, raw: Vec<u8>, hash_
 priv fn begin_signin(rp: web.auth.RelyingParty, email_raw: str, ip_key: Option<str>, now_ms: i64) -> BeginSignInOutcome needs { sql.Db, std.sys.Random } {
     let email = app.identity.normalize_email(email_raw)
     if !email.is_empty() {
-        if any_throttled(signin_key_for_email(email.clone()), ip_key.clone(), now_ms) { return .RateLimited }
+        if any_throttled(signin_key_for_email(email), ip_key, now_ms) { return .RateLimited }
     } else if ip_key is .Some(ip_bucket) {
-        if attempts_throttled(ip_bucket.clone(), now_ms) { return .RateLimited }
+        if attempts_throttled(ip_bucket, now_ms) { return .RateLimited }
     }
     let option_bucket: str = if email.is_empty() { "".clone() } else { signin_key_for_email(email.clone()) }
-    if options_throttled(option_bucket.clone(), ip_key.clone(), now_ms) { return .RateLimited }
+    if options_throttled(option_bucket, ip_key, now_ms) { return .RateLimited }
     let user_id: Option<str> = .None
     let allow: Vec<web.auth.CredentialDescriptor> = []
     if !email.is_empty() {
-        match app.identity.find_user_by_email(email.clone()) {
+        match app.identity.find_user_by_email(email) {
             .Some(account) => {
-                let listed: Result<Vec<web.auth.Passkey>, sql.Error> = try { web.auth.sql.list_user_passkeys(account.id.clone())? }
+                let listed: Result<Vec<web.auth.Passkey>, sql.Error> = try { web.auth.sql.list_user_passkeys(account.id)? }
                 match listed {
                     .Ok(passkeys) => {
                         if passkeys.is_empty() {
-                            allow.push(dummy_descriptor(email.clone()))
+                            allow.push(dummy_descriptor(email))
                         } else {
                             for i in 0..passkeys.len() { allow.push(passkeys[i].to_descriptor()) }
                             user_id = .Some(account.id.clone())
@@ -129,7 +129,7 @@ priv fn begin_signin(rp: web.auth.RelyingParty, email_raw: str, ip_key: Option<s
                 }
             },
             .None => {
-                allow.push(dummy_descriptor(email.clone()))
+                allow.push(dummy_descriptor(email))
             },
         }
     }
@@ -151,88 +151,89 @@ priv fn begin_signin(rp: web.auth.RelyingParty, email_raw: str, ip_key: Option<s
 /// POST /passkeys/sign-in/verify: consume the single-use challenge, verify the assertion,
 /// advance the sign count via compare-and-swap, and return the verified account.
 priv fn complete_signin(rp: web.auth.RelyingParty, resp: web.auth.AuthenticationResponse, ip_key: Option<str>, now_ms: i64) -> SignInOutcome needs { sql.Db, crypto.Crypto } {
-    let cred_id = resp.id.clone()
+    let cred_id = resp.id
     let unknown_key = signin_key_unknown()
     if cred_id.is_empty() {
-        if any_throttled(unknown_key.clone(), ip_key.clone(), now_ms) { return .RateLimited }
-        record_failure(unknown_key, ip_key.clone(), now_ms)
+        if any_throttled(unknown_key, ip_key, now_ms) { return .RateLimited }
+        record_failure(unknown_key, ip_key, now_ms)
         return .Failed
     }
     // Resolve the rate-limit bucket before parsing the assertion so throttled or malformed
     // submissions still count against the credential owner (or the shared unknown bucket).
-    let loaded: Result<Option<web.auth.Passkey>, sql.Error> = try { web.auth.sql.get_passkey(cred_id.clone())? }
+    let loaded: Result<Option<web.auth.Passkey>, sql.Error> = try { web.auth.sql.get_passkey(cred_id)? }
     let passkey_opt = match loaded {
         .Ok(found) => found,
         .Err(_) => return .Server,
     }
-    let key = match passkey_opt.clone() {
-        .Some(pk) => match app.identity.find_user_by_id(pk.user_id.clone()) {
-            .Some(account) => signin_key_for_email(account.email.clone()),
+    let key = if passkey_opt is .Some(pk) {
+        match app.identity.find_user_by_id(pk.user_id) {
+            .Some(account) => signin_key_for_email(account.email),
             .None => signin_key_unknown(),
-        },
-        .None => signin_key_unknown(),
+        }
+    } else {
+        signin_key_unknown()
     }
-    if any_throttled(key.clone(), ip_key.clone(), now_ms) {
-        burn_challenge(resp.response.client_data_json.clone(), now_ms)
+    if any_throttled(key, ip_key, now_ms) {
+        burn_challenge(resp.response.client_data_json, now_ms)
         return .RateLimited
     }
-    let cd_raw = web.auth.base64url_decode_strict(resp.response.client_data_json.clone(), web.auth.MAX_CLIENT_DATA_BYTES) catch {
+    let cd_raw = web.auth.base64url_decode_strict(resp.response.client_data_json, web.auth.MAX_CLIENT_DATA_BYTES) catch {
         _ => {
-            record_failure(key.clone(), ip_key.clone(), now_ms)
+            record_failure(key, ip_key, now_ms)
             return .Failed
         },
     }
     let cd = web.auth.parse_client_data_json(cd_raw) catch {
         _ => {
-            record_failure(key.clone(), ip_key.clone(), now_ms)
+            record_failure(key, ip_key, now_ms)
             return .Failed
         },
     }
     if cd.kind != .Authenticate {
-        record_failure(key.clone(), ip_key.clone(), now_ms)
+        record_failure(key, ip_key, now_ms)
         return .Failed
     }
-    let ch_hash = web.auth.hash_challenge_bytes(cd.challenge_bytes.clone())
-    let stored_opt = web.auth.sql.consume_challenge(ch_hash.clone(), now_ms) catch { _ => return .Server }
+    let ch_hash = web.auth.hash_challenge_bytes(cd.challenge_bytes)
+    let stored_opt = web.auth.sql.consume_challenge(ch_hash, now_ms) catch { _ => return .Server }
     let .Some(stored) = stored_opt else {
-        record_failure(key.clone(), ip_key.clone(), now_ms)
+        record_failure(key, ip_key, now_ms)
         return .Failed
     }
-    if stored.kind != .Authenticate || stored.is_expired(now_ms) || !web.auth.ct_eq_str(stored.hash_hex.clone(), ch_hash.clone()) {
-        record_failure(key.clone(), ip_key.clone(), now_ms)
+    if stored.kind != .Authenticate || stored.is_expired(now_ms) || !web.auth.ct_eq_str(stored.hash_hex, ch_hash) {
+        record_failure(key, ip_key, now_ms)
         return .Failed
     }
-    if !stored.allow_credentials.is_empty() && !contains_str(stored.allow_credentials.clone(), cred_id.clone()) {
-        record_failure(key.clone(), ip_key.clone(), now_ms)
+    if !stored.allow_credentials.is_empty() && !contains_str(stored.allow_credentials, cred_id) {
+        record_failure(key, ip_key, now_ms)
         return .Failed
     }
     let .Some(passkey) = passkey_opt else {
-        record_failure(key.clone(), ip_key.clone(), now_ms)
+        record_failure(key, ip_key, now_ms)
         return .Failed
     }
     if stored.user_id is .Some(want_user) {
-        if !web.auth.ct_eq_str(want_user.clone(), passkey.user_id.clone()) {
-            record_failure(key.clone(), ip_key.clone(), now_ms)
+        if !web.auth.ct_eq_str(want_user, passkey.user_id) {
+            record_failure(key, ip_key, now_ms)
             return .Failed
         }
     }
-    let .Some(account) = app.identity.find_user_by_id(passkey.user_id.clone()) else {
-        record_failure(key.clone(), ip_key.clone(), now_ms)
+    let .Some(account) = app.identity.find_user_by_id(passkey.user_id) else {
+        record_failure(key, ip_key, now_ms)
         return .Failed
     }
-    let expected = restored_challenge(stored, cd.challenge_bytes.clone(), ch_hash.clone())
-    let verified = web.auth.verify_authentication(rp, expected, passkey.clone(), resp.clone(), now_ms, web.auth.VerifyAuthenticationOptions { require_uv: true }) catch {
+    let expected = restored_challenge(move stored, move cd.challenge_bytes, move ch_hash)
+    let verified = web.auth.verify_authentication(rp, expected, passkey, resp, now_ms, web.auth.VerifyAuthenticationOptions { require_uv: true }) catch {
         _ => {
-            record_failure(key.clone(), ip_key.clone(), now_ms)
+            record_failure(key, ip_key, now_ms)
             return .Failed
         },
     }
-    let updated = web.auth.sql.record_passkey_use(passkey.id.clone(), passkey.sign_count, verified.sign_count, verified.backup_state, now_ms) catch { _ => return .Server }
+    let updated = web.auth.sql.record_passkey_use(passkey.id, passkey.sign_count, verified.sign_count, verified.backup_state, now_ms) catch { _ => return .Server }
     if !updated {
-        record_failure(key.clone(), ip_key.clone(), now_ms)
+        record_failure(key, ip_key, now_ms)
         return .Failed
     }
-    clear_attempts(key.clone())
+    clear_attempts(key)
     .Verified(account)
 }
 
@@ -240,14 +241,14 @@ priv fn complete_signin(rp: web.auth.RelyingParty, resp: web.auth.Authentication
 
 /// POST /passkeys/register/options: begin registration for the verified signed-in user.
 priv fn begin_registration_ceremony(rp: web.auth.RelyingParty, account: app.identity.User, ip_key: Option<str>, now_ms: i64) -> BeginRegisterOutcome needs { sql.Db, std.sys.Random } {
-    let listed: Result<Vec<web.auth.Passkey>, sql.Error> = try { web.auth.sql.list_user_passkeys(account.id.clone())? }
+    let listed: Result<Vec<web.auth.Passkey>, sql.Error> = try { web.auth.sql.list_user_passkeys(account.id)? }
     let existing = match listed {
         .Ok(found) => found,
         .Err(_) => return .Server,
     }
     if existing.len() >= MAX_PASSKEYS_PER_USER { return .LimitReached }
-    let option_bucket = register_key(account.id.clone())
-    if options_throttled(option_bucket.clone(), ip_key.clone(), now_ms) { return .RateLimited }
+    let option_bucket = register_key(account.id)
+    if options_throttled(option_bucket, ip_key, now_ms) { return .RateLimited }
     let exclude: Vec<web.auth.CredentialDescriptor> = []
     for i in 0..existing.len() { exclude.push(existing[i].to_descriptor()) }
     let display_name = if account.name.trim().is_empty() { account.email.clone() } else { account.name.clone() }
@@ -273,26 +274,29 @@ priv fn begin_registration_ceremony(rp: web.auth.RelyingParty, account: app.iden
 /// POST /passkeys/register/verify: consume the single-use challenge, verify the attestation
 /// against the signed-in user, and store the passkey (duplicate credential IDs rejected).
 priv fn complete_registration(rp: web.auth.RelyingParty, account: app.identity.User, label: str, resp: web.auth.RegistrationResponse, now_ms: i64) -> RegisterOutcome needs { sql.Db, crypto.Crypto } {
-    let cd_raw = web.auth.base64url_decode_strict(resp.response.client_data_json.clone(), web.auth.MAX_CLIENT_DATA_BYTES) catch { _ => return .Failed }
+    let cd_raw = web.auth.base64url_decode_strict(resp.response.client_data_json, web.auth.MAX_CLIENT_DATA_BYTES) catch { _ => return .Failed }
     let cd = web.auth.parse_client_data_json(cd_raw) catch { _ => return .Failed }
     if cd.kind != .Register { return .Failed }
-    let ch_hash = web.auth.hash_challenge_bytes(cd.challenge_bytes.clone())
-    let stored_opt = web.auth.sql.consume_challenge(ch_hash.clone(), now_ms) catch { _ => return .Server }
+    let ch_hash = web.auth.hash_challenge_bytes(cd.challenge_bytes)
+    let stored_opt = web.auth.sql.consume_challenge(ch_hash, now_ms) catch { _ => return .Server }
     let .Some(stored) = stored_opt else { return .Failed }
-    if stored.kind != .Register || stored.is_expired(now_ms) || !web.auth.ct_eq_str(stored.hash_hex.clone(), ch_hash.clone()) {
+    if stored.kind != .Register || stored.is_expired(now_ms) || !web.auth.ct_eq_str(stored.hash_hex, ch_hash) {
         return .Failed
     }
-    let .Some(challenge_user) = stored.user_id.clone() else { return .Failed }
-    if !web.auth.ct_eq_str(challenge_user, account.id.clone()) { return .Failed }
-    let expected = restored_challenge(stored, cd.challenge_bytes.clone(), ch_hash.clone())
-    let verified = web.auth.verify_registration(rp, expected, resp.clone(), now_ms, web.auth.VerifyRegistrationOptions {
+    if stored.user_id is .Some(challenge_user) {
+        if !web.auth.ct_eq_str(challenge_user, account.id) { return .Failed }
+    } else {
+        return .Failed
+    }
+    let expected = restored_challenge(move stored, move cd.challenge_bytes, move ch_hash)
+    let verified = web.auth.verify_registration(rp, expected, resp, now_ms, web.auth.VerifyRegistrationOptions {
         require_uv: true,
         attestation_policy: .AcceptUntrusted,
         label: label.clone(),
         expected_user_id: .Some(account.id.clone()),
     }) catch { _ => return .Failed }
-    if !web.auth.ct_eq_str(verified.user_id.clone(), account.id.clone()) { return .Failed }
-    let saved: Result<(), sql.Error> = try { web.auth.sql.put_passkey(verified.clone())? }
+    if !web.auth.ct_eq_str(verified.user_id, account.id) { return .Failed }
+    let saved: Result<(), sql.Error> = try { web.auth.sql.put_passkey(verified)? }
     match saved {
         .Ok(_) => .Created,
         .Err(sql.Error.UniqueViolation) => .Duplicate,
@@ -308,11 +312,11 @@ priv fn complete_registration(rp: web.auth.RelyingParty, account: app.identity.U
 priv fn confirm_current_password(account: app.identity.User, password: str, ip_key: Option<str>, now_ms: i64) -> PasswordOutcome needs { sql.Db, crypto.Crypto } {
     if password.is_empty() { return .Required }
     if password.len() > 256u64 { return .Incorrect }
-    let key = register_key(account.id.clone())
-    if any_throttled(key.clone(), ip_key.clone(), now_ms) { return .RateLimited }
-    let ok = web.auth.verify_password(password.clone(), account.password_hash.clone()) catch { _ => false }
+    let key = register_key(account.id)
+    if any_throttled(key, ip_key, now_ms) { return .RateLimited }
+    let ok = web.auth.verify_password(password, account.password_hash) catch { _ => false }
     if !ok {
-        record_failure(key, ip_key.clone(), now_ms)
+        record_failure(key, ip_key, now_ms)
         return .Incorrect
     }
     clear_attempts(key)

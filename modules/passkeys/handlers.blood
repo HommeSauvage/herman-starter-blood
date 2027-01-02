@@ -73,13 +73,13 @@ priv fn passkey_not_found_page() -> http.Response {
 /// Loads the passkey row and asks the generated authorization Gate whether the ability is
 /// allowed for the account. Foreign and missing rows both deny; SQL failures surface as 500.
 priv fn gate_owned_passkey(account: app.identity.User, passkey_id: str, ability: str) -> Result<bool, http.Response> needs { sql.Db } {
-    let found: Result<Option<web.auth.Passkey>, sql.Error> = try { web.auth.sql.get_passkey(passkey_id.clone())? }
+    let found: Result<Option<web.auth.Passkey>, sql.Error> = try { web.auth.sql.get_passkey(passkey_id)? }
     let maybe = match found {
         .Ok(row) => row,
         .Err(_) => return .Err(generic_error_page()),
     }
     let .Some(pk) = maybe else { return .Ok(false) }
-    let resource = app.authz.Resource.owned("passkey", passkey_id.clone(), pk.user_id.clone())
+    let resource = app.authz.Resource.owned("passkey", passkey_id, pk.user_id)
     let actor = app.authz.Actor.from_user(account)
     .Ok(app.modules.gate().allows(actor, ability, resource))
 }
@@ -172,7 +172,7 @@ priv fn client_ip_key(req: http.Request) -> Option<str> needs { app.config.AppCo
     let raw = req.header("X-Forwarded-For") ?? ""
     let parts = raw.split(",")
     if parts.len() == 0u64 { return .None }
-    let token = parts[0u64].trim().clone()
+    let token = parts[0u64].trim()
     if token.is_empty() || token.len() > 45u64 { return .None }
     for i in 0..token.len() {
         let b = token.byte(i)
@@ -203,8 +203,8 @@ priv fn start_session(req: http.Request, user_id: str) -> Option<str> needs { sq
 /// when the mail module has a configured transport). Action path is the passkeys page.
 /// Failures are swallowed so an alert problem never blocks a completed passkey change.
 priv fn notify_security_event(req: http.Request, user_id: str, kind: str, title: str, body: str) needs { sql.Db, std.sys.Clock, std.sys.Random, app.config.AppConfig } {
-    app.modules.auth.audit_event(req, user_id.clone(), kind.clone(), "ok")
-    let _ = app.modules.notifications.notify_security(req, user_id.clone(), kind.clone(), title.clone(), body.clone(), "/passkeys")
+    app.modules.auth.audit_event(req, user_id, kind, "ok")
+    let _ = app.modules.notifications.notify_security(req, user_id, kind, title, body, "/passkeys")
 }
 
 priv fn load_passkeys(account_id: str) -> Result<Vec<web.auth.Passkey>, http.Response> needs { sql.Db } {
@@ -217,7 +217,7 @@ priv fn load_passkeys(account_id: str) -> Result<Vec<web.auth.Passkey>, http.Res
 
 /// Re-renders the management page with an inline error after an invalid rename/delete.
 priv fn manage_rerender(account: app.identity.User, error_msg: str, status: u16) -> http.Response needs { sql.Db } {
-    let passkeys = match load_passkeys(account.id.clone()) {
+    let passkeys = match load_passkeys(account.id) {
         .Ok(found) => found,
         .Err(resp) => return resp,
     }
@@ -244,7 +244,7 @@ priv fn handle_manage_get(req: http.Request) -> http.Response needs { sql.Db, we
         .Ok(user) => user,
         .Err(resp) => return resp,
     }
-    let passkeys = match load_passkeys(account.id.clone()) {
+    let passkeys = match load_passkeys(account.id) {
         .Ok(found) => found,
         .Err(resp) => return resp,
     }
@@ -284,7 +284,7 @@ priv fn handle_signin_options(req: http.Request) -> http.Response needs { sql.Db
     }
     let ip_key = client_ip_key(req)
     let now = app.identity.now_ms()
-    match begin_signin(rp, payload.email.clone(), ip_key, now) {
+    match begin_signin(rp, payload.email, ip_key, now) {
         .Started(options) => json_value(options),
         .RateLimited => json_rate_limited(),
         .Server => json_server_error(),
@@ -308,7 +308,7 @@ priv fn handle_signin_verify(req: http.Request) -> http.Response needs { sql.Db,
     match complete_signin(rp, assertion, ip_key, now) {
         .Verified(account) => {
             app.modules.auth.audit_event(req, account.id.clone(), "passkey_login", "ok")
-            let token_raw = match start_session(req, account.id.clone()) {
+            let token_raw = match start_session(req, account.id) {
                 .Some(raw) => raw,
                 .None => return json_server_error(),
             }
@@ -343,18 +343,18 @@ priv fn handle_register_options(req: http.Request) -> http.Response needs { sql.
         .Ok(parsed) => parsed,
         .Err(resp) => return resp,
     }
-    let problem = label_problem(payload.label.clone())
+    let problem = label_problem(payload.label)
     if !problem.is_empty() { return json_error(400u16, "invalid_label", problem) }
-    let password = if !payload.password.is_empty() { payload.password.clone() } else { payload.current_password.clone() }
+    let password = if !payload.password.is_empty() { payload.password } else { payload.current_password }
     let ip_key = client_ip_key(req)
     let now = app.identity.now_ms()
-    match confirm_current_password(account.clone(), password, ip_key, now) {
+    match confirm_current_password(account, password, ip_key, now) {
         .Required => return json_error(400u16, "password_required", "Enter your current password to add a passkey."),
         .Incorrect => return json_error(403u16, "invalid_password", "Your current password is incorrect."),
         .RateLimited => return json_rate_limited(),
         .Ok => (),
     }
-    match begin_registration_ceremony(rp, account.clone(), ip_key, now) {
+    match begin_registration_ceremony(rp, account, ip_key, now) {
         .Started(options) => json_value(options),
         .LimitReached => json_error(400u16, "passkey_limit", "You can add up to 20 passkeys to an account."),
         .RateLimited => json_rate_limited(),
@@ -377,18 +377,18 @@ priv fn handle_register_verify(req: http.Request) -> http.Response needs { sql.D
         .Ok(parsed) => parsed,
         .Err(resp) => return resp,
     }
-    let problem = label_problem(payload.label.clone())
+    let problem = label_problem(payload.label)
     if !problem.is_empty() { return json_error(400u16, "invalid_label", problem) }
     let now = app.identity.now_ms()
-    let clean = clean_label(payload.label.clone())
-    let outcome = complete_registration(rp, account.clone(), clean.clone(), payload.response.clone(), now)
+    let clean = clean_label(payload.label)
+    let outcome = complete_registration(rp, account, clean, payload.response, now)
     match outcome {
         .Created => {
-            notify_security_event(req, account.id.clone(), "passkey_added", "Passkey added", "A new passkey named \"${clean}\" was added to your account.")
+            notify_security_event(req, account.id, "passkey_added", "Passkey added", "A new passkey named \"${clean}\" was added to your account.")
             json_redirect("/passkeys?added=1", .None)
         },
         .Failed => {
-            record_attempt(register_key(account.id.clone()), now)
+            record_attempt(register_key(account.id), now)
             json_registration_failed()
         },
         .Duplicate => json_error(409u16, "credential_exists", "This passkey is already registered."),
@@ -406,19 +406,19 @@ priv fn handle_rename(req: http.Request) -> http.Response needs { sql.Db, web.au
     }
     let pairs = form_pairs(req)
     let raw_label = field(pairs, "label")
-    let problem = label_problem(raw_label.clone())
+    let problem = label_problem(raw_label)
     if !problem.is_empty() { return manage_rerender(account, problem, 422u16) }
     let passkey_id = req.param(0u64) ?? ""
     if passkey_id.is_empty() { return passkey_not_found_page() }
-    let allowed = match gate_owned_passkey(account.clone(), passkey_id.clone(), app.authz.UPDATE) {
+    let allowed = match gate_owned_passkey(account, passkey_id, app.authz.UPDATE) {
         .Ok(ok) => ok,
         .Err(resp) => return resp,
     }
     if !allowed { return passkey_not_found_page() }
-    let renamed = web.auth.sql.rename_passkey(account.id.clone(), passkey_id.clone(), clean_label(raw_label.clone())) catch { _ => return generic_error_page() }
+    let clean = clean_label(raw_label)
+    let renamed = web.auth.sql.rename_passkey(account.id, passkey_id, clean) catch { _ => return generic_error_page() }
     if !renamed { return passkey_not_found_page() }
-    let clean = clean_label(raw_label.clone())
-    notify_security_event(req, account.id.clone(), "passkey_renamed", "Passkey renamed", "A passkey on your account was renamed to \"${clean}\".")
+    notify_security_event(req, account.id, "passkey_renamed", "Passkey renamed", "A passkey on your account was renamed to \"${clean}\".")
     web.http.see_other("/passkeys?renamed=1")
 }
 
@@ -435,13 +435,13 @@ priv fn handle_delete(req: http.Request) -> http.Response needs { sql.Db, web.au
     }
     let passkey_id = req.param(0u64) ?? ""
     if passkey_id.is_empty() { return passkey_not_found_page() }
-    let allowed = match gate_owned_passkey(account.clone(), passkey_id.clone(), app.authz.DELETE) {
+    let allowed = match gate_owned_passkey(account, passkey_id, app.authz.DELETE) {
         .Ok(ok) => ok,
         .Err(resp) => return resp,
     }
     if !allowed { return passkey_not_found_page() }
-    let deleted = web.auth.sql.delete_passkey(account.id.clone(), passkey_id.clone()) catch { _ => return generic_error_page() }
+    let deleted = web.auth.sql.delete_passkey(account.id, passkey_id) catch { _ => return generic_error_page() }
     if !deleted { return passkey_not_found_page() }
-    notify_security_event(req, account.id.clone(), "passkey_removed", "Passkey removed", "A passkey was removed from your account. If this was not you, change your password and review your passkeys.")
+    notify_security_event(req, account.id, "passkey_removed", "Passkey removed", "A passkey was removed from your account. If this was not you, change your password and review your passkeys.")
     web.http.see_other("/passkeys?deleted=1")
 }

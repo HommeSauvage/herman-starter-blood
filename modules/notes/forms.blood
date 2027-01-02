@@ -30,9 +30,23 @@ priv fn read_query(req: http.Request, key: str) -> str {
     http.Form.get_cloned(pairs, key) ?? ""
 }
 
-/// Browsers submit textarea line breaks as CRLF; normalize CRLF and lone CR to `\n`.
+/// Browsers submit textarea line breaks as CRLF; normalize CRLF and lone CR to `\n` in one
+/// pass (one allocation instead of two `replace` copies) so a 10k note body copies once.
 priv fn normalize_newlines(raw: str) -> str {
-    raw.replace("\r\n", "\n").replace("\r", "\n")
+    let bytes: [u8] = raw
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1u64 < bytes.len() && bytes[i + 1u64] == '\n' { i += 2u64 } else { i += 1u64 }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn title_error(title: str) -> str {

@@ -99,10 +99,11 @@ pub fn resend_payload(from: str, to_email: str, subject: str, body_text: str) ->
 
 /// Collapses control characters and cuts an error/snippet to `max_len` UTF-8 bytes.
 pub fn clip_text(raw: str, max_len: u64) -> str {
-    let limit = if raw.len() > max_len { std.text.floor_char_boundary(raw, max_len) } else { raw.len() }
-    let out: Vec<u8> = []
+    let bytes: [u8] = raw
+    let limit = if bytes.len() > max_len { std.text.floor_char_boundary(raw, max_len) } else { bytes.len() }
+    let out: Vec<u8> = Vec.with_capacity(limit)
     for i in 0..limit {
-        let b = raw.byte(i)
+        let b = bytes[i]
         if b < 32u8 || b == 127u8 {
             out.push_byte(32u8)
         } else {
@@ -113,9 +114,10 @@ pub fn clip_text(raw: str, max_len: u64) -> str {
 }
 
 priv fn sanitize_header(raw: str) -> str {
-    let out: Vec<u8> = []
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
+    let bytes: [u8] = raw
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
         if b < 32u8 || b == 127u8 || b == '<' || b == '>' { continue }
         out.push_byte(b)
     }
@@ -128,8 +130,15 @@ priv fn sender_header() -> str needs { app.config.AppConfig } {
 
 // --- outbox state ------------------------------------------------------------------
 
-pub fn queued_rows() -> Vec<OutboxRow> needs { sql.Db } {
-    let rows: Vec<OutboxRow> = sql"SELECT id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms FROM mail_outbox WHERE status = 'queued' AND attempts < ${MAX_ATTEMPTS} ORDER BY created_at_ms ASC, id ASC".query_as<OutboxRow>() catch { _ => [] }
+/// Queued rows due for an attempt at `now_ms`, oldest first, capped at `limit`. The SQL
+/// backoff predicate mirrors `due_for_attempt`/`next_attempt_at_ms` (1m, 5m, 15m, 1h
+/// cumulative from enqueue), so a large outbox loads only the batch the worker will attempt
+/// instead of every queued body.
+pub fn due_rows(limit: u64, now_ms: i64) -> Vec<OutboxRow> needs { sql.Db } {
+    if limit == 0u64 { return [] }
+    let capped = if limit > 1_000_000u64 { 1_000_000u64 } else { limit }
+    let lim = capped.to_i64()
+    let rows: Vec<OutboxRow> = sql"SELECT id, kind, to_email, subject, body_text, status, attempts, last_error, created_at_ms, sent_at_ms FROM mail_outbox WHERE status = 'queued' AND attempts < ${MAX_ATTEMPTS} AND (attempts < 0 OR (attempts = 0 AND created_at_ms <= ${now_ms}) OR (attempts = 1 AND created_at_ms <= ${now_ms - 60_000i64}) OR (attempts = 2 AND created_at_ms <= ${now_ms - 360_000i64}) OR (attempts = 3 AND created_at_ms <= ${now_ms - 1_260_000i64}) OR (attempts >= 4 AND created_at_ms <= ${now_ms - 4_860_000i64})) ORDER BY created_at_ms ASC, id ASC LIMIT ${lim}".query_as<OutboxRow>() catch { _ => [] }
     rows
 }
 
@@ -161,16 +170,16 @@ priv fn work_log(limit: u64) -> WorkReport needs { sql.Db, std.sys.Clock, std.sy
     let report = empty_report()
     if limit == 0u64 { return report }
     let now = app.identity.now_ms()
-    let rows = queued_rows()
+    let rows = due_rows(limit, now)
     let from = sender_header()
     for i in 0..rows.len() {
         if report.attempted >= limit { break }
-        let row = rows[i].clone()
+        let row = rows[i]
         if !due_for_attempt(row.created_at_ms, row.attempts, now) { continue }
-        let message = log_message(row.id.clone(), row.kind.clone(), from.clone(), row.to_email.clone(), row.subject.clone(), row.body_text.clone())
+        let message = log_message(row.id, row.kind, from, row.to_email, row.subject, row.body_text)
         std.sys.Stdio.eprintln(message)
         let sent_at = app.identity.now_ms()
-        if mark_sent(row.id.clone(), row.attempts, sent_at) {
+        if mark_sent(row.id, row.attempts, sent_at) {
             report.sent += 1u64
         } else {
             report.failed += 1u64
@@ -188,19 +197,19 @@ priv fn work_resend(limit: u64) -> WorkReport needs { http.Client, sql.Db, std.s
     let api_key = app.config.AppConfig.resend_api_key()
     if api_key.is_empty() { return report }
     let now = app.identity.now_ms()
-    let rows = queued_rows()
+    let rows = due_rows(limit, now)
     let from = sender_header()
     for i in 0..rows.len() {
         if report.attempted >= limit { break }
-        let row = rows[i].clone()
+        let row = rows[i]
         if !due_for_attempt(row.created_at_ms, row.attempts, now) { continue }
-        let payload = resend_payload(from.clone(), row.to_email.clone(), row.subject.clone(), row.body_text.clone())
-        let result = send_resend(api_key.clone(), payload)
+        let payload = resend_payload(from, row.to_email, row.subject, row.body_text)
+        let result = send_resend(api_key, payload)
         let attempted_at = app.identity.now_ms()
         report.attempted += 1u64
         match result {
             .Ok(status) => {
-                if mark_sent(row.id.clone(), row.attempts, attempted_at) {
+                if mark_sent(row.id, row.attempts, attempted_at) {
                     report.sent += 1u64
                     std.sys.Stdio.eprintln("mail:work resend sent id=${row.id} to=${row.to_email} status=${status}")
                 } else {
@@ -210,7 +219,7 @@ priv fn work_resend(limit: u64) -> WorkReport needs { http.Client, sql.Db, std.s
             },
             .Err(error) => {
                 let clipped = clip_text(error, 400u64)
-                let recorded = record_failure(row.id.clone(), row.attempts, clipped.clone())
+                let recorded = record_failure(row.id, row.attempts, clipped)
                 report.failed += 1u64
                 let attempt_no = row.attempts + 1i64
                 if recorded {
