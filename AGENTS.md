@@ -59,6 +59,7 @@ memory. The running app uses about 35 MB.
 | `notifications` | Inbox, per-user preferences, email channel | `mail` |
 | `mail` | Email outbox, `/dev/mailbox` | none |
 | `storage` | Uploaded and generated files, on disk or S3, `/dev/storage` | none |
+| `images` | Photos: metadata removed, smaller versions, `<img>` with `srcset`, `/dev/images` | `storage` |
 | `notes` | Sample: records shared with a team | `teams` |
 | `posts` | Sample: public blog with drafts | none |
 
@@ -83,6 +84,8 @@ To see what a module or the kit offers: `grep -h "^pub fn" modules/teams/*.blood
   or a second process in `herman.yaml`. The server already runs the worker, locally and in production.
 - Files go through `app.modules.storage`: never write one yourself, and never into `public/`. Call
   `keep_in` when the record that uses an upload is saved, or the file is deleted after a day.
+- Photos from people go through `app.modules.images`, which removes the location inside them and makes
+  smaller versions. Show them with its `load` and `draw`.
 - Send email through `app.modules.notifications.notify` or `app.modules.mail.enqueue`, and check
   `app.modules.mail.available()` before telling someone an email is on its way.
 
@@ -99,6 +102,7 @@ Read the one that matches the task, in `.agents/skills/`.
 | `blood-security` | Sign-in, tokens, rate limits, production settings |
 | `blood-jobs` | Background jobs, reminders, daily tasks |
 | `blood-storage` | Uploads, attachments, exports, private and public files, S3 |
+| `blood-images` | Profile pictures, product photos, galleries, picture sizes |
 | `blood-mail`, `blood-notifications` | Email and the inbox |
 | `blood-testing` | Tests and checking the running app |
 | `blood-deploy` | Docker, `herman.yaml`, environment variables |

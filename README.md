@@ -27,6 +27,8 @@ You need macOS 15 or newer on Apple silicon, or Linux on x86-64 or arm64, with g
 - **Background jobs:** saved in the database, retried on failure, now, later, or on a schedule.
 - **Files:** uploads to the local disk or any S3-compatible service, private by default, with links
   that expire and cleanup of what nobody kept.
+- **Images:** location and other metadata removed, smaller versions made in the background, and markup
+  that lets the browser pick one.
 - **Notifications:** an inbox, email, and per-person preferences.
 - **Authorization:** policies in one place, used by every module.
 - **Interface:** landing page, dashboard, settings, and a component for most needs, in light and dark.

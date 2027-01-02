@@ -76,6 +76,60 @@
         "tests/modules/auth/support.blood": "sha256:f27fe79d652c70e59b3487475c94c7d7ac6ab8c8f8e4c0fdd656f25203141d7d"
       }
     },
+    "images": {
+      "id": "images",
+      "name": "Images",
+      "version": "0.3.0",
+      "routeBase": 900,
+      "routeLimit": 100,
+      "providesAuth": false,
+      "worker": false,
+      "policies": false,
+      "accountData": false,
+      "jobs": true,
+      "checksum": "sha256:c2a6ed5733d9f6b844321b39249c1df7b569d58ad9d3456a7ec624c4ba8a2994",
+      "manifestSha256": "sha256:68f22db78480943dd8298f8b64a9b33009169302ff9ed6bd15a1b252366b55c4",
+      "requires": {
+        "toolchain": "0.0.30",
+        "bloodWeb": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
+        "modules": {
+          "storage": "^0.3.0"
+        }
+      },
+      "compatibility": {
+        "starter": {
+          "name": "herman-blood-starter",
+          "testedCommit": ""
+        },
+        "toolchain": {
+          "required": "0.0.30",
+          "actual": "0.0.30"
+        },
+        "bloodWeb": {
+          "required": "aaac6b06d773f6c325d56d3e3efe28e17a64129e",
+          "actual": "aaac6b06d773f6c325d56d3e3efe28e17a64129e"
+        }
+      },
+      "source": {
+        "repository": "git@github.com:HommeSauvage/blood-modules.git",
+        "commit": "e0fcda9d14114cb8df3731c8ef878e5ec1bd5668",
+        "dirty": false
+      },
+      "files": {
+        "modules/images/dev_page.blood": "sha256:000116849e131627bbe150d97382eb42264498d719ffd436d35906b21ea7973f",
+        "modules/images/images.blood": "sha256:3e4008fc426bcfecf6a9d3b56c5d14cb309a3d305c6d825ef74d53c7a00c5823",
+        "modules/images/intake.blood": "sha256:e1a1d1a197c62ca91b7f03de81fe04061a1ca01f9f376f9d5a2b6f6615dfb1db",
+        "modules/images/layout.blood": "sha256:ea097483f9f988227fc54f981119d8645db1723de1c66a970760ae6c56baac71",
+        "modules/images/pixels.blood": "sha256:9bb05d2ec8320639c66e262982fde0fc67dd09c0c73e83535ef8addd78805301",
+        "modules/images/presets.blood": "sha256:402a325756482ccec8640d5e05c4460b20b29ced872661ae244a06a5a9ae6487",
+        "modules/images/resize.blood": "sha256:0619f94bc2435954169bc24d2bd1c911163b5626ade252995c48da2dbd795e00",
+        "modules/images/show.blood": "sha256:0e7bb318ee3fc05cb94aea172c64a2bc481383882dcc4324f025fb747e03d160",
+        "tests/modules/images/flow_tests.blood": "sha256:a1b91861ae657f6855161704cbdf3c7caad53411c415650345cdb7094d73c358",
+        "tests/modules/images/intake_tests.blood": "sha256:7906495478fd9b4bb08041a9027767ec778eda9bedc0fa770242fb8c23d290e1",
+        "tests/modules/images/render_tests.blood": "sha256:af1f0cbd2796eedefd6a40d20c59278bd9f6310eb2cc484c60365b7e25323d65",
+        "tests/modules/images/support.blood": "sha256:2134fd3b7052c3068d3b59451b48911044628f096a61b256c1abeec0d1a9fde3"
+      }
+    },
     "mail": {
       "id": "mail",
       "name": "Mail",

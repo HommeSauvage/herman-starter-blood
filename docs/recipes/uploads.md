@@ -1,7 +1,8 @@
 # Add a file to a form
 
 Example: a receipt on an expense. The `storage` module does the storing, checking, and serving. The
-feature keeps one column: the file's id. `blood-storage` lists every function.
+feature keeps one column: the file's id. `blood-storage` lists every function. For a photo that a page
+shows, read `blood-images` as well.
 
 1. Generate the module, and add a column to its table in `modules/expenses/expenses.blood`. Add
    `receipt_id` to `Item` and to its queries.

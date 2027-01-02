@@ -1,0 +1,111 @@
+/// A picture on a page.
+namespace app.modules.images
+
+/// What `draw` needs. Load it in the handler and pass it to the page.
+pub struct Picture {
+    /// Smallest first.
+    pub versions: Vec<Shown>
+    pub preset: Preset
+    /// false while the versions are still being made. The original is shown until then.
+    pub ready: bool
+}
+
+pub struct Shown {
+    pub url: str
+    pub width: u32
+    pub height: u32
+}
+
+/// A picture that take_upload or put stored, in one of the sizes of presets.blood. .None when it is
+/// gone. Only people who may open the file see it; see app.modules.storage.url.
+pub fn load(file_id: str, preset: str) -> Option<Picture> needs { sql.Db, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    load_with(file_id, preset, 0i64)
+}
+
+/// Like load, for a page that already checked that this person may see a picture of somebody else,
+/// such as one of a teammate. Anyone who has the addresses can open them, for one to two hours.
+pub fn load_shared(file_id: str, preset: str) -> Option<Picture> needs { sql.Db, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    // Ending on a whole hour keeps the address the same between visits, so browsers can reuse it.
+    let second = app.identity.now_ms() / 1_000i64
+    load_with(file_id, preset, 7_200i64 - second % 3_600i64)
+}
+
+priv fn load_with(file_id: str, preset: str, shared_seconds: i64) -> Option<Picture> needs { sql.Db, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    if file_id.is_empty() { return .None }
+    let picture = find_picture(file_id, preset, shared_seconds) catch {
+        app.modules.storage.Error.NotFound => return .None,
+        e => {
+            std.sys.Stdio.eprintln("images: cannot show ${file_id}: ${app.modules.storage.problem(e)}")
+            return .None
+        },
+    }
+    .Some(picture)
+}
+
+priv fn find_picture(file_id: str, name: str, shared_seconds: i64) -> Picture needs { sql.Db, std.sys.Clock, app.config.AppConfig } fails { app.modules.storage.Error } {
+    let preset = match find_preset(name) {
+        .Some(found) => found,
+        .None => fail .Failed { detail: "presets.blood has no preset named ${name}" },
+    }
+    let _ = app.modules.storage.find(file_id)?
+    let row = match find_image(file_id)? {
+        .Some(found) => found,
+        .None => fail .NotFound,
+    }
+    let rows = find_versions(file_id, name)?
+    let ready = !rows.is_empty()
+    if row.failures < GIVE_UP && (!ready || rows[0u64].spec != spec_of(preset)) {
+        let now = app.identity.now_ms()
+        app.jobs.add_once("images:${file_id}:${name}", RESIZE, "${file_id} ${name}", now) catch { e => fail .Failed { detail: "database: ${e}" } }
+    }
+    let versions: Vec<Shown> = []
+    for i in 0..rows.len() {
+        versions.push(Shown { url: address(rows[i].variant_id, shared_seconds)?, width: rows[i].width.to_u32(), height: rows[i].height.to_u32() })
+    }
+    if !ready {
+        let plan = preset.plan(row.width.to_u32(), row.height.to_u32())
+        let size = if preset.sizes.is_empty() { plan[0u64] } else { plan[plan.len() - 1u64] }
+        versions.push(Shown { url: address(file_id, shared_seconds)?, width: size.0, height: size.1 })
+    }
+    Picture { versions, preset, ready }
+}
+
+priv fn address(id: str, shared_seconds: i64) -> str needs { std.sys.Clock, app.config.AppConfig } fails { app.modules.storage.Error } {
+    if shared_seconds == 0i64 { app.modules.storage.url(id) } else { app.modules.storage.temporary_url(id, shared_seconds)? }
+}
+
+/// Writes the <img>. `alt` says what the picture shows, for people who cannot see it; pass "" only
+/// when the text beside it already says so.
+pub fn draw(mut v: web.View<()>, picture: Picture, alt: str) {
+    if picture.versions.is_empty() { return }
+    let fixed = picture.preset.sizes.is_empty()
+    let last = picture.versions.len() - 1u64
+    // For browsers without srcset, and for the space kept free while the picture loads.
+    let main = if fixed { 0u64 } else { last }
+    v.el("img") { v =>
+        // The original has its own proportions, so the browser does the cropping for now.
+        v.attr("class", if picture.preset.crop && !picture.ready { "picture-cropped" } else { "picture" })
+        v.attr("src", picture.versions[main].url)
+        if last > 0u64 {
+            v.attr("srcset", srcset(picture.versions, fixed))
+            if !fixed { v.attr("sizes", picture.preset.sizes) }
+        }
+        v.attr("width", "${picture.versions[main].width}")
+        v.attr("height", "${picture.versions[main].height}")
+        v.attr("alt", alt)
+        v.attr("loading", "lazy")
+        v.attr("decoding", "async")
+    }
+}
+
+priv fn srcset(versions: Vec<Shown>, fixed: bool) -> str {
+    let out = ""
+    for i in 0..versions.len() {
+        if i > 0u64 { out.push(", ") }
+        // "1.5x" for a picture of a fixed size, "960w" when the browser chooses by width.
+        let hundredths = versions[i].width.to_u64() * 100u64 / versions[0u64].width.to_u64()
+        let tail = if hundredths % 100u64 < 10u64 { "0${hundredths % 100u64}" } else { "${hundredths % 100u64}" }
+        out.push("${versions[i].url} ${if fixed { "${hundredths / 100u64}.${tail}x" } else { "${versions[i].width}w" }}")
+    }
+    out
+}

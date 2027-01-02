@@ -1,0 +1,107 @@
+/// Taking a picture in: the limits, and removing what it says about its owner before it is stored.
+namespace app.modules.images
+
+/// Pass this to app.modules.storage.upload_policy for the route that receives the form.
+pub const MAX_BYTES: u64 = 20_971_520u64
+/// For the `accept` of app.ui.Upload. With it, an iPhone sends its HEIC photos as JPEG.
+pub const ACCEPT: str = "image/jpeg,image/png,image/webp"
+
+/// Decoding a file needs memory for its pixels, whatever the size of the file. An ordinary JPEG can
+/// be read at a reduced size, so phone photos of 48 megapixels pass.
+priv const MAX_JPEG_PIXELS: u64 = 50_000_000u64
+/// For everything else, including progressive JPEG.
+priv const MAX_PIXELS: u64 = 25_000_000u64
+priv const MAX_SIDE: u32 = 16_384u32
+
+pub struct Rules {
+    pub max_bytes: u64 = 20_971_520u64
+    pub required: bool = true
+    pub is_public: bool = false
+}
+
+/// Like app.modules.storage.take_upload, for a picture: JPEG, PNG, or WebP. The result is a
+/// temporary file, so call `keep_in` when the rest of the form is saved.
+pub fn take_upload(form: app.modules.storage.Form, field: str, owner_id: str, rules: Rules) -> Option<app.modules.storage.File> needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, app.config.AppConfig } fails { app.modules.storage.Error } {
+    let accepted = app.modules.storage.Rules {
+        max_bytes: rules.max_bytes, types: ["image/jpeg", "image/png", "image/webp"],
+        required: rules.required, is_public: rules.is_public,
+    }
+    for i in 0..form.files.len() {
+        if form.files[i].field != field || (form.files[i].name.is_empty() && form.files[i].bytes.is_empty()) { continue }
+        app.modules.storage.check_upload(form.files[i].bytes.view_of(), accepted)?
+        let details = app.modules.storage.NewFile { owner_id: owner_id.clone(), name: form.files[i].name.clone(), is_public: rules.is_public }
+        return .Some(put(form.files[i].bytes, details)?)
+    }
+    // Nothing chosen now: the picture that came with an earlier version of the form, if any.
+    let fields_only = app.modules.storage.Form { fields: form.fields.clone(), files: [] }
+    let earlier = app.modules.storage.take_upload(fields_only, field, owner_id, accepted)?
+    if earlier is .Some(file) {
+        // It must have been checked and cleaned by `put`, not uploaded through another form.
+        let known = find_image(file.id)?
+        if known is .None { fail .Refused { message: "Choose the picture again." } }
+        return .Some(file.clone())
+    }
+    .None
+}
+
+/// Checks a picture, removes its metadata, and stores it. For bytes that did not come from a form,
+/// or from a file that is already stored: `put(app.modules.storage.get(id)?, ...)`.
+pub fn put(bytes: Vec<u8>, details: app.modules.storage.NewFile) -> app.modules.storage.File needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, app.config.AppConfig } fails { app.modules.storage.Error } {
+    let picture = clean(bytes.view_of())?
+    let w = picture.width.to_i64()
+    let h = picture.height.to_i64()
+    let file = app.modules.storage.put(move picture.bytes, details)?
+    let now = app.identity.now_ms()
+    let _ = sql"INSERT INTO images (file_id, width, height, created_at_ms) VALUES (${file.id}, ${w}, ${h}, ${now})".exec() catch { e => {
+        app.modules.storage.delete(file.id)?
+        fail .Failed { detail: "database: ${e}" }
+    } }
+    file
+}
+
+pub struct Cleaned {
+    pub bytes: Vec<u8>
+    /// As it is seen, after turning it the right way up.
+    pub width: u32
+    pub height: u32
+}
+
+/// The same picture without its metadata: no location, camera, date, author, comments, or preview
+/// image. Only the colour profile and which way is up are kept. Nothing is decoded, so the picture
+/// loses no quality, and the limits are checked from its header first.
+pub fn clean(bytes: [u8]) -> Cleaned fails { app.modules.storage.Error } {
+    let header = image.inspect(bytes, image.Caps { max_pixels: MAX_JPEG_PIXELS, max_chunks: MAX_PARTS }) catch { e => fail refusal(e) }
+    let layout = read_layout(bytes)?
+    let pixels = header.w.to_u64() * header.h.to_u64()
+    if header.w > MAX_SIDE || header.h > MAX_SIDE || (pixels > MAX_PIXELS && !layout.baseline) {
+        fail refusal(image.Error.PixelLimit { w: header.w, h: header.h })
+    }
+    let up = orientation(layout, bytes)
+    let turned = up >= 5u32
+    Cleaned {
+        bytes: without_metadata(layout, bytes, up),
+        width: if turned { header.h } else { header.w },
+        height: if turned { header.w } else { header.h },
+    }
+}
+
+priv const DAMAGED: str = "The picture is damaged or incomplete. Try another one."
+
+priv fn refusal(error: image.Error) -> app.modules.storage.Error {
+    match error {
+        .Malformed => .Refused { message: DAMAGED },
+        .Unsupported => .Refused { message: "This kind of picture is not supported. Save it as an ordinary JPEG, PNG, or WebP file." },
+        .PixelLimit { w, h } => .Refused { message: "The picture is too large: ${w} by ${h} pixels. Make it smaller first." },
+    }
+}
+
+@derive(sql.Row)
+priv struct ImageRow {
+    pub width: i64
+    pub height: i64
+    pub failures: i64
+}
+
+priv fn find_image(file_id: str) -> Option<ImageRow> needs { sql.Db } fails { app.modules.storage.Error } {
+    sql"SELECT width, height, failures FROM images WHERE file_id = ${file_id}".query_opt<ImageRow>() catch { e => fail .Failed { detail: "database: ${e}" } }
+}

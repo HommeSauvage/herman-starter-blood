@@ -1,0 +1,173 @@
+/// From a stored picture to an <img>: the job, reuse, access, and deletion.
+namespace tests.modules.images
+
+/// The HTML of one picture.
+priv fn html(picture: app.modules.images.Picture, alt: str) -> str {
+    web.render_html({ v => app.modules.images.draw(mut v, picture, alt) })
+}
+
+priv fn shown(file_id: str, preset: str) -> app.modules.images.Picture needs { sql.Db, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    match app.modules.images.load(file_id, preset) {
+        .Some(picture) => picture,
+        .None => app.modules.images.Picture { versions: [], preset: app.modules.images.Preset { name: "gone", crop: false, boxes: [] }, ready: false },
+    }
+}
+
+priv fn urls(picture: app.modules.images.Picture) -> str {
+    let out = ""
+    for i in 0..picture.versions.len() { out.push("${picture.versions[i].url} ") }
+    out
+}
+
+test "the original is shown until the job has run, and then the same versions every time" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.MemFs(), std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let file = app.modules.images.put(phone_jpeg(1_000u32, 600u32, 6u8)?, details())?
+        let waiting = shown(file.id, "photo")
+        assert !waiting.ready
+        assert html(waiting, "The \"beach\"") == "<img class=\"picture\" src=\"/storage/${file.id}\" width=\"600\" height=\"1000\" alt=\"The &quot;beach&quot;\" loading=\"lazy\" decoding=\"async\">"
+        // A cropped preset shows the original cropped by the browser.
+        assert html(shown(file.id, "avatar"), "").starts_with("<img class=\"picture-cropped\" src=\"/storage/${file.id}\" width=\"96\" height=\"96\" alt=\"\"")
+        // Looking again does not add more work.
+        let _ = shown(file.id, "photo")
+        assert count("jobs") == 2i64
+        assert run_next_job()? == "images.resize ok"
+        assert run_next_job()? == "images.resize ok"
+        assert run_next_job()? == ""
+
+        let photo = shown(file.id, "photo")
+        assert photo.ready
+        assert photo.versions.len() == 3u64
+        let v = photo.versions
+        assert html(photo, "x") == "<img class=\"picture\" src=\"${v[2u64].url}\" srcset=\"${v[0u64].url} 288w, ${v[1u64].url} 576w, ${v[2u64].url} 600w\" sizes=\"(min-width: 64rem) 60rem, 100vw\" width=\"600\" height=\"1000\" alt=\"x\" loading=\"lazy\" decoding=\"async\">"
+        let avatar = shown(file.id, "avatar")
+        assert html(avatar, "x").contains("srcset=\"${avatar.versions[0u64].url} 1.00x, ${avatar.versions[1u64].url} 2.00x\" width=\"96\" height=\"96\"")
+        assert html(avatar, "x").starts_with("<img class=\"picture\"")
+        // Versions are files of the same person, made from the original, and permanent.
+        let version = app.modules.storage.find(v[0u64].url[9u64..v[0u64].url.len()])?
+        assert version.parent_id == file.id
+        assert version.owner_id == OWNER
+        assert !version.temporary
+        assert !contains(app.modules.storage.get(version.id)?, "GPS")
+
+        // Reused: no new job, and a job that runs twice makes nothing new.
+        assert count("jobs") == 0i64
+        assert app.modules.images.run_job(app.modules.images.RESIZE, "${file.id} photo") is .Ok(_)
+        assert urls(shown(file.id, "photo")) == urls(photo)
+        assert count("stored_files") == 6i64
+    }
+}
+
+test "a changed preset replaces the versions, and the old ones stay until then" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.MemFs(), std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let file = app.modules.images.put(phone_jpeg(400u32, 400u32, 1u8)?, details())?
+        let _ = shown(file.id, "avatar")
+        assert run_next_job()? == "images.resize ok"
+        let before = shown(file.id, "avatar")
+        // As if presets.blood said something else when these were made.
+        let _ = sql"UPDATE image_variants SET spec = 'crop q50 96x96'".exec()?
+        assert urls(shown(file.id, "avatar")) == urls(before)
+        assert count("jobs") == 1i64
+        assert run_next_job()? == "images.resize ok"
+        let after = shown(file.id, "avatar")
+        assert after.ready
+        assert urls(after) != urls(before)
+        assert count("image_variants") == 2i64
+        // The old files are gone once cleanup has run.
+        assert app.modules.run_job("storage.cleanup", "") is .Ok(_)
+        assert count("stored_files") == 3i64
+    }
+}
+
+test "deleting a picture or an account deletes its versions" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.MemFs(), std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let first = app.modules.images.put(phone_jpeg(400u32, 400u32, 1u8)?, details())?
+        let second = app.modules.images.put(phone_jpeg(400u32, 400u32, 1u8)?, details())?
+        let late = app.modules.images.put(phone_jpeg(400u32, 400u32, 1u8)?, details())?
+        let _ = shown(first.id, "avatar")
+        let _ = shown(second.id, "avatar")
+        assert run_next_job()? == "images.resize ok"
+        assert run_next_job()? == "images.resize ok"
+        let _ = shown(late.id, "avatar")
+        assert count("stored_files") == 7i64
+        app.modules.storage.delete(first.id)?
+        assert app.modules.images.load(first.id, "avatar") is .None
+        assert count("stored_files") == 4i64
+        app.modules.delete_account_data(OWNER)?
+        assert app.modules.images.load(second.id, "avatar") is .None
+        // A job for a picture that was deleted in the meantime has nothing to do.
+        assert run_next_job()? == "images.resize ok"
+        assert app.modules.run_job("storage.cleanup", "") is .Ok(_)
+        assert count("stored_files") == 0i64
+        assert app.modules.images.run_job(app.modules.images.TIDY, "") is .Ok(_)
+        assert count("images") == 0i64
+        assert count("image_variants") == 0i64
+    }
+}
+
+test "a picture that cannot be decoded keeps its original and is not tried again" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.MemFs(), std.sys.Stdio.Capture, sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        // The parts of this PNG are in order, but its pixels are not.
+        let broken = b"\x89PNG\r\n\x1a\n".to_vec()
+        png_chunk(mut broken, "IHDR", b"\x00\x00\x01\x00\x00\x00\x01\x00\x08\x06\x00\x00\x00")
+        png_chunk(mut broken, "IDAT", b"not pixels")
+        png_chunk(mut broken, "IEND", [])
+        let file = app.modules.images.put(broken, details())?
+        assert !shown(file.id, "avatar").ready
+        assert run_next_job()? == "images.resize ok"
+        assert !shown(file.id, "avatar").ready
+        assert count("jobs") == 0i64
+        assert count("stored_files") == 1i64
+        // A picture that stopped the worker three times is left alone as well.
+        let heavy = app.modules.images.put(phone_jpeg(400u32, 400u32, 1u8)?, details())?
+        let _ = sql"UPDATE images SET failures = 3 WHERE file_id = ${heavy.id}".exec()?
+        assert !shown(heavy.id, "avatar").ready
+        assert count("jobs") == 0i64
+        // When the disk fails, the picture is fine and the job tries again.
+        let away = app.modules.images.put(phone_jpeg(400u32, 400u32, 1u8)?, details())?
+        let _ = shown(away.id, "avatar")
+        let _ = sql"UPDATE stored_files SET disk = 's3' WHERE id = ${away.id}".exec()?
+        assert run_next_job()? == "images.resize failed"
+        assert sql"SELECT failures FROM images WHERE file_id = ${away.id}".scalar<i64>()? == 0i64
+        assert count("jobs") == 1i64
+        // A file that is recorded but not on the disk will not come back.
+        let lost = app.modules.images.put(phone_jpeg(400u32, 400u32, 1u8)?, details())?
+        std.sys.Fs.remove("vault/${lost.object_key}")?
+        let _ = shown(lost.id, "avatar")
+        assert run_next_job()? == "images.resize ok"
+        let _ = shown(lost.id, "avatar")
+        assert count("jobs") == 1i64
+        // Names that do not exist show nothing.
+        assert app.modules.images.load(heavy.id, "huge") is .None
+        assert app.modules.images.load("", "avatar") is .None
+        assert app.modules.images.load("nothing", "avatar") is .None
+    }
+}
+
+test "versions open for the people who may open the picture, and shared addresses for anyone" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.MemFs(), std.sys.Stdio.Capture, sql.sqlite.Memory, web.auth.sql.Store, crypto.awslc.Sys, crypto.awslc.Live, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()), app.routes.Site, http.Call.Loopback } {
+        app.db.migrate()?
+        let owner = add_user(OWNER, 1u8)?
+        let other = add_user(OTHER, 99u8)?
+        let file = app.modules.images.put(phone_jpeg(400u32, 400u32, 1u8)?, details())?
+        let _ = shown(file.id, "avatar")
+        assert run_next_job()? == "images.resize ok"
+        let address = shown(file.id, "avatar").versions[0u64].url
+        assert open(address, owner)? == 200u16
+        assert open(address, other)? == 404u16
+        assert open(address, "")? == 404u16
+        let shared = app.modules.images.load_shared(file.id, "avatar")
+        let .Some(picture) = shared else { assert false; return }
+        assert picture.versions[0u64].url.starts_with("${address}?expires=")
+        assert open(picture.versions[0u64].url, other)? == 200u16
+        assert open("${picture.versions[0u64].url}0", other)? == 404u16
+        // A public picture has public versions.
+        app.modules.storage.set_visibility(file.id, true)?
+        assert open(address, "")? == 200u16
+        assert open("/dev/images", owner)? == 200u16
+        assert open("/dev/images", "")? == 303u16
+    }
+}

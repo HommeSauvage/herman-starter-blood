@@ -1,0 +1,94 @@
+/// The job that makes the smaller versions of a picture. Running it twice, or stopping it half way,
+/// leaves one set of versions: files nobody keeps are temporary and delete themselves.
+namespace app.modules.images
+
+/// A picture that cannot be worked on this many times is left as it is.
+priv const GIVE_UP: i64 = 3i64
+
+priv fn resize(payload: str) -> Result<(), str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let words = payload.split(" ")
+    if words.len() != 2u64 { return .Err("the payload must be a file id and a preset") }
+    let file_id = words[0u64].clone()
+    let preset = match find_preset(words[1u64]) {
+        .Some(found) => found,
+        // Removed since the job was added.
+        .None => return .Ok(()),
+    }
+    let done: Result<(), app.modules.storage.Error> = try { make_versions(file_id, preset)? }
+    match done {
+        .Ok(_) => .Ok(()),
+        // The picture was deleted.
+        .Err(.NotFound) => .Ok(()),
+        .Err(.Refused { message }) => {
+            std.sys.Stdio.eprintln("images: cannot resize ${file_id}: ${message}")
+            set_failures(file_id, GIVE_UP)
+        },
+        .Err(.Failed { detail }) => .Err(detail),
+    }
+}
+
+priv fn make_versions(file_id: str, preset: Preset) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, app.config.AppConfig } fails { app.modules.storage.Error } {
+    let picture = match find_image(file_id)? {
+        .Some(row) => row,
+        .None => fail .NotFound,
+    }
+    let spec = spec_of(preset)
+    let current = find_versions(file_id, preset.name)?
+    if picture.failures >= GIVE_UP || (!current.is_empty() && current[0u64].spec == spec) { return }
+    let original = app.modules.storage.find(file_id)?
+    let bytes = app.modules.storage.get(file_id) catch {
+        app.modules.storage.Error.NotFound => fail .Refused { message: "its file is not on the disk" },
+        e => fail e,
+    }
+    // Counted before the work and cleared after it, so a picture that stops the worker is not
+    // tried forever.
+    let _ = set_failures(file_id, picture.failures + 1i64)
+    let versions = render(bytes.view_of(), preset)?
+    let _ = set_failures(file_id, 0i64)
+
+    let files: Vec<app.modules.storage.File> = []
+    for i in 0..versions.len() {
+        files.push(app.modules.storage.put(versions[i].bytes.clone(), app.modules.storage.NewFile { parent_id: file_id.clone() })?)
+    }
+    let saved: Result<bool, sql.Error> = try {
+        sql.tx_write { mut tx =>
+            let same: i64 = tx.scalar<i64>(sql"SELECT COUNT(*) FROM image_variants WHERE file_id = ${file_id} AND preset = ${preset.name} AND spec = ${spec}")?
+            if same > 0i64 { return false }
+            for i in 0..files.len() {
+                if !app.modules.storage.keep_in(mut tx, files[i].id, original.owner_id)? { return false }
+            }
+            for i in 0..current.len() { app.modules.storage.delete_in(mut tx, current[i].variant_id)? }
+            let _ = tx.exec(sql"DELETE FROM image_variants WHERE file_id = ${file_id} AND preset = ${preset.name}")?
+            for i in 0..files.len() {
+                let _ = tx.exec(sql"INSERT INTO image_variants (file_id, preset, position, variant_id, width, height, spec) VALUES (${file_id}, ${preset.name}, ${i.to_i64()}, ${files[i].id}, ${versions[i].width.to_i64()}, ${versions[i].height.to_i64()}, ${spec})")?
+            }
+            true
+        }?
+    }
+    let problem = ""
+    match saved {
+        .Ok(true) => return,
+        // Another run was first, or the picture was deleted.
+        .Ok(false) => (),
+        .Err(e) => problem = "database: ${e}",
+    }
+    for i in 0..files.len() { app.modules.storage.delete(files[i].id)? }
+    if !problem.is_empty() { fail .Failed { detail: problem } }
+}
+
+priv fn set_failures(file_id: str, n: i64) -> Result<(), str> needs { sql.Db } {
+    let _ = sql"UPDATE images SET failures = ${n} WHERE file_id = ${file_id}".exec() catch { e => return .Err("${e}") }
+    .Ok(())
+}
+
+@derive(sql.Row)
+priv struct VersionRow {
+    pub variant_id: str
+    pub width: i64
+    pub height: i64
+    pub spec: str
+}
+
+priv fn find_versions(file_id: str, preset: str) -> Vec<VersionRow> needs { sql.Db } fails { app.modules.storage.Error } {
+    sql"SELECT variant_id, width, height, spec FROM image_variants WHERE file_id = ${file_id} AND preset = ${preset} ORDER BY position".query_as<VersionRow>() catch { e => fail .Failed { detail: "database: ${e}" } }
+}

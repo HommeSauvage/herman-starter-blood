@@ -1,0 +1,129 @@
+/// Making smaller versions of a picture in memory. Nothing here reads a disk or the database.
+namespace app.modules.images
+
+pub struct Version {
+    pub width: u32
+    pub height: u32
+    pub bytes: Vec<u8>
+}
+
+/// The versions of a stored picture for a preset, smallest first: the right way up, and without
+/// metadata.
+pub fn render(bytes: [u8], preset: Preset) -> Vec<Version> fails { app.modules.storage.Error } {
+    let caps = image.Caps { max_pixels: MAX_JPEG_PIXELS, max_chunks: MAX_PARTS }
+    let header = image.inspect(bytes, caps) catch { e => fail refusal(e) }
+    let layout = read_layout(bytes)?
+    let up = orientation(layout, bytes)
+    let turned = up >= 5u32
+    let plan = if turned { preset.plan(header.h, header.w) } else { preset.plan(header.w, header.h) }
+    let color = if header.format == .Jpeg && header.channels == 3u8 { color_profile(layout, bytes) } else { [] }
+    let largest = cover(header.w, header.h, before_turn(plan[plan.len() - 1u64], turned))
+    let source = decode(bytes, header, caps, largest) catch { e => fail refusal(e) }
+    let out: Vec<Version> = []
+    for i in 0..plan.len() {
+        let size = before_turn(plan[i], turned)
+        let scaled = cover(header.w, header.h, size)
+        let small: image.Image = image.resize(source, scaled.0, scaled.1) catch { e => fail refusal(e) }
+        let upright = turn(middle(move small, size.0, size.1), up)
+        let encoded = encode(upright, preset.quality, color) catch { e => fail refusal(e) }
+        out.push(Version { width: plan[i].0, height: plan[i].1, bytes: encoded })
+    }
+    out
+}
+
+/// Pictures are turned last, when they are small, so the work before that is done on its side.
+priv fn before_turn(size: (u32, u32), turned: bool) -> (u32, u32) { if turned { (size.1, size.0) } else { size } }
+
+/// The size to scale `w` by `h` to so that it just covers `size`.
+priv fn cover(w: u32, h: u32, size: (u32, u32)) -> (u32, u32) {
+    let (sw, sh) = (w.to_u64(), h.to_u64())
+    let (tw, th) = (size.0.to_u64(), size.1.to_u64())
+    if sw * th > sh * tw {
+        let scaled = (sw * th + sh / 2u64) / sh
+        ((if scaled < tw { tw } else { scaled }).to_u32(), size.1)
+    } else {
+        let scaled = (sh * tw + sw / 2u64) / sw
+        (size.0, (if scaled < th { th } else { scaled }).to_u32())
+    }
+}
+
+/// JPEG can be decoded at 1/8, 1/4, or 1/2 of its size, which saves most of the memory and time. At
+/// least twice the needed size is kept, so the final scaling still looks sharp.
+priv fn decode(bytes: [u8], header: image.Header, caps: image.Caps, needed: (u32, u32)) -> image.Image fails { image.Error } {
+    if header.format != .Jpeg { return image.decode(bytes, caps)? }
+    let scale = 1u32
+    while scale < 8u32 && (header.w * scale / 8u32 < needed.0 * 2u32 || header.h * scale / 8u32 < needed.1 * 2u32) { scale *= 2u32 }
+    image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale })?
+}
+
+/// Cuts `w` by `h` out of the middle.
+priv fn middle(move source: image.Image, w: u32, h: u32) -> image.Image {
+    if source.w == w && source.h == h { return source }
+    let left = ((source.w - w) / 2u32).to_u64()
+    let top = ((source.h - h) / 2u32).to_u64()
+    let pixels: Vec<u8> = []
+    pixels.reserve(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0..h.to_u64() {
+        let from = ((top + y) * source.w.to_u64() + left) * 4u64
+        pixels.push_bytes(source.pixels.view_range(from, from + w.to_u64() * 4u64))
+    }
+    image.Image { w, h, pixels }
+}
+
+/// Applies an EXIF orientation.
+priv fn turn(move source: image.Image, up: u32) -> image.Image {
+    if up == 1u32 { return source }
+    let (sw, sh) = (source.w.to_u64(), source.h.to_u64())
+    let (w, h) = if up >= 5u32 { (sh, sw) } else { (sw, sh) }
+    let flip_x = up == 2u32 || up == 3u32 || up == 7u32 || up == 8u32
+    let flip_y = up == 3u32 || up == 4u32 || up == 6u32 || up == 7u32
+    let pixels: Vec<u8> = []
+    pixels.reserve(w * h * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            let (from_x, from_y) = if up >= 5u32 { (y, x) } else { (x, y) }
+            let sx = if flip_x { sw - 1u64 - from_x } else { from_x }
+            let sy = if flip_y { sh - 1u64 - from_y } else { from_y }
+            pixels.push_u32_le(std.bytes.load_u32_le(source.pixels.view_of(), (sy * sw + sx) * 4u64))
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+/// JPEG for photos. WebP is lossless here, which is smaller for drawings, screenshots, and logos,
+/// and keeps transparency. The smaller file wins.
+priv fn encode(picture: image.Image, quality: u32, color: Vec<u8>) -> Vec<u8> fails { image.Error } {
+    let other = if is_opaque(picture) { image.jpeg_encode_420(picture, quality)? } else { image.png_encode(picture)? }
+    // The colour profile fits in a JPEG as it is.
+    if !color.is_empty() && is_opaque(picture) { return with_color(other, color) }
+    let webp = image.webp_encode(picture)?
+    if webp.len() < other.len() { webp } else { other }
+}
+
+priv fn is_opaque(picture: image.Image) -> bool {
+    let at = 3u64
+    while at < picture.pixels.len() {
+        if picture.pixels[at] != 255u8 { return false }
+        at += 4u64
+    }
+    true
+}
+
+/// The colour profile segments of a JPEG, or nothing when it is plain sRGB or very large.
+priv fn color_profile(layout: Layout, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..layout.parts.len() {
+        if layout.parts[i].use == .Color { out.push_bytes(data[layout.parts[i].start..layout.parts[i].end]) }
+    }
+    if out.len() > 16_384u64 || std.bytes.find(out.view_of(), 0u64, out.len(), b"sRGB") < out.len() { return [] }
+    out
+}
+
+/// Puts the profile after the JPEG's first segment.
+priv fn with_color(jpeg: Vec<u8>, color: Vec<u8>) -> Vec<u8> {
+    let at = 4u64 + std.bytes.load_u16_be(jpeg.view_of(), 4u64).to_u64()
+    let out = jpeg.view_range(0u64, at).to_vec()
+    out.push_bytes(color.view_of())
+    out.push_bytes(jpeg.view_range(at, jpeg.len()))
+    out
+}

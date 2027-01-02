@@ -5,7 +5,7 @@ pub const AUTH_ENABLED: bool = true
 pub const ROUTE_BASE: u32 = 100u32
 
 pub fn installed(id: str) -> bool {
-    let ids: [str] = ["auth", "teams", "notes", "posts", "passkeys", "storage", "notifications", "mail"]
+    let ids: [str] = ["auth", "teams", "notes", "posts", "passkeys", "storage", "notifications", "mail", "images"]
     for i in 0..ids.len() {
         if id == ids[i] { return true }
     }
@@ -30,12 +30,15 @@ pub fn gate() -> app.authz.Gate {
 
 pub fn run_job(kind: str, payload: str) -> Result<(), str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
     if kind.starts_with("storage.") { return app.modules.storage.run_job(kind, payload) }
+    if kind.starts_with("images.") { return app.modules.images.run_job(kind, payload) }
     .Err("no installed module runs this kind of job")
 }
 
 pub fn recurring_jobs() -> Vec<app.jobs.Recurring> {
     let all: Vec<app.jobs.Recurring> = []
     let m = app.modules.storage.recurring_jobs()
+    for i in 0..m.len() { all.push(m[i].clone()) }
+    let m = app.modules.images.recurring_jobs()
     for i in 0..m.len() { all.push(m[i].clone()) }
     all
 }
@@ -83,6 +86,8 @@ pub fn nav(signed_in: bool) -> Vec<app.ui.NavItem> {
     for i in 0..m.len() { items.push(m[i].clone()) }
     let m = app.modules.mail.nav(signed_in)
     for i in 0..m.len() { items.push(m[i].clone()) }
+    let m = app.modules.images.nav(signed_in)
+    for i in 0..m.len() { items.push(m[i].clone()) }
     items
 }
 
@@ -95,6 +100,7 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     app.modules.storage.routes(mut b)?
     app.modules.notifications.routes(mut b)?
     app.modules.mail.routes(mut b)?
+    app.modules.images.routes(mut b)?
 }
 
 pub fn migrations() -> Vec<sql.Migration> {
@@ -115,6 +121,8 @@ pub fn migrations() -> Vec<sql.Migration> {
     for i in 0..m.len() { all.push(m[i].clone()) }
     let m = app.modules.mail.migrations()
     for i in 0..m.len() { all.push(m[i].clone()) }
+    let m = app.modules.images.migrations()
+    for i in 0..m.len() { all.push(m[i].clone()) }
     all
 }
 
@@ -128,6 +136,7 @@ pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Rando
     n += app.modules.storage.seed()
     n += app.modules.notifications.seed()
     n += app.modules.mail.seed()
+    n += app.modules.images.seed()
     n
 }
 
@@ -141,5 +150,6 @@ pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.S
     if rid >= 600u32 && rid < 700u32 { return app.modules.storage.handle(mut req) }
     if rid >= 700u32 && rid < 800u32 { return app.modules.notifications.handle(mut req) }
     if rid >= 800u32 && rid < 900u32 { return app.modules.mail.handle(mut req) }
+    if rid >= 900u32 && rid < 1000u32 { return app.modules.images.handle(mut req) }
     app.ui.error_page(404u16, "Not found", "The page does not exist.")
 }

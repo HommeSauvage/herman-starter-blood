@@ -1,0 +1,221 @@
+/// The parts of a JPEG, PNG, or WebP file, in order, and what to do with each. Everything that is
+/// not needed to show the picture is dropped, known or not.
+namespace app.modules.images
+
+priv const MAX_PARTS: u64 = 65_536u64
+
+@derive(Copy, Eq)
+priv enum Use {
+    Keep,
+    /// A JPEG colour profile. Kept, and copied to the smaller versions.
+    Color,
+    /// Holds which way is up, among much else. Replaced by a part that says only that.
+    Exif,
+    Drop,
+}
+
+@derive(Copy)
+priv struct Part {
+    pub use: Use
+    pub start: u64
+    /// Where the content begins, after the part's own header.
+    pub body: u64
+    pub end: u64
+}
+
+priv struct Layout {
+    pub format: image.Format
+    pub parts: Vec<Part>
+    /// A JPEG that can be decoded at a reduced size without first holding all of it in memory.
+    pub baseline: bool = false
+}
+
+priv fn read_layout(data: [u8]) -> Layout fails { app.modules.storage.Error } {
+    if std.bytes.starts_with(data, b"\xff\xd8") { return jpeg_layout(data)? }
+    if std.bytes.starts_with(data, b"\x89PNG\r\n\x1a\n") { return png_layout(data)? }
+    if std.bytes.starts_with(data, b"RIFF") { return webp_layout(data)? }
+    fail refusal(image.Error.Unsupported)
+}
+
+priv fn damaged() -> app.modules.storage.Error { .Refused { message: DAMAGED } }
+
+// --- JPEG --------------------------------------------------------------------------------
+
+/// Segments up to the end marker. What follows it, such as the video of a motion photo or a second
+/// picture, is not part of the layout and so is dropped.
+priv fn jpeg_layout(data: [u8]) -> Layout fails { app.modules.storage.Error } {
+    let out = Layout { format: .Jpeg, parts: [], baseline: true }
+    let at = 2u64
+    while true {
+        if at + 2u64 > data.len() || data[at] != 0xffu8 || out.parts.len() == MAX_PARTS { fail damaged() }
+        let marker = data[at + 1u64]
+        if marker == 0xffu8 { at += 1u64; continue }
+        if marker == 0xd9u8 {
+            out.parts.push(Part { use: .Keep, start: at, body: at, end: at + 2u64 })
+            return out
+        }
+        if at + 4u64 > data.len() { fail damaged() }
+        let end = at + 2u64 + std.bytes.load_u16_be(data, at + 2u64).to_u64()
+        if end < at + 4u64 || end > data.len() { fail damaged() }
+        // Any frame other than baseline (c0) and extended (c1). c4, c8, and cc are not frames.
+        if marker >= 0xc2u8 && marker <= 0xcfu8 && marker != 0xc4u8 && marker != 0xc8u8 && marker != 0xccu8 { out.baseline = false }
+        let use = jpeg_use(marker, data[at + 4u64..end])
+        let start = at
+        at = if marker == 0xdau8 { end_of_scan(data, end)? } else { end }
+        out.parts.push(Part { use, start, body: start + 4u64, end: at })
+    }
+    out
+}
+
+/// The pixels after a scan header run until the next marker. In them, ff 00 is data and ff d0 to
+/// ff d7 are restart points.
+priv fn end_of_scan(data: [u8], from: u64) -> u64 fails { app.modules.storage.Error } {
+    let at = from
+    while true {
+        at = std.bytes.find_byte(data, at, data.len(), 0xffu8)
+        if at + 1u64 >= data.len() { fail damaged() }
+        let next = data[at + 1u64]
+        if next == 0u8 || (next >= 0xd0u8 && next <= 0xd7u8) { at += 2u64 } else if next == 0xffu8 { at += 1u64 } else { break }
+    }
+    at
+}
+
+priv fn jpeg_use(marker: u8, body: [u8]) -> Use {
+    if marker == 0xfeu8 { return .Drop }
+    if marker < 0xe0u8 || marker > 0xefu8 { return .Keep }
+    if marker == 0xe0u8 && std.bytes.starts_with(body, b"JFIF\x00") { return .Keep }
+    if marker == 0xe1u8 && std.bytes.starts_with(body, b"Exif\x00\x00") { return .Exif }
+    if marker == 0xe2u8 && std.bytes.starts_with(body, b"ICC_PROFILE\x00") { return .Color }
+    // Says how the colours are stored. Without it they can come out wrong.
+    if marker == 0xeeu8 && std.bytes.starts_with(body, b"Adobe") { return .Keep }
+    .Drop
+}
+
+// --- PNG and WebP --------------------------------------------------------------------------
+
+priv fn png_layout(data: [u8]) -> Layout fails { app.modules.storage.Error } {
+    let out = Layout { format: .Png, parts: [] }
+    let at = 8u64
+    while true {
+        if at + 12u64 > data.len() || out.parts.len() == MAX_PARTS { fail damaged() }
+        let end = at + 12u64 + std.bytes.load_u32_be(data, at).to_u64()
+        if end > data.len() { fail damaged() }
+        let name = std.text.from_utf8_lossy(data[at + 4u64..at + 8u64])
+        let use: Use = match name {
+            "IHDR" | "PLTE" | "tRNS" | "IDAT" | "IEND" | "gAMA" | "cHRM" | "sRGB" | "iCCP" | "cICP" | "sBIT" | "acTL" | "fcTL" | "fdAT" => .Keep,
+            "eXIf" => .Exif,
+            _ => .Drop,
+        }
+        out.parts.push(Part { use, start: at, body: at + 8u64, end })
+        if name == "IEND" { return out }
+        at = end
+    }
+    out
+}
+
+priv fn webp_layout(data: [u8]) -> Layout fails { app.modules.storage.Error } {
+    let out = Layout { format: .Webp, parts: [] }
+    if data.len() < 12u64 { fail damaged() }
+    let total = 8u64 + std.bytes.load_u32_le(data, 4u64).to_u64()
+    if total > data.len() { fail damaged() }
+    let at = 12u64
+    while at < total {
+        if at + 8u64 > total || out.parts.len() == MAX_PARTS { fail damaged() }
+        let size = std.bytes.load_u32_le(data, at + 4u64).to_u64()
+        let end = at + 8u64 + size + size % 2u64
+        if end > total { fail damaged() }
+        let use: Use = match std.text.from_utf8_lossy(data[at..at + 4u64]) {
+            "VP8X" | "VP8 " | "VP8L" | "ALPH" | "ICCP" | "ANIM" | "ANMF" => .Keep,
+            "EXIF" => .Exif,
+            _ => .Drop,
+        }
+        out.parts.push(Part { use, start: at, body: at + 8u64, end })
+        at = end
+    }
+    out
+}
+
+// --- which way is up ------------------------------------------------------------------------
+
+/// The EXIF orientation: 1 is upright, 2 to 8 are turned or mirrored. Missing or odd values are 1.
+priv fn orientation(layout: Layout, data: [u8]) -> u32 {
+    for i in 0..layout.parts.len() {
+        let part = layout.parts[i]
+        if part.use != .Exif { continue }
+        let body = data[part.body..part.end]
+        // JPEG always has this prefix, and some WebP files do.
+        return tiff_orientation(if std.bytes.starts_with(body, b"Exif\x00\x00") { body[6u64..] } else { body })
+    }
+    1u32
+}
+
+priv fn tiff_orientation(tiff: [u8]) -> u32 {
+    let little = std.bytes.starts_with(tiff, b"II*\x00")
+    if tiff.len() < 8u64 || (!little && !std.bytes.starts_with(tiff, b"MM\x00*")) { return 1u32 }
+    let list = if little { std.bytes.load_u32_le(tiff, 4u64) } else { std.bytes.load_u32_be(tiff, 4u64) }.to_u64()
+    if list + 2u64 > tiff.len() { return 1u32 }
+    let count = tiff_u16(tiff, list, little).to_u64()
+    for i in 0..count {
+        let entry = list + 2u64 + i * 12u64
+        if entry + 12u64 > tiff.len() { return 1u32 }
+        if tiff_u16(tiff, entry, little) != 0x0112u32 { continue }
+        let value = tiff_u16(tiff, entry + 8u64, little)
+        return if value >= 1u32 && value <= 8u32 { value } else { 1u32 }
+    }
+    1u32
+}
+
+priv fn tiff_u16(tiff: [u8], at: u64, little: bool) -> u32 {
+    if little { std.bytes.load_u16_le(tiff, at) } else { std.bytes.load_u16_be(tiff, at) }.to_u32()
+}
+
+/// An EXIF block that holds the orientation and nothing else.
+priv fn orientation_tiff(up: u32) -> Vec<u8> {
+    let out = b"MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01".to_vec()
+    out.push_u16_be(up.to_u16())
+    for _i in 0..6u64 { out.push_byte(0u8) }
+    out
+}
+
+// --- writing it back ------------------------------------------------------------------------
+
+priv fn without_metadata(layout: Layout, data: [u8], up: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve(data.len() + 64u64)
+    let signature = match layout.format { .Jpeg => 2u64, .Png => 8u64, _ => 12u64 }
+    out.push_bytes(data[0u64..signature])
+    if layout.format == .Jpeg && up != 1u32 {
+        out.push_bytes(b"\xff\xe1\x00\x22Exif\x00\x00")
+        out.push_bytes(orientation_tiff(up))
+    }
+    for i in 0..layout.parts.len() {
+        let part = layout.parts[i]
+        if part.use == .Exif || part.use == .Drop { continue }
+        out.push_bytes(data[part.start..part.end])
+        // The first part of a PNG is its header, and this must come before the pixels.
+        if i == 0u64 && layout.format == .Png && up != 1u32 {
+            let named = b"eXIf".to_vec()
+            named.push_bytes(orientation_tiff(up))
+            out.push_u32_be((named.len() - 4u64).to_u32())
+            out.push_bytes(named.view_of())
+            out.push_u32_be(std.hash.crc32(named.view_of()))
+        }
+    }
+    if layout.format == .Webp { finish_webp(mut out, up) }
+    out
+}
+
+/// A WebP file says in its first part what else is in it, and how long it is.
+priv fn finish_webp(mut out: Vec<u8>, up: u32) {
+    if out.len() > 20u64 && std.bytes.starts_with(out.view_range(12u64, out.len()), b"VP8X") {
+        let flags = out[20u64] & 0xf3u8
+        if up != 1u32 {
+            flags = flags | 0x08u8
+            out.push_bytes(b"EXIF")
+            out.push_u32_le(26u32)
+            out.push_bytes(orientation_tiff(up))
+        }
+        out[20u64] = flags
+    }
+    out.put_u32_le(4u64, (out.len() - 8u64).to_u32())
+}

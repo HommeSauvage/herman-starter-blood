@@ -1,0 +1,104 @@
+/// /dev/images: upload a picture and see every preset of it. Local development only.
+namespace app.modules.images
+
+priv fn not_found_page() -> http.Response { app.ui.error_page(404u16, "Not found", "The picture does not exist.") }
+
+/// The signed-in user, or the response that ends the request. Production answers 404.
+priv fn dev_guard(req: http.Request) -> Result<app.identity.User, http.Response> needs { sql.Db, web.auth.Store, std.sys.Clock, app.config.AppConfig } {
+    if !app.config.AppConfig.dev_mode() { return .Err(not_found_page()) }
+    app.identity.guard(req)
+}
+
+priv fn handle_dev(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let user = match dev_guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    dev_page(user, "")
+}
+
+priv fn handle_dev_upload(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let user = match dev_guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let stored: Result<(), app.modules.storage.Error> = try {
+        let file = take_upload(app.modules.storage.read_form(req)?, "picture", user.id, Rules {})?
+        if file is .Some(taken) { app.modules.storage.keep(taken.id, user.id)? }
+    }
+    match stored {
+        .Ok(_) => web.http.see_other("/dev/images"),
+        .Err(e) => {
+            let response = dev_page(user, app.modules.storage.problem(e))
+            response.status = 422u16
+            response
+        },
+    }
+}
+
+priv fn handle_dev_delete(req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    let user = match dev_guard(req) {
+        .Ok(user) => user,
+        .Err(response) => return response,
+    }
+    let id = req.param(0u64) ?? ""
+    let done: Result<(), app.modules.storage.Error> = try {
+        if app.modules.storage.find(id)?.owner_id != user.id { fail app.modules.storage.Error.NotFound }
+        app.modules.storage.delete(id)?
+    }
+    match done {
+        .Ok(_) => web.http.see_other("/dev/images"),
+        .Err(.NotFound) => not_found_page(),
+        .Err(e) => app.ui.error_page(500u16, "Something went wrong", app.modules.storage.problem(e)),
+    }
+}
+
+@derive(sql.Row)
+priv struct DevRow {
+    pub file_id: str
+    pub name: str
+    pub width: i64
+    pub height: i64
+}
+
+priv fn dev_page(user: app.identity.User, error: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio, app.config.AppConfig } {
+    let rows: Vec<DevRow> = sql"SELECT i.file_id, f.name, i.width, i.height FROM images i JOIN stored_files f ON f.id = i.file_id WHERE f.owner_id = ${user.id} AND f.expires_at_ms = 0 ORDER BY i.created_at_ms DESC LIMIT 20".query_as<DevRow>() catch { _ => [] }
+    let all = presets()
+    let pictures: Vec<(u64, Picture)> = []
+    for i in 0..rows.len() {
+        for k in 0..all.len() {
+            if load(rows[i].file_id, all[k].name) is .Some(picture) { pictures.push((i, picture)) }
+        }
+    }
+    app.ui.page("Dev images", .Some(user.clone()), "", { v =>
+        app.ui.page_header(mut v, "Development images", "Upload a picture to see every preset of it. Reload the page once the smaller versions are ready.") { _v => }
+        app.ui.alert(mut v, "warning", "Local development only. In production this page is a 404.")
+        app.ui.card(mut v, "Upload", "") { v =>
+            v.el("form") { v =>
+                v.attr("method", "post")
+                v.attr("action", "/dev/images")
+                v.attr("enctype", "multipart/form-data")
+                app.ui.upload(mut v, app.ui.Upload { label: "Picture", name: "picture", accept: ACCEPT, hint: "JPEG, PNG, or WebP, up to ${app.modules.storage.size_text(MAX_BYTES)}.", error: error.clone(), required: true })
+                v.el("div") { v => v.attr("class", "form-actions"); app.ui.submit(mut v, "Upload") }
+            }
+        }
+        for i in 0..rows.len() {
+            app.ui.card(mut v, if rows[i].name.is_empty() { rows[i].file_id } else { rows[i].name }, "${rows[i].width} by ${rows[i].height} pixels") { v =>
+                for k in 0..pictures.len() {
+                    if pictures[k].0 != i { continue }
+                    let picture = pictures[k].1.clone()
+                    v.el("p") { v =>
+                        v.el("strong") { v => v.text(picture.preset.name) }
+                        v.text(if picture.ready { ": ${picture.versions.len()} versions" } else { ": not ready, showing the original" })
+                    }
+                    draw(mut v, picture, "${rows[i].name}, ${picture.preset.name}")
+                }
+                v.el("form") { v =>
+                    v.attr("method", "post")
+                    v.attr("action", "/dev/images/${rows[i].file_id}/delete")
+                    app.ui.submit(mut v, "Delete")
+                }
+            }
+        }
+    })
+}

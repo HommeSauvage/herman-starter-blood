@@ -34,6 +34,10 @@ and then the row, as often as it takes.
 Every file goes through the app, also from S3. The app decides who may open it, and the page policy
 does not have to allow another host. The price is that the bytes pass through its memory.
 
+`modules/images` builds on this. It removes a photo's metadata before the first byte is stored, so the
+original can be shown while a job makes the smaller versions. Each version is a file with the original as
+its parent, which is how it gets the same owner, the same visibility, and the same end.
+
 ## Data
 
 | Owner | Tables |
@@ -46,6 +50,7 @@ does not have to allow another host. The price is that the bytes pass through it
 | `notifications` | `notifications`, `notification_preferences` |
 | `mail` | `mail_outbox` |
 | `storage` | `stored_files` |
+| `images` | `images`, `image_variants` |
 | `notes`, `posts`, `passkeys` | Their own |
 
 Migrations run once, in version order, and only forward. The first modules used short numbers. New

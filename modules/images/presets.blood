@@ -1,0 +1,69 @@
+/// The sizes this app shows pictures in. Change these, and add one for each new kind of place.
+/// Nothing in an address can ask for another size.
+///
+/// After a change, pictures get their new versions the next time a page shows them.
+namespace app.modules.images
+
+pub struct Preset {
+    pub name: str
+    /// true fills each box and cuts off what does not fit, from the middle out. false keeps the
+    /// whole picture and makes it fit inside the box.
+    pub crop: bool
+    /// Width and height in pixels, smallest first. A picture is never made larger than it is.
+    pub boxes: Vec<(u32, u32)>
+    /// How wide the picture is on the page, as in the HTML `sizes` attribute, so the browser can
+    /// pick a version: "(min-width: 48rem) 40rem, 100vw". Leave it empty for a picture that always
+    /// has the size of the first box; the other boxes are then for sharper screens.
+    pub sizes: str = ""
+    /// JPEG quality, 1 to 100.
+    pub quality: u32 = 80u32
+}
+
+pub fn presets() -> Vec<Preset> {
+    [
+        // A face or a logo in a list: always 96 by 96.
+        Preset { name: "avatar", crop: true, boxes: [(96u32, 96u32), (192u32, 192u32)] },
+        // A card in a grid.
+        Preset { name: "card", crop: true, boxes: [(400u32, 300u32), (800u32, 600u32)], sizes: "(min-width: 40rem) 25rem, 100vw" },
+        // The whole picture in the page.
+        Preset { name: "photo", crop: false, boxes: [(480u32, 480u32), (960u32, 960u32), (1600u32, 1600u32)], sizes: "(min-width: 64rem) 60rem, 100vw" },
+    ]
+}
+
+priv fn find_preset(name: str) -> Option<Preset> {
+    let all = presets()
+    for i in 0..all.len() { if all[i].name == name { return .Some(all[i].clone()) } }
+    .None
+}
+
+/// Everything about a preset that changes the files. Versions made with another text are replaced.
+priv fn spec_of(preset: Preset) -> str {
+    let out = if preset.crop { "crop q${preset.quality}" } else { "fit q${preset.quality}" }
+    for i in 0..preset.boxes.len() { out.push(" ${preset.boxes[i].0}x${preset.boxes[i].1}") }
+    out
+}
+
+/// The sizes a picture of `w` by `h` really gets: one per box, fewer when the picture is small.
+pub fn Preset.plan(preset: Preset, w: u32, h: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..preset.boxes.len() {
+        let size = plan_box(preset.crop, preset.boxes[i], w.to_u64(), h.to_u64())
+        if out.is_empty() || out[out.len() - 1u64] != size { out.push(size) }
+    }
+    out
+}
+
+priv fn plan_box(crop: bool, limit: (u32, u32), w: u64, h: u64) -> (u32, u32) {
+    let bw = limit.0.to_u64()
+    let bh = limit.1.to_u64()
+    if bw <= w && bh <= h && crop { return limit }
+    if bw >= w && bh >= h && !crop { return (w.to_u32(), h.to_u32()) }
+    // The picture is wider than the box, compared to its height.
+    let wider = w * bh > h * bw
+    // Fit: the larger side meets the box. Crop of a small picture: the smaller side stays whole.
+    if crop {
+        if wider { (at_least_1(h * bw / bh), h.to_u32()) } else { (w.to_u32(), at_least_1(w * bh / bw)) }
+    } else if wider { (limit.0, at_least_1((h * bw + w / 2u64) / w)) } else { (at_least_1((w * bh + h / 2u64) / h), limit.1) }
+}
+
+priv fn at_least_1(n: u64) -> u32 { if n == 0u64 { 1u32 } else { n.to_u32() } }

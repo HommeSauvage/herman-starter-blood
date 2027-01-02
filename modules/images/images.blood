@@ -1,0 +1,82 @@
+/// Images module: pictures for pages, on top of the storage module. It takes a photo, removes what
+/// the photo says about its owner (such as where it was taken), makes smaller versions of it in a
+/// background job, and writes the <img> element. .agents/skills/blood-images shows a whole example.
+///
+///   presets.blood  the sizes this app uses; add your own here
+///   intake.blood   take_upload and put: check a picture, clean it, store it
+///   show.blood     load, load_shared, and draw: a picture on a page
+///   resize.blood   the job that makes the smaller versions
+///   pixels.blood   scaling, cropping, turning, and encoding
+///   layout.blood   the parts of a JPEG, PNG, or WebP file, and which of them are metadata
+///   dev_page.blood /dev/images, for trying the module by hand
+namespace app.modules.images
+
+pub const ROUTE_BASE: u32 = 900u32
+pub const ROUTE_LIMIT: u32 = 100u32
+
+// Route ids owned by this module (900..999). Keep in sync with ROUTE_BASE/ROUTE_LIMIT.
+priv const R_DEV: u32 = 900u32
+priv const R_DEV_UPLOAD: u32 = 901u32
+priv const R_DEV_DELETE: u32 = 902u32
+
+/// Pictures have no page of their own, so there is nothing to link to.
+pub fn nav(_signed_in: bool) -> Vec<app.ui.NavItem> { [] }
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/dev/images", R_DEV)?
+    b.add(.Post, "/dev/images", R_DEV_UPLOAD, app.modules.storage.upload_policy(MAX_BYTES))?
+    b.add(.Post, "/dev/images/{id}/delete", R_DEV_DELETE)?
+}
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 20270102180100i64,
+            name: "create_images",
+            // failures counts the times the picture itself could not be worked on.
+            up: "CREATE TABLE images (file_id TEXT PRIMARY KEY, width BIGINT NOT NULL, height BIGINT NOT NULL, failures BIGINT NOT NULL DEFAULT 0, created_at_ms BIGINT NOT NULL); CREATE TABLE image_variants (file_id TEXT NOT NULL, preset TEXT NOT NULL, position BIGINT NOT NULL, variant_id TEXT NOT NULL, width BIGINT NOT NULL, height BIGINT NOT NULL, spec TEXT NOT NULL, PRIMARY KEY (file_id, preset, position))",
+        },
+    ]
+}
+
+pub fn seed() -> u64 needs { sql.Db, crypto.Crypto, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    0u64
+}
+
+pub fn handle(mut req: http.Request) -> http.Response needs { sql.Db, web.auth.Store, crypto.Crypto, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, app.config.AppConfig } {
+    match req.route_id() {
+        R_DEV => handle_dev(req),
+        R_DEV_UPLOAD => handle_dev_upload(req),
+        R_DEV_DELETE => handle_dev_delete(req),
+        _ => not_found_page(),
+    }
+}
+
+// --- jobs ------------------------------------------------------------------------------
+
+/// Makes the versions of one picture for one preset. The payload is "<file id> <preset>".
+pub const RESIZE: str = "images.resize"
+/// Forgets pictures whose files are gone. The storage module deletes the files themselves, and
+/// with them the versions, because each version has the picture as its parent.
+pub const TIDY: str = "images.tidy"
+
+pub fn run_job(kind: str, payload: str) -> Result<(), str> needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, app.config.AppConfig } {
+    if kind == RESIZE { return resize(payload) }
+    if kind == TIDY { return tidy() }
+    .Err("unknown job kind")
+}
+
+pub fn recurring_jobs() -> Vec<app.jobs.Recurring> {
+    [app.jobs.daily_at(TIDY, 3i64, 40i64)]
+}
+
+priv fn tidy() -> Result<(), str> needs { sql.Db } {
+    let done: Result<(), sql.Error> = try {
+        let _ = sql"DELETE FROM image_variants WHERE NOT EXISTS (SELECT 1 FROM stored_files f WHERE f.id = image_variants.file_id)".exec()?
+        let _ = sql"DELETE FROM images WHERE NOT EXISTS (SELECT 1 FROM stored_files f WHERE f.id = images.file_id)".exec()?
+    }
+    match done {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("${e}"),
+    }
+}

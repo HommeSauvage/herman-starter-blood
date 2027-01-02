@@ -80,6 +80,8 @@ body {
   overflow-wrap: break-word;
 }
 img, svg, video { max-width: 100%; }
+.picture { display: block; height: auto; }
+.picture-cropped { display: block; object-fit: cover; }
 button, input, select, textarea { font: inherit; color: inherit; }
 ::selection { background: color-mix(in oklab, var(--primary) 18%, transparent); }
 h1, h2, h3, h4 { margin: 0; font-family: var(--font-heading); font-weight: 600; line-height: 1.25; letter-spacing: -0.015em; text-wrap: balance; }

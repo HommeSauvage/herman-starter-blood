@@ -1339,13 +1339,18 @@ fn migration_stamp() -> str needs { std.sys.Clock } {
     "${stamp[0u64..4u64]}${stamp[5u64..7u64]}${stamp[8u64..10u64]}${stamp[11u64..13u64]}${stamp[14u64..16u64]}${stamp[17u64..19u64]}"
 }
 
-/// Two modules created in the same second would otherwise share a version.
+/// Migrations run in version order, and one below an applied version is refused. So a new module goes
+/// after every other, also when it is made in the same second or on a computer whose clock is behind.
 fn unused_stamp(lock: ModulesLock, stamp: str) -> str needs { std.sys.Fs } {
     let ids = lock.modules.keys_cloned()
-    let sources: str = ""
+    let sources = read_text("app/jobs.blood")
     for i in 0..ids.len() { sources.push(read_text("modules/${ids[i]}/${ids[i]}.blood")) }
     let version = std.num.parse_u64(stamp) ?? 0u64
-    while sources.contains("${version}i64") { version += 1u64 }
+    let parts = sources.split("version: ")
+    for i in 1u64..parts.len() {
+        let used = std.num.parse_u64(parts[i].split("i64")[0u64].trim()) ?? 0u64
+        if used >= version { version = used + 1u64 }
+    }
     "${version}"
 }
 

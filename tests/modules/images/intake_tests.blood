@@ -1,0 +1,109 @@
+/// Checking a picture and removing its metadata, before it is stored.
+namespace tests.modules.images
+
+const DAMAGED: str = "The picture is damaged or incomplete. Try another one."
+/// A real progressive JPEG of 24 by 16 pixels.
+const PROGRESSIVE: str = "ffd8ffe000104a46494600010100000100010000ffdb004300100b0c0e0c0a100e0d0e1211101318281a181616183123251d283a333d3c3933383740485c4e404457453738506d51575f626768673e4d71797064785c656763ffdb0043011112121815182f1a1a2f634238426363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363ffc20011080010001803012200021101031101ffc400160001010100000000000000000000000000000305ffc4001501010100000000000000000000000000000004ffda000c03010002100310000001cf455596447fffc4001510010100000000000000000000000000000011ffda0008010100010502aaaaaaffc4001511010100000000000000000000000000000014ffda0008010301013f01a953ffc4001511010100000000000000000000000000000014ffda0008010201013f019123ffc40014100100000000000000000000000000000020ffda0008010100063f025fffc40014100100000000000000000000000000000020ffda0008010100013f21407fffda000c03010002000300000010c71fffc4001511010100000000000000000000000000000071ffda0008010301013f10a53fffc4001511010100000000000000000000000000000071ffda0008010201013f1094bfffc40014100100000000000000000000000000000020ffda0008010100013f105fff00ffd9"
+
+test "location, comments, previews, and anything after the picture are removed, and no pixel changes" {
+    let samples: [Vec<u8>] = [phone_jpeg(32u32, 16u32, 6u8)?, editor_png(32u32, 16u32, 6u8, 100u8)?, editor_webp(32u32, 16u32, 6u8)?]
+    let plain: [image.Image] = [decoded(image.jpeg_encode(quarters(32u32, 16u32, 255u8), 90u32)?)?, quarters(32u32, 16u32, 100u8), quarters(32u32, 16u32, 255u8)]
+    for i in 0..samples.len() {
+        assert contains(samples[i], SECRET)
+        let clean = app.modules.images.clean(samples[i])?
+        assert !contains(clean.bytes, "GPS")
+        assert !contains(clean.bytes, "ACME")
+        assert !contains(clean.bytes, "adobe")
+        assert decoded(clean.bytes)?.pixels == plain[i].pixels
+        // It is on its side, and the picture still says so.
+        assert clean.width == 16u32
+        assert clean.height == 32u32
+        // Cleaning twice changes nothing more.
+        assert app.modules.images.clean(clean.bytes)?.bytes == clean.bytes
+    }
+    // An upright picture needs no EXIF at all.
+    let upright: [Vec<u8>] = [phone_jpeg(32u32, 16u32, 1u8)?, editor_png(32u32, 16u32, 1u8, 255u8)?, editor_webp(32u32, 16u32, 1u8)?]
+    for i in 0..upright.len() {
+        let clean = app.modules.images.clean(upright[i])?
+        assert !contains(clean.bytes, "Exif")
+        assert !contains(clean.bytes, "eXIf")
+        assert !contains(clean.bytes, "EXIF")
+        assert clean.width == 32u32
+    }
+    let progressive = std.enc.hex_decode_vec(PROGRESSIVE)?
+    assert app.modules.images.clean(progressive)?.bytes == progressive
+}
+
+test "a picture cut off anywhere is refused" {
+    let samples: [Vec<u8>] = [image.jpeg_encode(quarters(16u32, 16u32, 255u8), 90u32)?, image.png_encode(quarters(16u32, 16u32, 255u8))?, image.webp_encode(quarters(16u32, 16u32, 255u8))?, std.enc.hex_decode_vec(PROGRESSIVE)?]
+    for i in 0..samples.len() {
+        for end in 0..samples[i].len() {
+            assert !refusal(try app.modules.images.clean(samples[i].view_range(0u64, end))).is_empty()
+        }
+        assert refusal(try app.modules.images.clean(samples[i])).is_empty()
+    }
+}
+
+/// Changes the size that a JPEG claims, without changing anything else.
+priv fn claim_size(jpeg: Vec<u8>, frame: u8, w: u16, h: u16) -> Vec<u8> {
+    let out = jpeg.clone()
+    let at = std.bytes.find(out.view_of(), 0u64, out.len(), [0xffu8, frame, 0u8, 17u8])
+    assert at < out.len()
+    out.put_u16_be(at + 5u64, h)
+    out.put_u16_be(at + 7u64, w)
+    out
+}
+
+test "the pixel limits come from the header, before anything is decoded" {
+    let jpeg = image.jpeg_encode(quarters(16u32, 16u32, 255u8), 90u32)?
+    let progressive = std.enc.hex_decode_vec(PROGRESSIVE)?
+    // 48 megapixels is a phone photo. These files hold 16 by 16 pixels, so only their headers were read.
+    assert app.modules.images.clean(claim_size(jpeg, 0xc0u8, 8_000u16, 6_000u16))?.width == 8_000u32
+    assert refusal(try app.modules.images.clean(claim_size(jpeg, 0xc0u8, 9_000u16, 6_000u16))) == "The picture is too large: 9000 by 6000 pixels. Make it smaller first."
+    assert refusal(try app.modules.images.clean(claim_size(jpeg, 0xc0u8, 20_000u16, 10u16))).starts_with("The picture is too large")
+    assert refusal(try app.modules.images.clean(claim_size(progressive, 0xc2u8, 8_000u16, 6_000u16))).starts_with("The picture is too large")
+    // A tiny PNG that would unpack to 3.6 GB.
+    let bomb = b"\x89PNG\r\n\x1a\n".to_vec()
+    png_chunk(mut bomb, "IHDR", b"\x00\x00\x75\x30\x00\x00\x75\x30\x08\x06\x00\x00\x00")
+    png_chunk(mut bomb, "IDAT", b"\x78\x9c\x03\x00\x00\x00\x00\x01")
+    png_chunk(mut bomb, "IEND", [])
+    assert refusal(try app.modules.images.clean(bomb)) == "The picture is too large: 30000 by 30000 pixels. Make it smaller first."
+}
+
+priv fn form(name: str, bytes: Vec<u8>, earlier: str) -> app.modules.storage.Form {
+    app.modules.storage.Form {
+        fields: [("photo_id", earlier.clone())],
+        files: [app.modules.storage.FormFile { field: "photo", name: name.clone(), bytes: bytes.clone() }],
+    }
+}
+
+test "an upload is accepted for what it is, and an earlier one only when it was cleaned" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs(), sql.sqlite.Memory, app.config.Live(test_config()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        app.db.migrate()?
+        let rules = app.modules.images.Rules {}
+        let spoofed: [str] = ["<html><script>alert(1)</script>", "<svg onload=\"alert(1)\"/>", "GIF89a\x01\x00\x01\x00\x00\x00\x00;", "%PDF-1.7"]
+        for i in 0..spoofed.len() {
+            assert refusal(try app.modules.images.take_upload(form("a.png", std.bytes.of_str(spoofed[i]), ""), "photo", OWNER, rules)) == "This type of file is not accepted. Use JPEG, PNG or WebP."
+        }
+        // The right first bytes are not enough.
+        assert refusal(try app.modules.images.take_upload(form("a.png", b"\x89PNG\r\n\x1a\n<script>".to_vec(), ""), "photo", OWNER, rules)) == DAMAGED
+        let small = app.modules.images.Rules { max_bytes: 100u64 }
+        assert refusal(try app.modules.images.take_upload(form("a.jpg", phone_jpeg(16u32, 16u32, 1u8)?, ""), "photo", OWNER, small)).starts_with("The file is too large")
+        assert count("stored_files") == 0i64
+
+        let taken = app.modules.images.take_upload(form("me.jpg", phone_jpeg(32u32, 16u32, 1u8)?, ""), "photo", OWNER, rules)?
+        let .Some(file) = taken else { assert false; return }
+        assert file.temporary
+        assert file.name == "me.jpg"
+        assert !contains(app.modules.storage.get(file.id)?, "GPS")
+        // The form is sent again without choosing a file.
+        let again = app.modules.images.take_upload(form("", [], file.id), "photo", OWNER, rules)?
+        assert (match again { .Some(same) => same.id.clone(), .None => "" }) == file.id
+        assert refusal(try app.modules.images.take_upload(form("", [], file.id), "photo", OTHER, rules)) == "Choose a file."
+        // A picture that another form stored as it was still has its metadata.
+        let raw = app.modules.storage.put(phone_jpeg(32u32, 16u32, 1u8)?, app.modules.storage.NewFile { owner_id: OWNER })?
+        assert refusal(try app.modules.images.take_upload(form("", [], raw.id), "photo", OWNER, rules)) == "Choose the picture again."
+        let optional = app.modules.images.Rules { required: false }
+        assert app.modules.images.take_upload(form("", [], ""), "photo", OWNER, optional)? is .None
+    }
+}

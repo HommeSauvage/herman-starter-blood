@@ -58,7 +58,7 @@ Optional. `lock` finds these in the source and connects them:
 
 ## Route ids
 
-Each module has 100 ids. The built-in modules use 100 to 899, and `new` gives out 1000 and up.
+Each module has 100 ids. The built-in modules use 100 to 999, and `new` gives out 1000 and up.
 Fixed paths win over `{id}` paths.
 
 ## Migrations
@@ -89,8 +89,8 @@ when a module is there, use `app.modules.installed("passkeys")`.
 | `validate` | Checks the lock, the registry, dependencies, and route ids |
 | `remove <id> --yes` | Deletes a module's files. Add `--force` if you changed them since the last `lock`. Tables and rows stay |
 
-Remove `notes` before `teams`. Remove `storage` when the app handles no files; files already stored
-stay where they are. `auth`, `mail`, and `notifications` support the others, so keep them
-unless the app has no accounts.
+Remove `notes` before `teams`. Remove `images` when the app shows no photos, and `storage` after it when
+the app handles no files at all; files already stored stay where they are. `auth`, `mail`, and
+`notifications` support the others, so keep them unless the app has no accounts.
 
 Never edit `app/modules.blood` or `modules.lock.json` by hand.

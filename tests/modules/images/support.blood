@@ -1,0 +1,177 @@
+/// Shared helpers for the image tests: small pictures with the metadata a phone or an editor adds.
+namespace tests.modules.images
+
+priv const OWNER: str = "u_owner"
+priv const OTHER: str = "u_other"
+/// Stands for a location in every kind of metadata block.
+priv const SECRET: str = "GPS 48.8584 N 2.2945 E"
+
+priv fn test_config() -> app.config.Config {
+    app.config.Config {
+        app_name: "Images Test",
+        env: "local",
+        port: 0u16,
+        host: "127.0.0.1",
+        db_path: ":memory:",
+        app_url: "",
+        root_dir: ".",
+        trust_forwarded: false,
+        app_key: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        storage: app.config.StorageConfig { local_dir: "vault" },
+    }
+}
+
+/// Red, green, blue, and white quarters, in reading order.
+priv fn quarters(w: u32, h: u32, alpha: u8) -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let right = x >= w / 2u32
+            let low = y >= h / 2u32
+            pixels.push_byte(if right == low { 255u8 } else { 0u8 })
+            pixels.push_byte(if right { 255u8 } else { 0u8 })
+            pixels.push_byte(if low { 255u8 } else { 0u8 })
+            pixels.push_byte(if right && low { alpha } else { 255u8 })
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+/// The colour of each quarter of a picture: "R", "G", "B", "W", or "?".
+priv fn corners(picture: image.Image) -> str {
+    let out = ""
+    for i in 0u32..4u32 {
+        let x = picture.w / 4u32 + (i % 2u32) * (picture.w / 2u32)
+        let y = picture.h / 4u32 + (i / 2u32) * (picture.h / 2u32)
+        let at = (y * picture.w + x).to_u64() * 4u64
+        let bits = (if picture.pixels[at] > 128u8 { 4u32 } else { 0u32 }) + (if picture.pixels[at + 1u64] > 128u8 { 2u32 } else { 0u32 }) + (if picture.pixels[at + 2u64] > 128u8 { 1u32 } else { 0u32 })
+        out.push(match bits { 4u32 => "R", 2u32 => "G", 1u32 => "B", 7u32 => "W", _ => "?" })
+    }
+    out
+}
+
+/// A camera's EXIF block: a maker, the orientation, and a secret, in little-endian order.
+priv fn exif(up: u8) -> Vec<u8> {
+    let out = b"II*\x00\x08\x00\x00\x00\x02\x00\x0f\x01\x02\x00\x04\x00\x00\x00ACME\x12\x01\x03\x00\x01\x00\x00\x00".to_vec()
+    out.push_byte(up)
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00")
+    out.push_str(SECRET)
+    out
+}
+
+priv fn segment(mut out: Vec<u8>, marker: u8, body: [u8]) {
+    out.push_byte(0xffu8)
+    out.push_byte(marker)
+    out.push_u16_be((body.len() + 2u64).to_u16())
+    out.push_bytes(body)
+}
+
+/// A JPEG as a phone writes it: EXIF, XMP, a comment, a second picture's index, and a video at the end.
+priv fn phone_jpeg(w: u32, h: u32, up: u8) -> Vec<u8> fails { image.Error } {
+    let plain = image.jpeg_encode(quarters(w, h, 255u8), 90u32)?
+    let camera = b"Exif\x00\x00".to_vec()
+    camera.push_bytes(exif(up))
+    let out = b"\xff\xd8".to_vec()
+    segment(mut out, 0xe1u8, camera)
+    segment(mut out, 0xe1u8, std.bytes.of_str("http://ns.adobe.com/xap/1.0/ ${SECRET}"))
+    segment(mut out, 0xe2u8, std.bytes.of_str("MPF ${SECRET}"))
+    segment(mut out, 0xedu8, std.bytes.of_str("Photoshop 3.0 ${SECRET}"))
+    segment(mut out, 0xfeu8, std.bytes.of_str(SECRET))
+    out.push_bytes(plain.view_range(2u64, plain.len()))
+    out.push_str("a video, and ${SECRET}")
+    out
+}
+
+priv fn png_chunk(mut out: Vec<u8>, name: str, body: [u8]) {
+    let named = std.bytes.of_str(name)
+    named.push_bytes(body)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(named)
+    out.push_u32_be(std.hash.crc32(named))
+}
+
+priv fn editor_png(w: u32, h: u32, up: u8, alpha: u8) -> Vec<u8> fails { image.Error } {
+    let plain = image.png_encode(quarters(w, h, alpha))?
+    // The signature and the header chunk are the first 33 bytes.
+    let out = plain.view_range(0u64, 33u64).to_vec()
+    png_chunk(mut out, "tEXt", std.bytes.of_str("Comment ${SECRET}"))
+    png_chunk(mut out, "eXIf", exif(up))
+    png_chunk(mut out, "iTXt", std.bytes.of_str("XML:com.adobe.xmp ${SECRET}"))
+    out.push_bytes(plain.view_range(33u64, plain.len()))
+    out.push_str(SECRET)
+    out
+}
+
+priv fn webp_chunk(mut out: Vec<u8>, name: str, body: [u8]) {
+    out.push_str(name)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    if body.len() % 2u64 == 1u64 { out.push_byte(0u8) }
+}
+
+priv fn editor_webp(w: u32, h: u32, up: u8) -> Vec<u8> fails { image.Error } {
+    let plain = image.webp_encode(quarters(w, h, 255u8))?
+    let out = b"RIFF\x00\x00\x00\x00WEBP".to_vec()
+    // The flags say that EXIF and XMP follow.
+    let extended = b"\x0c\x00\x00\x00".to_vec()
+    extended.push_u24_le(w - 1u32)
+    extended.push_u24_le(h - 1u32)
+    webp_chunk(mut out, "VP8X", extended)
+    out.push_bytes(plain.view_range(12u64, plain.len()))
+    webp_chunk(mut out, "EXIF", exif(up))
+    webp_chunk(mut out, "XMP ", std.bytes.of_str(SECRET))
+    out.put_u32_le(4u64, (out.len() - 8u64).to_u32())
+    out.push_str(SECRET)
+    out
+}
+
+priv fn contains(bytes: [u8], text: str) -> bool { std.bytes.find(bytes, 0u64, bytes.len(), std.bytes.of_str(text)) < bytes.len() }
+
+priv fn decoded(bytes: [u8]) -> image.Image fails { image.Error } { image.decode(bytes, image.Caps.default())? }
+
+priv fn details() -> app.modules.storage.NewFile { app.modules.storage.NewFile { owner_id: OWNER, name: "holiday.jpg", permanent: true } }
+
+/// Runs the next due job, as the worker would. Returns what it was, or "" when there is none.
+priv fn run_next_job() -> str needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, app.config.AppConfig } fails { sql.Error } {
+    let jobs = app.jobs.due(app.identity.now_ms() + 1_000i64, 1u64)?
+    if jobs.is_empty() { return "" }
+    let result = app.modules.run_job(jobs[0u64].kind, jobs[0u64].payload)
+    app.jobs.finish(jobs[0u64], result, app.identity.now_ms())?
+    "${jobs[0u64].kind} ${if result is .Ok(_) { "ok" } else { "failed" }}"
+}
+
+priv fn count(table: str) -> i64 needs { sql.Db } {
+    match table {
+        "images" => sql"SELECT COUNT(*) FROM images".scalar<i64>() ?? -1i64,
+        "image_variants" => sql"SELECT COUNT(*) FROM image_variants".scalar<i64>() ?? -1i64,
+        "jobs" => sql"SELECT COUNT(*) FROM jobs".scalar<i64>() ?? -1i64,
+        _ => sql"SELECT COUNT(*) FROM stored_files".scalar<i64>() ?? -1i64,
+    }
+}
+
+/// Why a call was refused; "" when it was not.
+priv fn refusal<T>(result: Result<T, app.modules.storage.Error>) -> str {
+    match result {
+        .Err(.Refused { message }) => message.clone(),
+        .Err(.NotFound) => "not found",
+        .Err(.Failed { detail }) => "failed: ${detail}",
+        .Ok(_) => "",
+    }
+}
+
+priv fn add_user(id: str, seed: u8) -> str needs { sql.Db, web.auth.Store } fails { sql.Error, web.auth.Error } {
+    let now = 1_700_000_000_000i64
+    let _ = sql"INSERT INTO users (id, name, email, password_hash, email_verified_at, created_at_ms) VALUES (${id}, ${id}, ${"${id}@example.com"}, 'x', ${now}, ${now})".exec()?
+    let entropy: Vec<u8> = []
+    for i in 0u64..32u64 { entropy.push(seed.wrapping_add(i.to_u8())) }
+    let minted = web.auth.mint_token(entropy)?
+    web.auth.Store.put_session(web.auth.Session { id: "s_${id}", user_id: id.clone(), token_hash: minted.hash_hex.clone(), created_at_ms: now, expires_at_ms: 4_000_000_000_000i64 })?
+    minted.raw
+}
+
+/// The status of a GET as a signed-in person, or as a guest when `token` is empty.
+priv fn open(path: str, token: str) -> u16 needs { http.Call } fails { http.InvalidHeader, http.ClientError } {
+    let request = http.ClientRequest.get("http://app.test${path}")
+    if !token.is_empty() { request = request.with_header("Cookie", "bw_session=${token}")? }
+    http.Call.execute(request)?.status
+}

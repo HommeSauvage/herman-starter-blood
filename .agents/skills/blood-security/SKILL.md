@@ -83,6 +83,8 @@ Use `app.modules.storage` (`blood-storage`), never `std.sys.Fs` or a parser of y
 type from the content, limits the size, stores under a random key, answers 404 to everyone but the
 owner, and never serves HTML or SVG as such. What is left to you:
 
+- Take photos with `app.modules.images` (`blood-images`). A photo can hold the place it was taken, and
+  `storage` alone keeps that.
 - Accept only the types the feature needs, and never `text/html` or `image/svg+xml`.
 - Leave files private. Make one public only when the page that shows it is public.
 - `respond(req, id)` does not check who is asking. Ask the gate first.
@@ -92,8 +94,8 @@ owner, and never serves HTML or SVG as such. What is left to you:
 
 ## Production
 
-- `APP_ENV=production` turns on secure cookies and turns off `/dev/mailbox`, `/dev/storage`, `/dev/ui`, and
-  links shown on the page.
+- `APP_ENV=production` turns on secure cookies and turns off `/dev/mailbox`, `/dev/storage`, `/dev/images`,
+  `/dev/ui`, and links shown on the page.
 - `APP_URL` is required. Without it or without email, sign-up, resets, and email changes are
   refused, and no account or token is created.
 - Seeding creates the demo user only when `DEMO_PASSWORD` is set. Leave it unset.
